@@ -1,0 +1,13 @@
+[package]
+name = "mix-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mix-types = { path = "../mix-types" }
+rubato.workspace = true
+ebur128.workspace = true
+
+[build-dependencies]
+pkg-config.workspace = true

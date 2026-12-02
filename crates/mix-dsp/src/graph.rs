@@ -1,0 +1,331 @@
+use std::collections::HashMap;
+
+use mix_types::{BusId, DeckId, FilterMode, MixError};
+
+use crate::buffer::StereoBlock;
+use crate::eq::IsolatorEq3;
+use crate::filter::{BipolarColorFilter, DjFilter};
+use crate::fx::{StereoPingPongDelay, StereoReverb};
+use crate::insert_fx::{
+    BeatRepeatRoll, Bitcrusher, Saturator, StereoFlanger, StereoPanner, TempoGate,
+};
+use crate::limiter::{TruePeakLimiter, db_to_lin};
+use crate::smoother::OnePoleSmoother;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CrossfaderAssign {
+    SideA,
+    #[default]
+    Thru,
+    SideB,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeckParams {
+    pub gain_db: f64,
+    pub fader: f64,
+    pub eq_low: f64,
+    pub eq_mid: f64,
+    pub eq_high: f64,
+    pub filter_mode: FilterMode,
+    pub filter_cutoff_hz: f64,
+    pub filter_q: f64,
+    pub filter_mix: f64,
+    pub color_filter: f64,
+    pub pan: f64,
+    pub gate_mix: f64,
+    pub crush_mix: f64,
+    pub drive_mix: f64,
+    pub flanger_mix: f64,
+    pub roll_active: bool,
+    pub crossfader_assign: CrossfaderAssign,
+}
+
+impl Default for DeckParams {
+    fn default() -> Self {
+        Self {
+            gain_db: 0.0,
+            fader: 1.0,
+            eq_low: 1.0,
+            eq_mid: 1.0,
+            eq_high: 1.0,
+            filter_mode: FilterMode::Bypass,
+            filter_cutoff_hz: 1_000.0,
+            filter_q: 0.707,
+            filter_mix: 1.0,
+            color_filter: 0.0,
+            pan: 0.0,
+            gate_mix: 0.0,
+            crush_mix: 0.0,
+            drive_mix: 0.0,
+            flanger_mix: 0.0,
+            roll_active: false,
+            crossfader_assign: CrossfaderAssign::Thru,
+        }
+    }
+}
+
+/// Per-deck DSP channel strip (Roll -> EQ -> Filter -> ColorFilter -> Insert FX -> Panner -> Gain/Fader -> Post-Fader Sends).
+pub struct DeckChannel {
+    pub id: DeckId,
+    pub eq: IsolatorEq3,
+    pub filter: DjFilter,
+    pub color_filter: BipolarColorFilter,
+    pub roll: BeatRepeatRoll,
+    pub gate: TempoGate,
+    pub crusher: Bitcrusher,
+    pub saturator: Saturator,
+    pub flanger: StereoFlanger,
+    pub panner: StereoPanner,
+    pub params: DeckParams,
+    gain_smoother: OnePoleSmoother,
+    fader_smoother: OnePoleSmoother,
+    pub sends: HashMap<BusId, f64>,
+    pub work_block: StereoBlock,
+}
+
+impl DeckChannel {
+    pub fn new(id: DeckId, sample_rate: u32, block_size: usize) -> Self {
+        Self {
+            id,
+            eq: IsolatorEq3::new(sample_rate),
+            filter: DjFilter::new(sample_rate),
+            color_filter: BipolarColorFilter::new(sample_rate),
+            roll: BeatRepeatRoll::new(sample_rate),
+            gate: TempoGate::new(sample_rate),
+            crusher: Bitcrusher::new(sample_rate),
+            saturator: Saturator::new(sample_rate),
+            flanger: StereoFlanger::new(sample_rate),
+            panner: StereoPanner::new(sample_rate),
+            params: DeckParams::default(),
+            gain_smoother: OnePoleSmoother::new(1.0, 8.0, sample_rate),
+            fader_smoother: OnePoleSmoother::new(1.0, 8.0, sample_rate),
+            sends: HashMap::new(),
+            work_block: StereoBlock::new(block_size),
+        }
+    }
+
+    pub fn process_in_place(&mut self, crossfader_gain: f64, bpm: f64) {
+        self.roll.set_params(self.params.roll_active, 0.5, bpm);
+        self.roll.process(&mut self.work_block);
+
+        self.eq
+            .set_gains(self.params.eq_low, self.params.eq_mid, self.params.eq_high);
+        self.eq.process(&mut self.work_block);
+
+        self.filter.set_params(
+            self.params.filter_mode,
+            self.params.filter_cutoff_hz,
+            self.params.filter_q,
+            self.params.filter_mix,
+        );
+        self.filter.process(&mut self.work_block);
+
+        self.color_filter.set_color(self.params.color_filter);
+        self.color_filter.process(&mut self.work_block);
+
+        self.saturator.set_params(self.params.drive_mix, 4.5);
+        self.saturator.process(&mut self.work_block);
+
+        self.crusher.set_params(self.params.crush_mix, 6.0, 6);
+        self.crusher.process(&mut self.work_block);
+
+        self.flanger.set_params(self.params.flanger_mix, 0.35, 0.45);
+        self.flanger.process(&mut self.work_block);
+
+        self.gate.set_params(self.params.gate_mix, 0.5, 0.5);
+        self.gate.process(&mut self.work_block, bpm);
+
+        self.panner.set_pan(self.params.pan);
+        self.panner.process(&mut self.work_block);
+
+        self.gain_smoother.set_target(db_to_lin(self.params.gain_db));
+        self.fader_smoother
+            .set_target(self.params.fader.clamp(0.0, 1.0) * crossfader_gain);
+
+        for (l, r) in self
+            .work_block
+            .left
+            .iter_mut()
+            .zip(self.work_block.right.iter_mut())
+        {
+            let g = self.gain_smoother.next() * self.fader_smoother.next();
+            *l *= g;
+            *r *= g;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.eq.reset();
+        self.filter.reset();
+        self.color_filter.reset();
+        self.roll.reset();
+        self.gate.reset();
+        self.crusher.reset();
+        self.saturator.reset();
+        self.flanger.reset();
+        self.work_block.clear();
+    }
+}
+
+pub enum FxProcessor {
+    Echo(StereoPingPongDelay),
+    Reverb(StereoReverb),
+}
+
+pub struct FxBus {
+    pub id: BusId,
+    pub processor: FxProcessor,
+    pub return_gain: f64,
+    pub accum_block: StereoBlock,
+}
+
+impl FxBus {
+    pub fn new_echo(id: BusId, sample_rate: u32, block_size: usize) -> Self {
+        Self {
+            id,
+            processor: FxProcessor::Echo(StereoPingPongDelay::new(sample_rate, 4.0)),
+            return_gain: 1.0,
+            accum_block: StereoBlock::new(block_size),
+        }
+    }
+
+    pub fn new_reverb(id: BusId, sample_rate: u32, block_size: usize) -> Self {
+        Self {
+            id,
+            processor: FxProcessor::Reverb(StereoReverb::new(sample_rate)),
+            return_gain: 1.0,
+            accum_block: StereoBlock::new(block_size),
+        }
+    }
+
+    pub fn process_into(&mut self, master: &mut StereoBlock) {
+        match &mut self.processor {
+            FxProcessor::Echo(delay) => delay.process_wet(&mut self.accum_block),
+            FxProcessor::Reverb(rev) => rev.process_wet(&mut self.accum_block),
+        }
+        master.accumulate_scaled(&self.accum_block, self.return_gain);
+        self.accum_block.clear();
+    }
+}
+
+/// N-deck / N-bus pull-based mixer graph with `f64` summing and lookahead true-peak limiting.
+pub struct AudioGraph {
+    pub sample_rate: u32,
+    pub block_size: usize,
+    pub decks: HashMap<DeckId, DeckChannel>,
+    pub fx_buses: HashMap<BusId, FxBus>,
+    pub crossfader: f64, // -1.0 (Side A) .. 0.0 (Center) .. +1.0 (Side B)
+    pub bpm: f64,
+    pub master_block: StereoBlock,
+    pub limiter: TruePeakLimiter,
+}
+
+impl AudioGraph {
+    pub fn new(
+        sample_rate: u32,
+        block_size: usize,
+        deck_ids: &[DeckId],
+        ceiling_dbtp: f64,
+    ) -> Result<Self, MixError> {
+        let mut decks = HashMap::new();
+        for id in deck_ids {
+            decks.insert(id.clone(), DeckChannel::new(id.clone(), sample_rate, block_size));
+        }
+
+        let mut fx_buses = HashMap::new();
+        fx_buses.insert(
+            "echo".to_string(),
+            FxBus::new_echo("echo".to_string(), sample_rate, block_size),
+        );
+        fx_buses.insert(
+            "reverb".to_string(),
+            FxBus::new_reverb("reverb".to_string(), sample_rate, block_size),
+        );
+
+        Ok(Self {
+            sample_rate,
+            block_size,
+            decks,
+            fx_buses,
+            crossfader: 0.0,
+            bpm: 124.0,
+            master_block: StereoBlock::new(block_size),
+            limiter: TruePeakLimiter::new(sample_rate, ceiling_dbtp),
+        })
+    }
+
+    /// Equal-power crossfader law for Side A / Side B.
+    fn crossfader_gain(&self, assign: CrossfaderAssign) -> f64 {
+        let x = ((self.crossfader + 1.0) * 0.5).clamp(0.0, 1.0); // 0.0 = A, 1.0 = B
+        match assign {
+            CrossfaderAssign::Thru => 1.0,
+            CrossfaderAssign::SideA => (x * std::f64::consts::FRAC_PI_2).cos(),
+            CrossfaderAssign::SideB => (x * std::f64::consts::FRAC_PI_2).sin(),
+        }
+    }
+
+    /// Processes one block: each deck's `work_block` should be populated before calling.
+    /// Outputs final limited stereo `f64` audio in `self.master_block`.
+    pub fn process_block(&mut self) {
+        self.master_block.clear();
+
+        let xf_a = self.crossfader_gain(CrossfaderAssign::SideA);
+        let xf_b = self.crossfader_gain(CrossfaderAssign::SideB);
+
+        let bpm = self.bpm;
+        for deck in self.decks.values_mut() {
+            let xf = match deck.params.crossfader_assign {
+                CrossfaderAssign::SideA => xf_a,
+                CrossfaderAssign::SideB => xf_b,
+                CrossfaderAssign::Thru => 1.0,
+            };
+            deck.process_in_place(xf, bpm);
+
+            // Accumulate post-fader sends into FX buses
+            for (bus_id, &send_level) in &deck.sends {
+                if send_level > 1e-6 {
+                    if let Some(bus) = self.fx_buses.get_mut(bus_id) {
+                        bus.accum_block
+                            .accumulate_scaled(&deck.work_block, send_level);
+                    }
+                }
+            }
+
+            self.master_block.accumulate_scaled(&deck.work_block, 1.0);
+        }
+
+        for bus in self.fx_buses.values_mut() {
+            bus.process_into(&mut self.master_block);
+        }
+
+        self.limiter.process(&mut self.master_block);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_graph_sums_decks_and_crossfader_laws() {
+        let decks = vec!["A".to_string(), "B".to_string()];
+        let mut graph = AudioGraph::new(48_000, 512, &decks, -1.0).expect("graph");
+
+        // Warm up smoothers & test Side A solo via crossfader = -1.0
+        graph.crossfader = -1.0;
+        graph.decks.get_mut("A").unwrap().params.crossfader_assign = CrossfaderAssign::SideA;
+        graph.decks.get_mut("B").unwrap().params.crossfader_assign = CrossfaderAssign::SideB;
+
+        for _ in 0..8 {
+            graph.decks.get_mut("A").unwrap().work_block.left.fill(0.4);
+            graph.decks.get_mut("A").unwrap().work_block.right.fill(0.4);
+            graph.decks.get_mut("B").unwrap().work_block.left.fill(0.8);
+            graph.decks.get_mut("B").unwrap().work_block.right.fill(0.8);
+            graph.process_block();
+        }
+
+        let avg = graph.master_block.left.iter().sum::<f64>() / 512.0;
+        assert!((avg - 0.4).abs() < 0.05, "expected ~0.4 from Deck A only, got {avg}");
+    }
+}

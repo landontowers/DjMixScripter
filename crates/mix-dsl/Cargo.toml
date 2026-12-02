@@ -1,0 +1,9 @@
+[package]
+name = "mix-dsl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mix-types = { path = "../mix-types" }
+thiserror.workspace = true

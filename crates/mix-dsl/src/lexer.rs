@@ -1,0 +1,241 @@
+use crate::error::DslError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    Ident(String),
+    StringLit(String),
+    Number(f64),
+    TimecodeSec(f64), // e.g. 03:10.000s or 190.5s
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Eq,
+    Comma,
+    Dot,
+    Colon,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+pub fn tokenize(src: &str) -> Result<Vec<Token>, DslError> {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut tokens = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        let start = i;
+        match b {
+            b'{' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::LBrace, span: Span { start, end: i } });
+            }
+            b'}' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::RBrace, span: Span { start, end: i } });
+            }
+            b'(' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::LParen, span: Span { start, end: i } });
+            }
+            b')' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::RParen, span: Span { start, end: i } });
+            }
+            b'[' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::LBracket, span: Span { start, end: i } });
+            }
+            b']' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::RBracket, span: Span { start, end: i } });
+            }
+            b'=' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::Eq, span: Span { start, end: i } });
+            }
+            b',' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::Comma, span: Span { start, end: i } });
+            }
+            b'.' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::Dot, span: Span { start, end: i } });
+            }
+            b':' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::Colon, span: Span { start, end: i } });
+            }
+            b'+' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::Plus, span: Span { start, end: i } });
+            }
+            b'-' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::Minus, span: Span { start, end: i } });
+            }
+            b'*' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::Star, span: Span { start, end: i } });
+            }
+            b'/' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::Slash, span: Span { start, end: i } });
+            }
+            b'%' => {
+                i += 1;
+                tokens.push(Token { kind: TokenKind::Percent, span: Span { start, end: i } });
+            }
+            b'"' => {
+                i += 1;
+                let mut val = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        val.push(bytes[i + 1] as char);
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        val.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err(DslError::Lex {
+                        pos: start,
+                        msg: "unterminated string literal".into(),
+                    });
+                }
+                tokens.push(Token {
+                    kind: TokenKind::StringLit(val),
+                    span: Span { start, end: i },
+                });
+            }
+            c if c.is_ascii_digit() => {
+                // Could be a number (124.0) or mm:ss.sss timecode (03:10.000s)
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b':')
+                {
+                    i += 1;
+                }
+                let raw = &src[start..i];
+                if raw.contains(':') {
+                    // Consume optional trailing 's'
+                    if i < bytes.len() && bytes[i] == b's' {
+                        i += 1;
+                    }
+                    let secs = parse_mmss(raw).ok_or_else(|| DslError::Lex {
+                        pos: start,
+                        msg: format!("invalid timecode '{raw}'"),
+                    })?;
+                    tokens.push(Token {
+                        kind: TokenKind::TimecodeSec(secs),
+                        span: Span { start, end: i },
+                    });
+                } else {
+                    let num: f64 = raw.parse().map_err(|_| DslError::Lex {
+                        pos: start,
+                        msg: format!("invalid number '{raw}'"),
+                    })?;
+                    tokens.push(Token {
+                        kind: TokenKind::Number(num),
+                        span: Span { start, end: i },
+                    });
+                }
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                tokens.push(Token {
+                    kind: TokenKind::Ident(src[start..i].to_string()),
+                    span: Span { start, end: i },
+                });
+            }
+            other => {
+                return Err(DslError::Lex {
+                    pos: start,
+                    msg: format!("unexpected character '{}'", other as char),
+                });
+            }
+        }
+    }
+
+    tokens.push(Token {
+        kind: TokenKind::Eof,
+        span: Span {
+            start: src.len(),
+            end: src.len(),
+        },
+    });
+    Ok(tokens)
+}
+
+fn parse_mmss(raw: &str) -> Option<f64> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() == 2 {
+        let mins: f64 = parts[0].parse().ok()?;
+        let secs: f64 = parts[1].parse().ok()?;
+        Some(mins * 60.0 + secs)
+    } else if parts.len() == 3 {
+        let hrs: f64 = parts[0].parse().ok()?;
+        let mins: f64 = parts[1].parse().ok()?;
+        let secs: f64 = parts[2].parse().ok()?;
+        Some(hrs * 3600.0 + mins * 60.0 + secs)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenizes_comments_timecodes_and_units() {
+        let toks = tokenize("# hi\nramp deck[A].fader from 50% at 03:10.500s to 100%").unwrap();
+        assert!(matches!(toks[0].kind, TokenKind::Ident(ref s) if s == "ramp"));
+        assert!(toks.iter().any(|t| matches!(t.kind, TokenKind::TimecodeSec(s) if (s - 190.5).abs() < 1e-9)));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::Percent));
+    }
+
+    #[test]
+    fn rejects_unterminated_string_and_bad_char() {
+        assert!(tokenize("\"unclosed").is_err());
+        assert!(tokenize("@").is_err());
+    }
+}

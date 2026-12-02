@@ -1,0 +1,15 @@
+[package]
+name = "mix-analysis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mix-types = { path = "../mix-types" }
+mix-dsp = { path = "../mix-dsp" }
+serde.workspace = true
+serde_json.workspace = true
+claxon.workspace = true
+flacenc.workspace = true
+stratum-dsp.workspace = true
+blake3.workspace = true

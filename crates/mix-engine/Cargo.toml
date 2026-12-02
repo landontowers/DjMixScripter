@@ -1,0 +1,14 @@
+[package]
+name = "mix-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mix-types = { path = "../mix-types" }
+mix-dsp = { path = "../mix-dsp" }
+mix-analysis = { path = "../mix-analysis" }
+mix-dsl = { path = "../mix-dsl" }
+serde.workspace = true
+serde_json.workspace = true
+cpal.workspace = true

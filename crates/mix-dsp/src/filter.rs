@@ -1,0 +1,200 @@
+use mix_types::FilterMode;
+
+use crate::buffer::StereoBlock;
+use crate::smoother::OnePoleSmoother;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SvFilterChannel {
+    ic1eq: f64,
+    ic2eq: f64,
+}
+
+impl SvFilterChannel {
+    #[inline]
+    fn process(&mut self, v0: f64, mode: FilterMode, g: f64, k: f64) -> f64 {
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+
+        let v3 = v0 - self.ic2eq;
+        let v1 = a1 * self.ic1eq + a2 * v3;
+        let v2 = self.ic2eq + a2 * self.ic1eq + a3 * v3;
+
+        self.ic1eq = 2.0 * v1 - self.ic1eq;
+        self.ic2eq = 2.0 * v2 - self.ic2eq;
+
+        match mode {
+            FilterMode::Bypass => v0,
+            FilterMode::LowPass => v2,
+            FilterMode::BandPass => v1,
+            FilterMode::HighPass => v0 - k * v1 - v2,
+            FilterMode::Notch => v0 - k * v1,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ic1eq = 0.0;
+        self.ic2eq = 0.0;
+    }
+}
+
+/// 2x-oversampled Zero-Delay Feedback State-Variable Filter (ZDF-SVF)
+/// for smooth, resonant DJ LPF/HPF/BPF sweeps without instability.
+pub struct DjFilter {
+    sample_rate: u32,
+    mode: FilterMode,
+    left: SvFilterChannel,
+    right: SvFilterChannel,
+    cutoff_hz: OnePoleSmoother,
+    resonance_q: OnePoleSmoother,
+    mix: OnePoleSmoother,
+    prev_l: f64,
+    prev_r: f64,
+}
+
+impl DjFilter {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            mode: FilterMode::Bypass,
+            left: SvFilterChannel::default(),
+            right: SvFilterChannel::default(),
+            cutoff_hz: OnePoleSmoother::new(1_000.0, 10.0, sample_rate),
+            resonance_q: OnePoleSmoother::new(0.707, 10.0, sample_rate),
+            mix: OnePoleSmoother::new(1.0, 8.0, sample_rate),
+            prev_l: 0.0,
+            prev_r: 0.0,
+        }
+    }
+
+    pub fn set_params(&mut self, mode: FilterMode, cutoff_hz: f64, resonance_q: f64, mix: f64) {
+        self.mode = mode;
+        let max_freq = (self.sample_rate as f64 * 0.45).min(20_000.0);
+        self.cutoff_hz.set_target(cutoff_hz.clamp(20.0, max_freq));
+        self.resonance_q.set_target(resonance_q.clamp(0.5, 12.0));
+        self.mix.set_target(mix.clamp(0.0, 1.0));
+    }
+
+    pub fn process(&mut self, block: &mut StereoBlock) {
+        if self.mode == FilterMode::Bypass {
+            return;
+        }
+        // 2x oversampled internal sample rate
+        let os_sr = self.sample_rate as f64 * 2.0;
+
+        for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
+            let cutoff = self.cutoff_hz.next();
+            let q = self.resonance_q.next();
+            let wet = self.mix.next();
+
+            let g = (std::f64::consts::PI * cutoff / os_sr).tan();
+            let k = 1.0 / q;
+
+            let dry_l = *l;
+            let dry_r = *r;
+
+            // Linearly interpolated 2x oversampling
+            let mid_l = 0.5 * (self.prev_l + dry_l);
+            let mid_r = 0.5 * (self.prev_r + dry_r);
+            self.prev_l = dry_l;
+            self.prev_r = dry_r;
+
+            let _ = self.left.process(mid_l, self.mode, g, k);
+            let out_l = self.left.process(dry_l, self.mode, g, k);
+
+            let _ = self.right.process(mid_r, self.mode, g, k);
+            let out_r = self.right.process(dry_r, self.mode, g, k);
+
+            *l = dry_l * (1.0 - wet) + out_l * wet;
+            *r = dry_r * (1.0 - wet) + out_r * wet;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.left.reset();
+        self.right.reset();
+        self.prev_l = 0.0;
+        self.prev_r = 0.0;
+    }
+}
+
+/// Pioneer-style bipolar DJ Color Filter:
+/// `0.0` = bypass, `< 0.0` = LPF sweep (`18 kHz -> 80 Hz`), `> 0.0` = HPF sweep (`20 Hz -> 8 kHz`).
+pub struct BipolarColorFilter {
+    inner: DjFilter,
+    color: f64,
+}
+
+impl BipolarColorFilter {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            inner: DjFilter::new(sample_rate),
+            color: 0.0,
+        }
+    }
+
+    pub fn set_color(&mut self, color: f64) {
+        self.color = color.clamp(-1.0, 1.0);
+        if self.color.abs() < 0.015 {
+            self.inner.set_params(FilterMode::Bypass, 1_000.0, 0.707, 1.0);
+        } else if self.color < 0.0 {
+            let t = (-self.color).clamp(0.0, 1.0);
+            let hz = 18_000.0 * (80.0 / 18_000.0_f64).powf(t);
+            self.inner.set_params(FilterMode::LowPass, hz, 1.1, 1.0);
+        } else {
+            let t = self.color.clamp(0.0, 1.0);
+            let hz = 20.0 * (8_000.0 / 20.0_f64).powf(t);
+            self.inner.set_params(FilterMode::HighPass, hz, 1.1, 1.0);
+        }
+    }
+
+    pub fn process(&mut self, block: &mut StereoBlock) {
+        self.inner.process(block);
+    }
+
+    pub fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svf_lpf_and_hpf_attenuate_stopbands() {
+        let sr = 48_000;
+        let mut lpf = DjFilter::new(sr);
+        lpf.set_params(FilterMode::LowPass, 200.0, 0.707, 1.0);
+        lpf.cutoff_hz.snap(200.0);
+
+        let mut block = StereoBlock::new(4096);
+        for i in 0..4096 {
+            let s = (2.0 * std::f64::consts::PI * 8000.0 * i as f64 / sr as f64).sin();
+            block.left[i] = s;
+            block.right[i] = s;
+        }
+        lpf.process(&mut block);
+        let lpf_peak = block.left[2048..].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(lpf_peak < 0.02, "8 kHz should be attenuated by 200 Hz LPF, got {lpf_peak}");
+
+        let mut hpf = DjFilter::new(sr);
+        hpf.set_params(FilterMode::HighPass, 2000.0, 0.707, 1.0);
+        hpf.cutoff_hz.snap(2000.0);
+        for i in 0..4096 {
+            let s = (2.0 * std::f64::consts::PI * 60.0 * i as f64 / sr as f64).sin();
+            block.left[i] = s;
+            block.right[i] = s;
+        }
+        hpf.process(&mut block);
+        let hpf_peak = block.left[2048..].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(hpf_peak < 0.02, "60 Hz should be attenuated by 2 kHz HPF, got {hpf_peak}");
+
+        hpf.reset();
+        hpf.set_params(FilterMode::Bypass, 1000.0, 0.707, 1.0);
+        block.left.fill(0.5);
+        block.right.fill(0.5);
+        hpf.process(&mut block);
+        assert!((block.left[0] - 0.5).abs() < 1e-9);
+    }
+}

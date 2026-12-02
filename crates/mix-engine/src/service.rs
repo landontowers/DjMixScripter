@@ -1,0 +1,229 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use mix_analysis::{AnalysisCache, DecodedFlac, PeakBucket, WaveformPeaks, encode_flac_24bit};
+use mix_dsl::{AstPatch, apply_patch, compile_script, parse_script};
+use mix_types::{CompiledMix, MixError, TrackAsset};
+use serde::{Deserialize, Serialize};
+
+use crate::metadata::export_metadata;
+use crate::player::play_audio_blocking;
+use crate::renderer::{MixPlaybackEngine, RenderOptions, decode_mix_tracks, render_mix_range};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectSnapshot {
+    pub script_path: Option<PathBuf>,
+    pub script_text: String,
+    pub compiled: CompiledMix,
+}
+
+/// Transport-agnostic backend service API used by `mix-cli` and the future Tauri GUI.
+pub struct EngineService {
+    cache: AnalysisCache,
+    peaks: HashMap<String, WaveformPeaks>,
+    decoded_tracks: HashMap<String, Arc<DecodedFlac>>,
+    script_path: Option<PathBuf>,
+    script_text: String,
+    compiled: Option<CompiledMix>,
+}
+
+impl EngineService {
+    pub fn new(cache_dir: PathBuf) -> Result<Self, MixError> {
+        Ok(Self {
+            cache: AnalysisCache::new(cache_dir)?,
+            peaks: HashMap::new(),
+            decoded_tracks: HashMap::new(),
+            script_path: None,
+            script_text: String::new(),
+            compiled: None,
+        })
+    }
+
+    pub fn load_script(&mut self, path: &Path) -> Result<ProjectSnapshot, MixError> {
+        let text = std::fs::read_to_string(path)?;
+        self.script_path = Some(path.to_path_buf());
+        self.compile_text(&text)
+    }
+
+    pub fn update_script_text(&mut self, text: &str) -> Result<ProjectSnapshot, MixError> {
+        self.compile_text(text)
+    }
+
+    pub fn apply_ast_patch(&mut self, patch: AstPatch) -> Result<ProjectSnapshot, MixError> {
+        let updated = apply_patch(&self.script_text, &patch)
+            .map_err(|e| MixError::DspProcess(e.to_string()))?;
+        if let Some(path) = &self.script_path {
+            std::fs::write(path, &updated)?;
+        }
+        self.compile_text(&updated)
+    }
+
+    pub fn compiled(&self) -> Result<&CompiledMix, MixError> {
+        self.compiled
+            .as_ref()
+            .ok_or_else(|| MixError::DspInit("no script loaded".into()))
+    }
+
+    pub fn render_full(
+        &self,
+        output_flac: &Path,
+        opts: &RenderOptions,
+        on_progress: Option<&mut dyn FnMut(f64)>,
+    ) -> Result<(), MixError> {
+        let mix = self.compiled()?;
+        let audio = render_mix_range(mix, 0.0, None, opts, on_progress)?;
+        encode_flac_24bit(output_flac, audio.sample_rate, &audio.left, &audio.right)
+    }
+
+    pub fn render_range(
+        &self,
+        start_sec: f64,
+        end_sec: f64,
+        output_flac: &Path,
+        opts: &RenderOptions,
+    ) -> Result<(), MixError> {
+        let mix = self.compiled()?;
+        let audio = render_mix_range(mix, start_sec, Some(end_sec), opts, None)?;
+        encode_flac_24bit(output_flac, audio.sample_rate, &audio.left, &audio.right)
+    }
+
+    pub fn play_range(
+        &self,
+        start_sec: f64,
+        end_sec: Option<f64>,
+        opts: &RenderOptions,
+    ) -> Result<(), MixError> {
+        let mix = self.compiled()?;
+        let audio = render_mix_range(mix, start_sec, end_sec, opts, None)?;
+        play_audio_blocking(&audio)
+    }
+
+    pub fn export_metadata(
+        &self,
+        audio_filename: &str,
+        cue_path: Option<&Path>,
+        json_path: Option<&Path>,
+        txt_path: Option<&Path>,
+    ) -> Result<(), MixError> {
+        let mix = self.compiled()?;
+        export_metadata(mix, audio_filename, cue_path, json_path, txt_path)
+    }
+
+    pub fn create_live_engine(
+        &mut self,
+        start_sec: f64,
+        end_sec: Option<f64>,
+        opts: RenderOptions,
+    ) -> Result<MixPlaybackEngine, MixError> {
+        let mix = self.compiled()?.clone();
+        if self.decoded_tracks.len() < mix.tracks.len() {
+            self.decoded_tracks = decode_mix_tracks(&mix)?;
+        }
+        MixPlaybackEngine::new(mix, self.decoded_tracks.clone(), start_sec, end_sec, opts)
+    }
+
+    pub fn render_slice_audio(
+        &self,
+        start_sec: f64,
+        end_sec: Option<f64>,
+        opts: &RenderOptions,
+    ) -> Result<crate::renderer::RenderedAudio, MixError> {
+        let mix = self.compiled()?;
+        render_mix_range(mix, start_sec, end_sec, opts, None)
+    }
+
+    /// Re-bins cached `WaveformPeaks` for `track_id` into `target_buckets` for GUI rendering.
+    pub fn get_waveform_peaks(
+        &self,
+        track_id: &str,
+        start_sample: u64,
+        end_sample: u64,
+        target_buckets: usize,
+    ) -> Result<Vec<PeakBucket>, MixError> {
+        let wp = self
+            .peaks
+            .get(track_id)
+            .ok_or_else(|| MixError::DspInit(format!("no waveform peaks for '{track_id}'")))?;
+        if wp.buckets.is_empty() || target_buckets == 0 {
+            return Ok(Vec::new());
+        }
+        let step = wp.samples_per_bucket.max(1) as u64;
+        let b_start = (start_sample / step) as usize;
+        let b_end = ((end_sample.div_ceil(step)) as usize).min(wp.buckets.len());
+        if b_start >= b_end {
+            return Ok(Vec::new());
+        }
+        let slice = &wp.buckets[b_start..b_end];
+        let mut out = Vec::with_capacity(target_buckets);
+        for i in 0..target_buckets {
+            let s0 = i * slice.len() / target_buckets;
+            let s1 = ((i + 1) * slice.len() / target_buckets).max(s0 + 1).min(slice.len());
+            let mut min_v = f32::MAX;
+            let mut max_v = f32::MIN;
+            let mut rms_sq = 0.0_f32;
+            for b in &slice[s0..s1] {
+                min_v = min_v.min(b.min);
+                max_v = max_v.max(b.max);
+                rms_sq += b.rms * b.rms;
+            }
+            let count = (s1 - s0) as f32;
+            out.push(PeakBucket {
+                min: min_v,
+                max: max_v,
+                rms: (rms_sq / count).sqrt(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn compile_text(&mut self, text: &str) -> Result<ProjectSnapshot, MixError> {
+        let ast = parse_script(text).map_err(|e| MixError::DspInit(e.to_string()))?;
+
+        // Pre-analyze any referenced track files that exist on disk
+        let mut assets: HashMap<String, TrackAsset> = HashMap::new();
+        let base_dir = self
+            .script_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        for item in &ast.items {
+            if let mix_dsl::ast::TopItem::Track(t) = &item.node {
+                let candidate = Path::new(&t.path);
+                let resolved = if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else {
+                    base_dir.join(candidate)
+                };
+                if resolved.exists() {
+                    let mut analyzed = self.cache.load_or_analyze(t.id.clone(), &resolved)?;
+                    analyzed.asset.path = resolved;
+                    self.peaks.insert(t.id.clone(), analyzed.peaks);
+                    assets.insert(t.id.clone(), analyzed.asset);
+                }
+            }
+        }
+
+        let mut compiled = compile_script(&ast, &assets)
+            .map_err(|e| MixError::DspInit(e.to_string()))?;
+
+        // Ensure resolved paths from `assets` are preserved even after DSL overrides
+        for (id, asset) in assets {
+            if let Some(target) = compiled.tracks.get_mut(&id) {
+                target.path = asset.path;
+            }
+        }
+
+        self.script_text = text.to_string();
+        self.decoded_tracks.clear();
+        self.compiled = Some(compiled.clone());
+
+        Ok(ProjectSnapshot {
+            script_path: self.script_path.clone(),
+            script_text: self.script_text.clone(),
+            compiled,
+        })
+    }
+}

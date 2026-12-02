@@ -1,0 +1,656 @@
+use crate::ast::*;
+use crate::error::DslError;
+use crate::lexer::{Span, Token, TokenKind, tokenize};
+
+pub fn parse_script(src: &str) -> Result<MixScript, DslError> {
+    let tokens = tokenize(src)?;
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        next_id: 1,
+    };
+    p.parse_mix_script()
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+    next_id: NodeId,
+}
+
+impl Parser {
+    fn alloc_id(&mut self) -> NodeId {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn peek(&self) -> &Token {
+        self.tokens.get(self.pos).unwrap_or_else(|| self.tokens.last().unwrap())
+    }
+
+    fn bump(&mut self) -> Token {
+        let tok = self.peek().clone();
+        if !matches!(tok.kind, TokenKind::Eof) {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn expect_ident(&mut self) -> Result<(String, Span), DslError> {
+        let tok = self.bump();
+        match tok.kind {
+            TokenKind::Ident(s) => Ok((s, tok.span)),
+            _ => Err(DslError::Parse {
+                start: tok.span.start,
+                end: tok.span.end,
+                msg: format!("expected identifier, got {:?}", tok.kind),
+            }),
+        }
+    }
+
+    fn expect_keyword(&mut self, kw: &str) -> Result<Span, DslError> {
+        let tok = self.bump();
+        match &tok.kind {
+            TokenKind::Ident(s) if s == kw => Ok(tok.span),
+            _ => Err(DslError::Parse {
+                start: tok.span.start,
+                end: tok.span.end,
+                msg: format!("expected keyword '{kw}', got {:?}", tok.kind),
+            }),
+        }
+    }
+
+    fn expect_string(&mut self) -> Result<(String, Span), DslError> {
+        let tok = self.bump();
+        match tok.kind {
+            TokenKind::StringLit(s) => Ok((s, tok.span)),
+            _ => Err(DslError::Parse {
+                start: tok.span.start,
+                end: tok.span.end,
+                msg: format!("expected string literal, got {:?}", tok.kind),
+            }),
+        }
+    }
+
+    fn expect_kind(&mut self, expected: &TokenKind) -> Result<Span, DslError> {
+        let tok = self.bump();
+        if std::mem::discriminant(&tok.kind) == std::mem::discriminant(expected) {
+            Ok(tok.span)
+        } else {
+            Err(DslError::Parse {
+                start: tok.span.start,
+                end: tok.span.end,
+                msg: format!("expected {:?}, got {:?}", expected, tok.kind),
+            })
+        }
+    }
+
+    fn peek_is_keyword(&self, kw: &str) -> bool {
+        matches!(&self.peek().kind, TokenKind::Ident(s) if s == kw)
+    }
+
+    fn parse_mix_script(&mut self) -> Result<MixScript, DslError> {
+        let mut items = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::Eof) {
+            items.push(self.parse_top_item()?);
+        }
+        Ok(MixScript { items })
+    }
+
+    fn parse_top_item(&mut self) -> Result<Spanned<TopItem>, DslError> {
+        let (kw, start_span) = self.expect_ident()?;
+        let item = match kw.as_str() {
+            "set" => {
+                let (props, end) = self.parse_assign_block()?;
+                Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: start_span.start, end },
+                    node: TopItem::Set(props),
+                }
+            }
+            "track" => {
+                let (id, _) = self.expect_ident()?;
+                let (path, _) = self.expect_string()?;
+                let (props, end) = if matches!(self.peek().kind, TokenKind::LBrace) {
+                    self.parse_assign_block()?
+                } else {
+                    (Vec::new(), self.peek().span.start)
+                };
+                Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: start_span.start, end },
+                    node: TopItem::Track(TrackDecl { id, path, props }),
+                }
+            }
+            "preset" => {
+                let (name, _) = self.expect_ident()?;
+                self.expect_kind(&TokenKind::Colon)?;
+                let (kind, _) = self.expect_ident()?;
+                let (props, end) = self.parse_assign_block()?;
+                Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: start_span.start, end },
+                    node: TopItem::Preset(PresetDecl { name, kind, props }),
+                }
+            }
+            "template" => {
+                let (name, _) = self.expect_ident()?;
+                self.expect_kind(&TokenKind::LParen)?;
+                let mut params = Vec::new();
+                while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                    let (p_name, _) = self.expect_ident()?;
+                    let default = if matches!(self.peek().kind, TokenKind::Eq) {
+                        self.bump();
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    params.push(TemplateParam { name: p_name, default });
+                    if matches!(self.peek().kind, TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+                self.expect_kind(&TokenKind::LBrace)?;
+                let mut body = Vec::new();
+                while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                    body.push(self.parse_timeline_stmt()?);
+                }
+                let end = self.expect_kind(&TokenKind::RBrace)?.end;
+                Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: start_span.start, end },
+                    node: TopItem::Template(TemplateDecl { name, params, body }),
+                }
+            }
+            "timeline" => {
+                self.expect_kind(&TokenKind::LBrace)?;
+                let mut stmts = Vec::new();
+                while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                    stmts.push(self.parse_timeline_stmt()?);
+                }
+                let end = self.expect_kind(&TokenKind::RBrace)?.end;
+                Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: start_span.start, end },
+                    node: TopItem::Timeline(stmts),
+                }
+            }
+            other => {
+                return Err(DslError::Parse {
+                    start: start_span.start,
+                    end: start_span.end,
+                    msg: format!("unexpected top-level item '{other}'"),
+                });
+            }
+        };
+        Ok(item)
+    }
+
+    fn parse_assign_block(&mut self) -> Result<(Vec<Assign>, usize), DslError> {
+        self.expect_kind(&TokenKind::LBrace)?;
+        let mut assigns = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let (key, k_span) = self.expect_ident()?;
+            self.expect_kind(&TokenKind::Eq)?;
+            let value = self.parse_expr()?;
+            let span = Span {
+                start: k_span.start,
+                end: value.span.end,
+            };
+            assigns.push(Assign { key, value, span });
+        }
+        let end = self.expect_kind(&TokenKind::RBrace)?.end;
+        Ok((assigns, end))
+    }
+
+    fn parse_timeline_stmt(&mut self) -> Result<Spanned<TimelineStmt>, DslError> {
+        let (kw, start_span) = self.expect_ident()?;
+        match kw.as_str() {
+            "play" => {
+                let (track_id, _) = self.expect_ident()?;
+                self.expect_keyword("on")?;
+                self.expect_keyword("deck")?;
+                let (deck, _) = self.expect_ident()?;
+                self.expect_keyword("at")?;
+                let at = self.parse_time_expr()?;
+                let (props, end) = if matches!(self.peek().kind, TokenKind::LBrace) {
+                    self.parse_assign_block()?
+                } else {
+                    (Vec::new(), at.span.end)
+                };
+                Ok(Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: start_span.start, end },
+                    node: TimelineStmt::Play(PlayStmt {
+                        track_id,
+                        deck,
+                        at,
+                        props,
+                    }),
+                })
+            }
+            "at" => {
+                let at = self.parse_time_expr()?;
+                self.expect_kind(&TokenKind::LBrace)?;
+                let mut body = Vec::new();
+                while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                    body.push(self.parse_timeline_stmt()?);
+                }
+                let end = self.expect_kind(&TokenKind::RBrace)?.end;
+                Ok(Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: start_span.start, end },
+                    node: TimelineStmt::At(AtBlock { at, body }),
+                })
+            }
+            "ramp" => {
+                let target = self.parse_target()?;
+                self.expect_keyword("from")?;
+                let from_val = self.parse_expr()?;
+                self.expect_keyword("at")?;
+                let from_at = self.parse_time_expr()?;
+                self.expect_keyword("to")?;
+                let to_val = self.parse_expr()?;
+                self.expect_keyword("at")?;
+                let to_at = self.parse_time_expr()?;
+                let mut end = to_at.span.end;
+                let curve = if self.peek_is_keyword("curve") {
+                    self.bump();
+                    let (c_name, c_span) = self.expect_ident()?;
+                    end = c_span.end;
+                    Some(Spanned {
+                        id: self.alloc_id(),
+                        span: c_span,
+                        node: c_name,
+                    })
+                } else {
+                    None
+                };
+                Ok(Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: start_span.start, end },
+                    node: TimelineStmt::Ramp(RampStmt {
+                        target,
+                        from_val,
+                        from_at,
+                        to_val,
+                        to_at,
+                        curve,
+                    }),
+                })
+            }
+            "set" => {
+                let target = self.parse_target()?;
+                self.expect_kind(&TokenKind::Eq)?;
+                let value = self.parse_expr()?;
+                let mut end = value.span.end;
+                let at = if self.peek_is_keyword("at") {
+                    self.bump();
+                    let t = self.parse_time_expr()?;
+                    end = t.span.end;
+                    Some(t)
+                } else {
+                    None
+                };
+                Ok(Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: start_span.start, end },
+                    node: TimelineStmt::SetParam(SetParamStmt { target, value, at }),
+                })
+            }
+            "use" => {
+                self.expect_keyword("preset")?;
+                let (preset_name, _) = self.expect_ident()?;
+                self.expect_keyword("on")?;
+                self.expect_keyword("deck")?;
+                let (deck, deck_span) = self.expect_ident()?;
+                let mut end = deck_span.end;
+                let at = if self.peek_is_keyword("at") {
+                    self.bump();
+                    let t = self.parse_time_expr()?;
+                    end = t.span.end;
+                    Some(t)
+                } else {
+                    None
+                };
+                Ok(Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: start_span.start, end },
+                    node: TimelineStmt::UsePreset(UsePresetStmt {
+                        preset_name,
+                        deck,
+                        at,
+                    }),
+                })
+            }
+            "apply" => {
+                let (template_name, _) = self.expect_ident()?;
+                self.expect_kind(&TokenKind::LParen)?;
+                let mut args = Vec::new();
+                while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                    let (a_name, a_span) = self.expect_ident()?;
+                    self.expect_kind(&TokenKind::Eq)?;
+                    let value = self.parse_expr()?;
+                    let span = Span {
+                        start: a_span.start,
+                        end: value.span.end,
+                    };
+                    args.push(TemplateArg {
+                        name: a_name,
+                        value,
+                        span,
+                    });
+                    if matches!(self.peek().kind, TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let end = self.expect_kind(&TokenKind::RParen)?.end;
+                Ok(Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: start_span.start, end },
+                    node: TimelineStmt::ApplyTemplate(ApplyTemplateStmt {
+                        template_name,
+                        args,
+                    }),
+                })
+            }
+            other => Err(DslError::Parse {
+                start: start_span.start,
+                end: start_span.end,
+                msg: format!("unexpected timeline statement '{other}'"),
+            }),
+        }
+    }
+
+    fn parse_target(&mut self) -> Result<TargetExpr, DslError> {
+        let (head, head_span) = self.expect_ident()?;
+        match head.as_str() {
+            "tempo" => Ok(TargetExpr::Tempo),
+            "crossfader" => Ok(TargetExpr::Crossfader),
+            "deck" | "bus" => {
+                self.expect_kind(&TokenKind::LBracket)?;
+                let (id, _) = self.expect_ident()?;
+                self.expect_kind(&TokenKind::RBracket)?;
+                let mut path = Vec::new();
+                while matches!(self.peek().kind, TokenKind::Dot) {
+                    self.bump();
+                    let (seg, _) = self.expect_ident()?;
+                    path.push(seg);
+                }
+                if head == "deck" {
+                    Ok(TargetExpr::DeckField {
+                        deck: ExprOrIdent::Ident(id),
+                        path,
+                    })
+                } else {
+                    Ok(TargetExpr::BusField {
+                        bus: ExprOrIdent::Ident(id),
+                        path,
+                    })
+                }
+            }
+            other => Err(DslError::Parse {
+                start: head_span.start,
+                end: head_span.end,
+                msg: format!("unknown automation target '{other}'"),
+            }),
+        }
+    }
+
+    fn parse_time_expr(&mut self) -> Result<Spanned<TimeExpr>, DslError> {
+        let start = self.peek().span.start;
+        if self.peek_is_keyword("bar") {
+            self.bump();
+            let tok = self.bump();
+            match tok.kind {
+                TokenKind::Number(n) => {
+                    let bar = n.trunc();
+                    let frac = (n - bar) * 10.0;
+                    let beat = if frac > 0.05 { frac.round() } else { 1.0 };
+                    return Ok(Spanned {
+                        id: self.alloc_id(),
+                        span: Span { start, end: tok.span.end },
+                        node: TimeExpr::BarBeat(bar, beat),
+                    });
+                }
+                _ => {
+                    return Err(DslError::Parse {
+                        start: tok.span.start,
+                        end: tok.span.end,
+                        msg: "expected bar number after 'bar'".into(),
+                    });
+                }
+            }
+        }
+
+        if let TokenKind::TimecodeSec(sec) = self.peek().kind {
+            let tok = self.bump();
+            return Ok(Spanned {
+                id: self.alloc_id(),
+                span: tok.span,
+                node: TimeExpr::Seconds(sec),
+            });
+        }
+
+        if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+            let expr = self.parse_expr()?;
+            let span = expr.span;
+            return Ok(Spanned {
+                id: self.alloc_id(),
+                span,
+                node: TimeExpr::RelativeBeats(expr),
+            });
+        }
+
+        let expr = self.parse_expr()?;
+        let span = expr.span;
+        if let Expr::Number(v, Unit::Seconds) = expr.node {
+            return Ok(Spanned {
+                id: self.alloc_id(),
+                span,
+                node: TimeExpr::Seconds(v),
+            });
+        }
+        Ok(Spanned {
+            id: self.alloc_id(),
+            span,
+            node: TimeExpr::AbsoluteBeats(expr),
+        })
+    }
+
+    fn parse_expr(&mut self) -> Result<Spanned<Expr>, DslError> {
+        let mut lhs = self.parse_term()?;
+        while matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+            let op = match self.bump().kind {
+                TokenKind::Plus => BinOp::Add,
+                TokenKind::Minus => BinOp::Sub,
+                _ => unreachable!(),
+            };
+            let rhs = self.parse_term()?;
+            let span = Span {
+                start: lhs.span.start,
+                end: rhs.span.end,
+            };
+            lhs = Spanned {
+                id: self.alloc_id(),
+                span,
+                node: Expr::Binary(Box::new(lhs), op, Box::new(rhs)),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_term(&mut self) -> Result<Spanned<Expr>, DslError> {
+        let mut lhs = self.parse_unary()?;
+        while matches!(self.peek().kind, TokenKind::Star | TokenKind::Slash) {
+            let op = match self.bump().kind {
+                TokenKind::Star => BinOp::Mul,
+                TokenKind::Slash => BinOp::Div,
+                _ => unreachable!(),
+            };
+            let rhs = self.parse_unary()?;
+            let span = Span {
+                start: lhs.span.start,
+                end: rhs.span.end,
+            };
+            lhs = Spanned {
+                id: self.alloc_id(),
+                span,
+                node: Expr::Binary(Box::new(lhs), op, Box::new(rhs)),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<Spanned<Expr>, DslError> {
+        if matches!(self.peek().kind, TokenKind::Plus) {
+            self.bump();
+            return self.parse_unary();
+        }
+        if matches!(self.peek().kind, TokenKind::Minus) {
+            let m_span = self.bump().span;
+            let inner = self.parse_unary()?;
+            let span = Span {
+                start: m_span.start,
+                end: inner.span.end,
+            };
+            return Ok(Spanned {
+                id: self.alloc_id(),
+                span,
+                node: Expr::Neg(Box::new(inner)),
+            });
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<Spanned<Expr>, DslError> {
+        let tok = self.bump();
+        match tok.kind {
+            TokenKind::Number(n) => {
+                let mut end = tok.span.end;
+                let unit = if matches!(self.peek().kind, TokenKind::Percent) {
+                    end = self.bump().span.end;
+                    Unit::Percent
+                } else if let TokenKind::Ident(ref u) = self.peek().kind {
+                    match u.as_str() {
+                        "dB" => {
+                            end = self.bump().span.end;
+                            Unit::Db
+                        }
+                        "Hz" => {
+                            end = self.bump().span.end;
+                            Unit::Hz
+                        }
+                        "kHz" => {
+                            end = self.bump().span.end;
+                            Unit::Khz
+                        }
+                        "b" => {
+                            end = self.bump().span.end;
+                            Unit::Beats
+                        }
+                        "s" => {
+                            end = self.bump().span.end;
+                            Unit::Seconds
+                        }
+                        _ => Unit::None,
+                    }
+                } else {
+                    Unit::None
+                };
+                Ok(Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: tok.span.start, end },
+                    node: Expr::Number(n, unit),
+                })
+            }
+            TokenKind::TimecodeSec(sec) => Ok(Spanned {
+                id: self.alloc_id(),
+                span: tok.span,
+                node: Expr::Number(sec, Unit::Seconds),
+            }),
+            TokenKind::Ident(s) if s == "bar" => {
+                let num_tok = self.bump();
+                match num_tok.kind {
+                    TokenKind::Number(n) => {
+                        let bar = n.trunc();
+                        let frac = (n - bar) * 10.0;
+                        let beat = if frac > 0.05 { frac.round() } else { 1.0 };
+                        let total_beats = (bar - 1.0) * 4.0 + (beat - 1.0);
+                        Ok(Spanned {
+                            id: self.alloc_id(),
+                            span: Span {
+                                start: tok.span.start,
+                                end: num_tok.span.end,
+                            },
+                            node: Expr::Number(total_beats, Unit::Beats),
+                        })
+                    }
+                    _ => Err(DslError::Parse {
+                        start: num_tok.span.start,
+                        end: num_tok.span.end,
+                        msg: "expected bar number after 'bar'".into(),
+                    }),
+                }
+            }
+            TokenKind::Ident(s) => Ok(Spanned {
+                id: self.alloc_id(),
+                span: tok.span,
+                node: Expr::Ident(s),
+            }),
+            TokenKind::StringLit(s) => Ok(Spanned {
+                id: self.alloc_id(),
+                span: tok.span,
+                node: Expr::StringLit(s),
+            }),
+            TokenKind::LParen => {
+                let inner = self.parse_expr()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                Ok(inner)
+            }
+            other => Err(DslError::Parse {
+                start: tok.span.start,
+                end: tok.span.end,
+                msg: format!("unexpected token in expression: {other:?}"),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_mix_script_with_templates_and_ramps() {
+        let src = r#"
+            set { sample_rate = 48000 initial_bpm = 124.0 }
+            track t1 "a.flac" { bpm = 124.0 downbeat = 0:00.400s }
+            preset warm : filter { mode = hpf resonance = 0.35 }
+            template swap(from_deck, to_deck, bars = 16) {
+                ramp deck[to_deck].fader from 0% at +0b to 100% at +bars*0.5b curve s_curve
+            }
+            timeline {
+                play t1 on deck A at bar 1.1 { cue_in = bar 1.1 duration = 64b }
+                at bar 49.1 {
+                    apply swap(from_deck = A, to_deck = B, bars = 16)
+                    ramp tempo from 124.0 at +0b to 126.0 at +16b curve linear
+                }
+            }
+        "#;
+        let ast = parse_script(src).expect("parse script");
+        assert_eq!(ast.items.len(), 5);
+    }
+
+    #[test]
+    fn reports_parse_errors_with_span() {
+        assert!(parse_script("unknown_block { }").is_err());
+        assert!(parse_script("timeline { ramp bad_target from 0% at 0b to 100% at 4b }").is_err());
+    }
+}

@@ -1,0 +1,169 @@
+# DJ Set Mixing Scripter — GUI Architecture & Design Document
+
+> **Status:** Detailed Design (Post-Backend MVP)  
+> **Scope:** Tauri v2 desktop host (`mix-tauri`), Svelte 5 + TypeScript frontend (`ui/`), Canvas 2D waveform/automation timeline, bidirectional `.mix` DSL sync, and transition auditioning workflows.  
+> **Related:** [FEASIBILITY.md](file:///home/latowers/Documents/Repos/DjMixScripter/docs/FEASIBILITY.md) | [BACKEND_DESIGN.md](file:///home/latowers/Documents/Repos/DjMixScripter/docs/BACKEND_DESIGN.md)
+
+---
+
+## 1. Design Goals & Architectural Principles
+
+1. **Thin Frontend, Smart Backend:** The UI owns **zero** DSP, beatgrid math, or DSL parsing. All state derives from `mix_engine::ProjectSnapshot`, `WaveformPeaks`, and backend events over Tauri IPC.
+2. **60fps Canvas Performance:** Waveforms, beatgrid overlays, playheads, and timecoded automation curves render on HTML5 `<canvas>` (not thousands of SVG/DOM nodes) so zooming and scrubbing multi-hour sets stay fluid.
+3. **True Bidirectional DSL ↔ GUI Sync:** Dragging a keyframe slider or nudging a track placement patches the `.mix` file in place via `AstOrigin` spans (`mix_dsl::apply_patch`), preserving comments, formatting, and templates. External edits in VS Code/Neovim reload automatically.
+4. **Usability & Rapid Auditioning First:** One-click transition preview with pre/post-roll, seamless loop-auditioning while tweaking EQ/filter curves, deck soloing, and click-track beatgrid verification.
+5. **N-Deck & v3 Live Ready:** Deck lanes and mixer strips are data-driven from `CompiledMix.decks` and `CompiledMix.fx_buses`—scaling from 2 decks to 4+ decks or v3 live controls without layout rewrites.
+
+---
+
+## 2. Workspace & Frontend Stack
+
+```text
+DjMixScripter/
+├── crates/
+│   ├── ... (existing backend crates: mix-types, mix-dsp, mix-analysis, mix-dsl, mix-engine, mix-cli)
+│   └── mix-tauri/              # Tauri v2 host crate wrapping EngineService
+│       ├── Cargo.toml
+│       ├── tauri.conf.json
+│       └── src/
+│           ├── main.rs
+│           ├── commands.rs     # #[tauri::command] handlers
+│           ├── state.rs        # AppState (Mutex/RwLock<EngineService>, TransportHandle, FileWatcher)
+│           └── watcher.rs      # `notify` file watcher for external .mix edits
+└── ui/                         # Svelte 5 + TypeScript + Vite frontend
+    ├── package.json
+    └── src/
+        ├── ipc/                # Typed wrappers over Tauri invoke() & Channel/listen()
+        ├── stores/             # Reactive project, transport, selection, and viewport stores
+        ├── canvas/             # High-DPI Canvas 2D renderers (ruler, waveforms, beatgrid, curves)
+        └── components/         # TransportBar, TimelinePanel, MixerStrip, ScriptEditor, ExportModal
+```
+
+### Stack Rationale
+- **Tauri v2:** Native desktop window, direct Rust `EngineService` calls without HTTP/port/CORS boilerplate, and `tauri::ipc::Channel` for low-overhead 60 Hz playhead streaming.
+- **Svelte 5 + TypeScript:** Fine-grained signals keep slider/cursor updates fast without virtual-DOM diffing overhead during audio playback.
+- **CodeMirror 6:** Lightweight embedded `.mix` editor with custom syntax highlighting, inline diagnostic squiggles, and jump-to-span integration.
+
+---
+
+## 3. Tauri IPC Contract (`mix-tauri`)
+
+### 3.1 Commands (Frontend → Backend)
+
+| Command | Payload | Returns | Purpose |
+| :--- | :--- | :--- | :--- |
+| `open_project` | `{ path: string }` | `ProjectSnapshotDto` | Loads `.mix`, analyzes/caches FLACs, compiles IR, starts file watcher. |
+| `update_script_text` | `{ text: string, save: boolean }` | `ProjectSnapshotDto` | Re-parses & compiles edited `.mix` text; optionally writes to disk. |
+| `apply_ast_patch` | `{ patch: AstPatchDto }` | `ProjectSnapshotDto` | Patches a keyframe/span/template arg in `.mix`, saves, and recompiles. |
+| `unroll_template` | `{ call_id: number }` | `ProjectSnapshotDto` | Expands `apply template(...)` into explicit `ramp` statements in `.mix`. |
+| `analyze_track` | `{ path: string }` | `TrackAsset` | Runs `AnalysisCache::load_or_analyze` for a newly dropped FLAC file. |
+| `get_waveform_peaks` | `{ track_id: string, start_sample: number, end_sample: number, buckets: number }` | `PeakBucket[]` | Returns downsampled min/max/RMS buckets for the visible viewport. |
+| `play_range` | `{ start_sec: number, end_sec?: number, loop_range: boolean, options: RenderOptionsDto }` | `void` | Starts/restarts non-blocking `cpal` preview playback. |
+| `pause_playback` | `{}` | `void` | Pauses active preview playback. |
+| `seek_playback` | `{ sec: number }` | `void` | Seeks preview playhead (re-renders slice or jumps within buffer). |
+| `stop_playback` | `{}` | `void` | Stops playback and resets cursor to loop/range start. |
+| `set_debug_flags` | `{ click_track: boolean, solo_deck?: string }` | `void` | Updates live audition debug flags. |
+| `render_bundle` | `{ name: string, from_sec?: number, to_sec?: number, options: RenderOptionsDto, export_cue: boolean, export_json: boolean, export_txt: boolean }` | `{ job_id: string, export_dir: string }` | Renders full mix or slice into `exports/<name>/` (`.flac` + `.mix` + metadata). |
+| `cancel_job` | `{ job_id: string }` | `void` | Cancels an in-progress FLAC render job. |
+
+### 3.2 Events & Channels (Backend → Frontend)
+
+- **`PlaybackCursor`** *(60 Hz Tauri Channel while playing)*:
+  ```ts
+  interface PlaybackCursor {
+    sample: number;
+    sec: number;
+    beat: number;
+    bpm: number;
+    is_playing: boolean;
+  }
+  ```
+- **`JobProgress`:** `{ job_id: string, kind: "render" | "analyze", percent: number, message: string }`
+- **`ProjectUpdated`:** `ProjectSnapshotDto` (emitted when external `.mix` file changes are detected).
+- **`Diagnostics`:** `Array<{ severity: "error" | "warning", byte_start: number, byte_end: number, message: string }>`
+- **`ClipWarning`:** `{ sample: number, sec: number, peak_db: number }`
+
+---
+
+## 4. State Management & Bidirectional Sync Flow
+
+### 4.1 Optimistic Drag + Exact AST Patch Cycle
+Dragging a timecoded slider keyframe must feel instantaneous (60fps) without re-parsing the `.mix` file on every mousemove:
+
+1. **Pointer Down:** UI snapshots the selected `Keyframe` (`AstOrigin`, `time`, `value`).
+2. **Pointer Move:** UI mutates a local **transient overlay** (`pendingKeyframeOverride`) so the canvas curve and live mixer knob move at 60fps.
+3. **Pointer Up (Commit):** UI formats the new DSL snippet (e.g., `"65% at +4b"` or `"800Hz at 03:12.500s"`), sends `apply_ast_patch`, clears the transient overlay once `ProjectSnapshotDto` returns, and reconciles all `AstOrigin` byte spans.
+
+### 4.2 External Editor Sync (`notify` Watcher)
+- `mix-tauri` watches the active `.mix` file path.
+- Before `apply_ast_patch` or `update_script_text` writes to disk, `AppState` records a `last_self_write_hash` (BLAKE3) so the watcher ignores its own writes.
+- When an external editor saves the `.mix` file, the watcher reloads, recompiles, and pushes `ProjectUpdated` (or `Diagnostics` if syntax is temporarily invalid—keeping the last valid `CompiledMix` playable until fixed!).
+
+### 4.3 Template Grouping & Unrolling
+- Keyframes whose `AstOrigin.template_call_id` is `Some(id)` render visually inside a **Template Bracket** (e.g. `bass_swap (32b, s_curve)`) with a locked/dimmed curve style.
+- Clicking the bracket opens a compact popover to edit template arguments (`bars`, `curve`) via `ReplaceSpan`.
+- Clicking **"Unroll to Curves"** invokes `unroll_template(call_id)`, expanding the `apply` call in `.mix` into explicit `ramp` statements whose individual keyframes can then be dragged freely.
+
+---
+
+## 5. Core UI Surfaces & Usability Workflows
+
+### 5.1 Top Transport & Export Bar
+- **Transport:** Play / Pause / Stop, **Loop Transition** toggle, current readout (`Bar 17.1 | 00:30.236 | 127.4 BPM`).
+- **Debug Controls:**
+  - **Click Track** toggle (overlays beat/downbeat metronome on preview).
+  - **Solo Deck** pills (`All` | `A` | `B` | ...) to isolate one deck's stretch/EQ/filter output.
+- **Export Actions:**
+  - **Export Transition:** Opens pre-filled `exports/<name>/` dialog using the current selection/transition bounds.
+  - **Export Full Mix:** Renders full set to `exports/<name>/` with `.flac`, `.mix`, `.cue`, and `.json`/`.txt` tracklist.
+
+### 5.2 Multi-Deck Timeline & Waveform Canvas
+- **Unified Ruler:** Displays both **Bars/Beats** (with shaded `TempoMap` ramp regions showing `127 → 132 BPM`) and **Wall-Clock Time** (`MM:SS`).
+- **Dynamic Deck Lanes:** One lane per `DeckId` in `CompiledMix.decks`:
+  - Renders `WaveformPeaks` (min/max envelope + RMS core) aligned to the `TempoMap` (visually stretching/compressing when a track's BPM is matched).
+  - Draws vertical **Beatgrid Lines** (brighter on Bar 1 downbeats, subtle on beats 2/3/4).
+  - **Snapping:** Dragging placements or keyframes snaps to `1/4 beat`, `1 beat`, or `1 bar` by default; holding `Alt` disables snapping for millisecond precision.
+- **Drag-and-Drop Track Import:** Dropping a `.flac` file onto a deck lane triggers `analyze_track` and inserts a `track` + `play` block into the `.mix` script.
+
+### 5.3 Timecoded Automation Lanes & Virtual Mixer Strip
+- **Expandable Automation Lanes:** Each deck can toggle lanes for `fader`, `eq.low/mid/high`, `filter.cutoff/resonance/mix`, `send.echo/reverb`, plus global `crossfader` and `tempo`.
+- **Keyframe Interactions:**
+  - **Double-click** on a lane → inserts a `ramp` point at `(snapped_beat, value)`.
+  - **Drag** node → updates time/value with live numeric tooltip (`45% @ +12b`).
+  - **Right-click** node → switch `CurveType` (`Linear`, `SCurve`, `Exponential`, `Logarithmic`, `Step`) or delete.
+- **Timecoded Mixer Strip (Side/Bottom Inspector):**
+  - Displays virtual faders, 3-band isolator EQ knobs, LPF/HPF cutoff/Q, and Echo/Reverb send knobs **following the playhead in real time**.
+  - Clicking **"Punch Keyframe"** (or moving a knob while paused on a beat) inserts/updates a keyframe at the current playhead position.
+
+### 5.4 Split `.mix` Script Editor & Diagnostics
+- Collapsible CodeMirror 6 pane synced to the active `.mix` file.
+- Clicking any placement or keyframe on the timeline highlights its `AstOrigin` byte range in the editor; clicking a diagnostic error jumps to the offending line.
+
+---
+
+## 6. Backend Additions Required for GUI Phase
+
+Before/during **G1**, a few targeted additions to `mix-engine` and `mix-dsl` will support the interactive UI:
+
+1. **Non-Blocking Preview Transport (`mix-engine::player`):**
+   - Refactor `play_audio_blocking` into a `PreviewTransport` handle with `Arc<AtomicU64>` sample cursor, pause/resume/seek atomics, and loop-region bounds (`[loop_start, loop_end)`), plus a 60 Hz cursor callback for Tauri `Channel`.
+2. **Dynamic Peak Slice Query (`mix-engine::service`):**
+   - Add `get_waveform_peaks(track_id, start_sample, end_sample, target_buckets)` to re-bin cached `WaveformPeaks` to the exact pixel width of the GUI canvas.
+3. **Template Unrolling (`mix-dsl::patcher`):**
+   - Implement `UnrollTemplate { call_id }` in `mix-dsl` to render an `ApplyTemplateStmt` into formatted `ramp` / `set` statements in place.
+
+---
+
+## 7. GUI Implementation Milestones & Verification
+
+1. **G1 — Tauri Host, IPC & Bundle Export:**
+   - Scaffold `crates/mix-tauri` + `ui/` (Svelte 5 + TypeScript), wire `open_project`, `render_bundle` (into `exports/<name>/`), and `Diagnostics`.
+   - *Verify:* Open `examples/tech_house_5song.mix` in the desktop window and export a bundle via GUI button.
+2. **G2 — Canvas Timeline, Waveforms & Non-Blocking Preview:**
+   - Implement `PreviewTransport`, `get_waveform_peaks`, high-DPI `<canvas>` ruler/waveforms/beatgrid, zoom/pan, and `PlaybackCursor` playhead.
+   - *Verify:* Smooth 60fps scrolling/zooming on 5-track mix; click-to-seek and loop-transition playback with solo/click-track toggles.
+3. **G3 — Timecoded Automation Curves & Bidirectional DSL Sync:**
+   - Implement expandable automation lanes, keyframe dragging, `apply_ast_patch`, `unroll_template`, virtual mixer strip, and CodeMirror 6 split pane + `notify` file watcher.
+   - *Verify:* Dragging a fader keyframe updates `.mix` on disk preserving comments; editing `.mix` in an external editor updates the canvas immediately.
+4. **G4 — Drag-and-Drop Track Import & Polish:**
+   - Drag `.flac` onto deck lane → auto-analyze BPM/downbeat/key/LUFS → insert `track` + `play` blocks; keyboard shortcuts for DJ workflow (`Space` play/pause, `L` loop selection, `S` solo).

@@ -1,0 +1,126 @@
+export interface AstOrigin {
+  node_id: number;
+  byte_start: number;
+  byte_end: number;
+  template_call_id: number | null;
+}
+
+export interface BeatGrid {
+  bpm: number;
+  first_downbeat_sec: number;
+  time_signature: [number, number];
+  key: string | null;
+  custom_beats_sec: number[] | null;
+}
+
+export interface TrackAsset {
+  id: string;
+  path: string;
+  duration_samples: number;
+  sample_rate: number;
+  integrated_lufs: number;
+  beatgrid: BeatGrid;
+}
+
+export interface TrackPlacement {
+  id: number;
+  track_id: string;
+  deck: string;
+  set_start_beat: number;
+  track_cue_in_beat: number;
+  duration_beats: number;
+  pitch_mode: 'KeyLock' | 'VinylWarp';
+  sync_mode: 'Beatmatched' | 'FreeRun';
+  gain_trim_db: number;
+  origin: AstOrigin | null;
+}
+
+export interface TimelineTime {
+  beat: number;
+  sample: number;
+}
+
+export type CurveType =
+  | 'Linear'
+  | 'SCurve'
+  | 'Step'
+  | { Exponential: { tension: number } }
+  | { Logarithmic: { tension: number } };
+
+export interface Keyframe {
+  time: TimelineTime;
+  value: number;
+  curve: CurveType;
+  origin: AstOrigin | null;
+}
+
+export type ParamTarget =
+  | { DeckGain: { deck: string } }
+  | { DeckFader: { deck: string } }
+  | { DeckEq: { deck: string; band: 'Low' | 'Mid' | 'High' } }
+  | { DeckFilter: { deck: string; param: 'CutoffHz' | 'ResonanceQ' | 'Mix' } }
+  | { DeckFilterMode: { deck: string } }
+  | { DeckSend: { deck: string; bus: string } }
+  | { DeckInsertFx: { deck: string; fx_id: string; param: string } }
+  | 'Crossfader'
+  | { BusParam: { bus: string; param: string } }
+  | 'MasterTempoBpm';
+
+export interface AutomationTrack {
+  target: ParamTarget;
+  default_value: number;
+  keyframes: Keyframe[];
+}
+
+export interface TracklistMarker {
+  title: string;
+  performer: string | null;
+  start_beat: number;
+  start_sec: number;
+}
+
+export interface CompiledMix {
+  sample_rate: number;
+  target_lufs: number;
+  true_peak_ceiling_db: number;
+  decks: string[];
+  fx_buses: string[];
+  tracks: Record<string, TrackAsset>;
+  placements: TrackPlacement[];
+  automations: AutomationTrack[];
+  markers: TracklistMarker[];
+}
+
+export interface ProjectSnapshot {
+  script_path: string | null;
+  script_text: string;
+  compiled: CompiledMix;
+}
+
+export interface PeakBucket {
+  min: number;
+  max: number;
+  rms: number;
+}
+
+export interface PlaybackCursor {
+  sample: number;
+  sec: number;
+  beat: number;
+  is_playing: boolean;
+}
+
+export interface RenderOptions {
+  block_size: number;
+  click_track: boolean;
+  solo_deck: string | null;
+}
+
+export interface AstPatchPayload {
+  kind: 'ReplaceSpan' | 'UpdateKeyframe' | 'DeleteKeyframe' | 'UnrollTemplate';
+  byte_start?: number;
+  byte_end?: number;
+  origin?: AstOrigin;
+  call_id?: number;
+  replacement?: string;
+}

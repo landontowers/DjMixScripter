@@ -1,0 +1,815 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use mix_types::{
+    AstOrigin, AutomationTrack, BeatGrid, CompiledMix, CurveType, EqBand, FilterMode, FilterParam,
+    Keyframe, ParamTarget, PitchMode, SyncMode, TempoCurveKind, TempoMap, TempoSegment,
+    TimelineTime, TrackAsset, TrackPlacement, TracklistMarker,
+};
+
+use crate::ast::*;
+use crate::error::DslError;
+use crate::lexer::Span;
+
+#[derive(Debug, Clone)]
+struct EvalContext {
+    vars: HashMap<String, Expr>,
+    anchor_beat: f64,
+    template_call_id: Option<NodeId>,
+}
+
+/// Compiles a parsed `MixScript` into a `CompiledMix` Timeline IR.
+/// Optionally accepts pre-analyzed `TrackAsset`s keyed by `track_id` (DSL fields override them).
+pub fn compile_script(
+    script: &MixScript,
+    external_assets: &HashMap<String, TrackAsset>,
+) -> Result<CompiledMix, DslError> {
+    let mut mix = CompiledMix::default();
+    let mut initial_bpm = 124.0_f64;
+    let mut default_pitch_mode = PitchMode::KeyLock;
+
+    let mut presets: HashMap<String, PresetDecl> = HashMap::new();
+    let mut templates: HashMap<String, TemplateDecl> = HashMap::new();
+    let mut track_decls: Vec<TrackDecl> = Vec::new();
+    let mut timeline_stmts: Vec<&Spanned<TimelineStmt>> = Vec::new();
+
+    for item in &script.items {
+        match &item.node {
+            TopItem::Set(assigns) => {
+                for a in assigns {
+                    match a.key.as_str() {
+                        "sample_rate" => {
+                            mix.sample_rate = eval_number(&a.value, &HashMap::new())? as u32;
+                        }
+                        "target_lufs" => {
+                            mix.target_lufs = eval_number(&a.value, &HashMap::new())?;
+                        }
+                        "true_peak_ceiling" => {
+                            mix.true_peak_ceiling_db = eval_number(&a.value, &HashMap::new())?;
+                        }
+                        "initial_bpm" => {
+                            initial_bpm = eval_number(&a.value, &HashMap::new())?;
+                        }
+                        "default_pitch_mode" => {
+                            default_pitch_mode = eval_pitch_mode(&a.value)?;
+                        }
+                        other => {
+                            return Err(DslError::Compile {
+                                start: a.span.start,
+                                end: a.span.end,
+                                msg: format!("unknown 'set' property '{other}'"),
+                            });
+                        }
+                    }
+                }
+            }
+            TopItem::Track(t) => track_decls.push(t.clone()),
+            TopItem::Preset(p) => {
+                presets.insert(p.name.clone(), p.clone());
+            }
+            TopItem::Template(t) => {
+                templates.insert(t.name.clone(), t.clone());
+            }
+            TopItem::Timeline(stmts) => {
+                for s in stmts {
+                    timeline_stmts.push(s);
+                }
+            }
+        }
+    }
+
+    // Build TrackAssets (external analysis + DSL overrides)
+    for t in track_decls {
+        let mut asset = external_assets.get(&t.id).cloned().unwrap_or_else(|| TrackAsset {
+            id: t.id.clone(),
+            path: PathBuf::from(&t.path),
+            duration_samples: 0,
+            sample_rate: mix.sample_rate,
+            integrated_lufs: mix.target_lufs,
+            beatgrid: BeatGrid {
+                bpm: initial_bpm,
+                first_downbeat_sec: 0.0,
+                time_signature: (4, 4),
+                key: None,
+                custom_beats_sec: None,
+            },
+        });
+        asset.id = t.id.clone();
+        asset.path = PathBuf::from(&t.path);
+
+        for prop in &t.props {
+            match prop.key.as_str() {
+                "bpm" => asset.beatgrid.bpm = eval_number(&prop.value, &HashMap::new())?,
+                "downbeat" => {
+                    asset.beatgrid.first_downbeat_sec =
+                        eval_seconds(&prop.value, &HashMap::new())?;
+                }
+                "gain_trim" => {
+                    // Handled via DeckGain or stored; for now validate numeric dB
+                    let _ = eval_number(&prop.value, &HashMap::new())?;
+                }
+                "lufs" => asset.integrated_lufs = eval_number(&prop.value, &HashMap::new())?,
+                other => {
+                    return Err(DslError::Compile {
+                        start: prop.span.start,
+                        end: prop.span.end,
+                        msg: format!("unknown track property '{other}'"),
+                    });
+                }
+            }
+        }
+        mix.tracks.insert(t.id.clone(), asset);
+    }
+
+    // Pass 1: Flatten timeline statements & extract TempoMap ramps
+    let base_ctx = EvalContext {
+        vars: HashMap::new(),
+        anchor_beat: 0.0,
+        template_call_id: None,
+    };
+
+    let mut tempo_ramps: Vec<(f64, f64, f64, f64, TempoCurveKind)> = Vec::new();
+    collect_tempo_ramps(
+        &timeline_stmts,
+        &templates,
+        &base_ctx,
+        initial_bpm,
+        &mut tempo_ramps,
+    )?;
+
+    mix.tempo_map = build_tempo_map(initial_bpm, &tempo_ramps).map_err(|e| DslError::Compile {
+        start: 0,
+        end: 0,
+        msg: e.to_string(),
+    })?;
+
+    // Pass 2: Compile placements, automations, presets, and markers
+    let mut auto_map: HashMap<ParamTarget, AutomationTrack> = HashMap::new();
+    let mut next_placement_id = 1_u64;
+
+    for stmt in timeline_stmts {
+        compile_stmt(
+            stmt,
+            &templates,
+            &presets,
+            &base_ctx,
+            default_pitch_mode,
+            &mut next_placement_id,
+            &mut mix,
+            &mut auto_map,
+        )?;
+    }
+
+    // Ensure all automation keyframes are sorted by sample time
+    for mut track in auto_map.into_values() {
+        track
+            .keyframes
+            .sort_by_key(|k| k.time.sample);
+        mix.automations.push(track);
+    }
+
+    Ok(mix)
+}
+
+fn collect_tempo_ramps(
+    stmts: &[&Spanned<TimelineStmt>],
+    templates: &HashMap<String, TemplateDecl>,
+    ctx: &EvalContext,
+    initial_bpm: f64,
+    out: &mut Vec<(f64, f64, f64, f64, TempoCurveKind)>,
+) -> Result<(), DslError> {
+    let temp_tm = TempoMap::constant(initial_bpm);
+    for stmt in stmts {
+        match &stmt.node {
+            TimelineStmt::At(at_blk) => {
+                let b = eval_time_beat(&at_blk.at, ctx, &temp_tm)?;
+                let sub_ctx = EvalContext {
+                    vars: ctx.vars.clone(),
+                    anchor_beat: b,
+                    template_call_id: ctx.template_call_id,
+                };
+                let refs: Vec<&Spanned<TimelineStmt>> = at_blk.body.iter().collect();
+                collect_tempo_ramps(&refs, templates, &sub_ctx, initial_bpm, out)?;
+            }
+            TimelineStmt::Ramp(r) if matches!(r.target, TargetExpr::Tempo) => {
+                let b0 = eval_time_beat(&r.from_at, ctx, &temp_tm)?;
+                let b1 = eval_time_beat(&r.to_at, ctx, &temp_tm)?;
+                let v0 = eval_number(&r.from_val, &ctx.vars)?;
+                let v1 = eval_number(&r.to_val, &ctx.vars)?;
+                let kind = match r.curve.as_ref().map(|c| c.node.as_str()) {
+                    Some("s_curve") => TempoCurveKind::SCurve,
+                    _ => TempoCurveKind::Linear,
+                };
+                out.push((b0, b1, v0, v1, kind));
+            }
+            TimelineStmt::ApplyTemplate(app) => {
+                if let Some(tpl) = templates.get(&app.template_name) {
+                    let sub_ctx = bind_template_args(tpl, app, ctx, stmt.id)?;
+                    let refs: Vec<&Spanned<TimelineStmt>> = tpl.body.iter().collect();
+                    collect_tempo_ramps(&refs, templates, &sub_ctx, initial_bpm, out)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn build_tempo_map(
+    initial_bpm: f64,
+    ramps: &[(f64, f64, f64, f64, TempoCurveKind)],
+) -> Result<TempoMap, mix_types::MixError> {
+    if ramps.is_empty() {
+        return Ok(TempoMap::constant(initial_bpm));
+    }
+
+    let mut sorted = ramps.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut segs = Vec::new();
+    let mut cursor_beat = 0.0;
+    let mut cursor_bpm = initial_bpm;
+
+    for (b0, b1, v0, v1, kind) in sorted {
+        if b0 > cursor_beat + 1e-9 {
+            segs.push(TempoSegment {
+                start_beat: cursor_beat,
+                end_beat: Some(b0),
+                start_bpm: cursor_bpm,
+                end_bpm: cursor_bpm,
+                curve: TempoCurveKind::Linear,
+            });
+        }
+        segs.push(TempoSegment {
+            start_beat: b0,
+            end_beat: Some(b1),
+            start_bpm: v0,
+            end_bpm: v1,
+            curve: kind,
+        });
+        cursor_beat = b1;
+        cursor_bpm = v1;
+    }
+
+    segs.push(TempoSegment {
+        start_beat: cursor_beat,
+        end_beat: None,
+        start_bpm: cursor_bpm,
+        end_bpm: cursor_bpm,
+        curve: TempoCurveKind::Linear,
+    });
+
+    TempoMap::from_segments(segs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_stmt(
+    stmt: &Spanned<TimelineStmt>,
+    templates: &HashMap<String, TemplateDecl>,
+    presets: &HashMap<String, PresetDecl>,
+    ctx: &EvalContext,
+    default_pitch_mode: PitchMode,
+    next_placement_id: &mut u64,
+    mix: &mut CompiledMix,
+    auto_map: &mut HashMap<ParamTarget, AutomationTrack>,
+) -> Result<(), DslError> {
+    match &stmt.node {
+        TimelineStmt::At(at_blk) => {
+            let b = eval_time_beat(&at_blk.at, ctx, &mix.tempo_map)?;
+            let sub_ctx = EvalContext {
+                vars: ctx.vars.clone(),
+                anchor_beat: b,
+                template_call_id: ctx.template_call_id,
+            };
+            for s in &at_blk.body {
+                compile_stmt(
+                    s,
+                    templates,
+                    presets,
+                    &sub_ctx,
+                    default_pitch_mode,
+                    next_placement_id,
+                    mix,
+                    auto_map,
+                )?;
+            }
+        }
+        TimelineStmt::Play(play) => {
+            if !mix.tracks.contains_key(&play.track_id) {
+                return Err(DslError::Compile {
+                    start: stmt.span.start,
+                    end: stmt.span.end,
+                    msg: format!("unknown track '{}'", play.track_id),
+                });
+            }
+            if !mix.decks.contains(&play.deck) {
+                mix.decks.push(play.deck.clone());
+            }
+
+            let set_start_beat = eval_time_beat(&play.at, ctx, &mix.tempo_map)?;
+            let mut cue_in_beat = 0.0;
+            let mut duration_beats = 64.0;
+            let mut pitch_mode = default_pitch_mode;
+            let mut sync_mode = SyncMode::Beatmatched;
+            let mut gain_trim_db = 0.0;
+
+            for prop in &play.props {
+                match prop.key.as_str() {
+                    "cue_in" => {
+                        cue_in_beat = eval_expr_as_beats(&prop.value, &ctx.vars)?;
+                    }
+                    "duration" => {
+                        duration_beats = eval_expr_as_beats(&prop.value, &ctx.vars)?;
+                    }
+                    "pitch_mode" => pitch_mode = eval_pitch_mode(&prop.value)?,
+                    "sync_mode" => sync_mode = eval_sync_mode(&prop.value)?,
+                    "gain_trim" => gain_trim_db = eval_number(&prop.value, &ctx.vars)?,
+                    other => {
+                        return Err(DslError::Compile {
+                            start: prop.span.start,
+                            end: prop.span.end,
+                            msg: format!("unknown 'play' property '{other}'"),
+                        });
+                    }
+                }
+            }
+
+            let id = *next_placement_id;
+            *next_placement_id += 1;
+
+            mix.markers.push(TracklistMarker {
+                title: play.track_id.clone(),
+                performer: None,
+                start_beat: set_start_beat,
+                start_sec: mix.tempo_map.beat_to_seconds(set_start_beat),
+            });
+
+            mix.placements.push(TrackPlacement {
+                id,
+                track_id: play.track_id.clone(),
+                deck: play.deck.clone(),
+                set_start_beat,
+                track_cue_in_beat: cue_in_beat,
+                duration_beats,
+                pitch_mode,
+                sync_mode,
+                gain_trim_db,
+                origin: Some(AstOrigin {
+                    node_id: stmt.id,
+                    byte_start: stmt.span.start,
+                    byte_end: stmt.span.end,
+                    template_call_id: ctx.template_call_id,
+                }),
+            });
+        }
+        TimelineStmt::Ramp(ramp) => {
+            if matches!(ramp.target, TargetExpr::Tempo) {
+                return Ok(());
+            }
+            let target = resolve_target(&ramp.target, ctx, stmt.span)?;
+            let b0 = eval_time_beat(&ramp.from_at, ctx, &mix.tempo_map)?;
+            let b1 = eval_time_beat(&ramp.to_at, ctx, &mix.tempo_map)?;
+            let v0 = eval_number(&ramp.from_val, &ctx.vars)?;
+            let v1 = eval_number(&ramp.to_val, &ctx.vars)?;
+            let curve_name = ramp.curve.as_ref().map(|c| match ctx.vars.get(&c.node) {
+                Some(Expr::Ident(bound)) => bound.as_str(),
+                _ => c.node.as_str(),
+            });
+            let curve = parse_curve_type(curve_name)?;
+
+            let track = auto_map
+                .entry(target.clone())
+                .or_insert_with(|| AutomationTrack::new(target, v0));
+
+            track.keyframes.push(Keyframe {
+                time: TimelineTime::from_beat(b0, &mix.tempo_map, mix.sample_rate),
+                value: v0,
+                curve,
+                origin: Some(AstOrigin {
+                    node_id: ramp.from_val.id,
+                    byte_start: ramp.from_val.span.start,
+                    byte_end: ramp.from_at.span.end,
+                    template_call_id: ctx.template_call_id,
+                }),
+            });
+            track.keyframes.push(Keyframe {
+                time: TimelineTime::from_beat(b1, &mix.tempo_map, mix.sample_rate),
+                value: v1,
+                curve: CurveType::Linear,
+                origin: Some(AstOrigin {
+                    node_id: ramp.to_val.id,
+                    byte_start: ramp.to_val.span.start,
+                    byte_end: ramp.to_at.span.end,
+                    template_call_id: ctx.template_call_id,
+                }),
+            });
+        }
+        TimelineStmt::SetParam(sp) => {
+            let target = resolve_target(&sp.target, ctx, stmt.span)?;
+            let b = match &sp.at {
+                Some(t) => eval_time_beat(t, ctx, &mix.tempo_map)?,
+                None => ctx.anchor_beat,
+            };
+            let val = eval_param_value(&target, &sp.value, &ctx.vars)?;
+            let track = auto_map
+                .entry(target.clone())
+                .or_insert_with(|| AutomationTrack::new(target, val));
+            let span_end = sp.at.as_ref().map(|t| t.span.end).unwrap_or(sp.value.span.end);
+            track.keyframes.push(Keyframe {
+                time: TimelineTime::from_beat(b, &mix.tempo_map, mix.sample_rate),
+                value: val,
+                curve: CurveType::Step,
+                origin: Some(AstOrigin {
+                    node_id: sp.value.id,
+                    byte_start: sp.value.span.start,
+                    byte_end: span_end,
+                    template_call_id: ctx.template_call_id,
+                }),
+            });
+        }
+        TimelineStmt::UsePreset(up) => {
+            let preset = presets.get(&up.preset_name).ok_or_else(|| DslError::Compile {
+                start: stmt.span.start,
+                end: stmt.span.end,
+                msg: format!("unknown preset '{}'", up.preset_name),
+            })?;
+            let b = match &up.at {
+                Some(t) => eval_time_beat(t, ctx, &mix.tempo_map)?,
+                None => ctx.anchor_beat,
+            };
+            if preset.kind == "filter" {
+                for prop in &preset.props {
+                    let target = match prop.key.as_str() {
+                        "mode" => ParamTarget::DeckFilterMode {
+                            deck: up.deck.clone(),
+                        },
+                        "cutoff" => ParamTarget::DeckFilter {
+                            deck: up.deck.clone(),
+                            param: FilterParam::CutoffHz,
+                        },
+                        "resonance" => ParamTarget::DeckFilter {
+                            deck: up.deck.clone(),
+                            param: FilterParam::ResonanceQ,
+                        },
+                        "mix" => ParamTarget::DeckFilter {
+                            deck: up.deck.clone(),
+                            param: FilterParam::Mix,
+                        },
+                        other => {
+                            return Err(DslError::Compile {
+                                start: prop.span.start,
+                                end: prop.span.end,
+                                msg: format!("unknown filter preset property '{other}'"),
+                            });
+                        }
+                    };
+                    let val = eval_param_value(&target, &prop.value, &ctx.vars)?;
+                    let track = auto_map
+                        .entry(target.clone())
+                        .or_insert_with(|| AutomationTrack::new(target, val));
+                    track.keyframes.push(Keyframe {
+                        time: TimelineTime::from_beat(b, &mix.tempo_map, mix.sample_rate),
+                        value: val,
+                        curve: CurveType::Step,
+                        origin: Some(AstOrigin {
+                            node_id: stmt.id,
+                            byte_start: stmt.span.start,
+                            byte_end: stmt.span.end,
+                            template_call_id: ctx.template_call_id,
+                        }),
+                    });
+                }
+            }
+        }
+        TimelineStmt::ApplyTemplate(app) => {
+            let tpl = templates
+                .get(&app.template_name)
+                .ok_or_else(|| DslError::Compile {
+                    start: stmt.span.start,
+                    end: stmt.span.end,
+                    msg: format!("unknown template '{}'", app.template_name),
+                })?;
+            let sub_ctx = bind_template_args(tpl, app, ctx, stmt.id)?;
+            for s in &tpl.body {
+                compile_stmt(
+                    s,
+                    templates,
+                    presets,
+                    &sub_ctx,
+                    default_pitch_mode,
+                    next_placement_id,
+                    mix,
+                    auto_map,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bind_template_args(
+    tpl: &TemplateDecl,
+    app: &ApplyTemplateStmt,
+    parent_ctx: &EvalContext,
+    call_id: NodeId,
+) -> Result<EvalContext, DslError> {
+    let mut vars = parent_ctx.vars.clone();
+    for p in &tpl.params {
+        if let Some(def) = &p.default {
+            vars.insert(p.name.clone(), def.node.clone());
+        }
+    }
+    for arg in &app.args {
+        vars.insert(arg.name.clone(), arg.value.node.clone());
+    }
+    Ok(EvalContext {
+        vars,
+        anchor_beat: parent_ctx.anchor_beat,
+        template_call_id: Some(call_id),
+    })
+}
+
+fn resolve_target(
+    t: &TargetExpr,
+    ctx: &EvalContext,
+    span: Span,
+) -> Result<ParamTarget, DslError> {
+    match t {
+        TargetExpr::Tempo => Ok(ParamTarget::MasterTempoBpm),
+        TargetExpr::Crossfader => Ok(ParamTarget::Crossfader),
+        TargetExpr::DeckField { deck, path } => {
+            let deck_name = match deck {
+                ExprOrIdent::Ident(id) => match ctx.vars.get(id) {
+                    Some(Expr::Ident(v)) => v.clone(),
+                    _ => id.clone(),
+                },
+            };
+            let joined = path.join(".");
+            match joined.as_str() {
+                "fader" => Ok(ParamTarget::DeckFader { deck: deck_name }),
+                "gain" => Ok(ParamTarget::DeckGain { deck: deck_name }),
+                "eq.low" => Ok(ParamTarget::DeckEq {
+                    deck: deck_name,
+                    band: EqBand::Low,
+                }),
+                "eq.mid" => Ok(ParamTarget::DeckEq {
+                    deck: deck_name,
+                    band: EqBand::Mid,
+                }),
+                "eq.high" => Ok(ParamTarget::DeckEq {
+                    deck: deck_name,
+                    band: EqBand::High,
+                }),
+                "filter.cutoff" => Ok(ParamTarget::DeckFilter {
+                    deck: deck_name,
+                    param: FilterParam::CutoffHz,
+                }),
+                "filter.resonance" => Ok(ParamTarget::DeckFilter {
+                    deck: deck_name,
+                    param: FilterParam::ResonanceQ,
+                }),
+                "filter.mix" => Ok(ParamTarget::DeckFilter {
+                    deck: deck_name,
+                    param: FilterParam::Mix,
+                }),
+                "filter.mode" => Ok(ParamTarget::DeckFilterMode { deck: deck_name }),
+                s if s.starts_with("send.") => Ok(ParamTarget::DeckSend {
+                    deck: deck_name,
+                    bus: s.trim_start_matches("send.").to_string(),
+                }),
+                "color_filter" => Ok(ParamTarget::DeckInsertFx {
+                    deck: deck_name,
+                    fx_id: "color_filter".into(),
+                    param: "amount".into(),
+                }),
+                "pan" => Ok(ParamTarget::DeckInsertFx {
+                    deck: deck_name,
+                    fx_id: "pan".into(),
+                    param: "amount".into(),
+                }),
+                "gate.mix" => Ok(ParamTarget::DeckInsertFx {
+                    deck: deck_name,
+                    fx_id: "gate".into(),
+                    param: "mix".into(),
+                }),
+                "crush.mix" => Ok(ParamTarget::DeckInsertFx {
+                    deck: deck_name,
+                    fx_id: "crush".into(),
+                    param: "mix".into(),
+                }),
+                "drive.mix" => Ok(ParamTarget::DeckInsertFx {
+                    deck: deck_name,
+                    fx_id: "drive".into(),
+                    param: "mix".into(),
+                }),
+                "flanger.mix" => Ok(ParamTarget::DeckInsertFx {
+                    deck: deck_name,
+                    fx_id: "flanger".into(),
+                    param: "mix".into(),
+                }),
+                "roll.active" => Ok(ParamTarget::DeckInsertFx {
+                    deck: deck_name,
+                    fx_id: "roll".into(),
+                    param: "active".into(),
+                }),
+                _ => Err(DslError::Compile {
+                    start: span.start,
+                    end: span.end,
+                    msg: format!("unknown deck parameter '{joined}'"),
+                }),
+            }
+        }
+        TargetExpr::BusField { bus, path } => {
+            let bus_name = match bus {
+                ExprOrIdent::Ident(id) => id.clone(),
+            };
+            Ok(ParamTarget::BusParam {
+                bus: bus_name,
+                param: path.join("."),
+            })
+        }
+    }
+}
+
+fn eval_time_beat(
+    te: &Spanned<TimeExpr>,
+    ctx: &EvalContext,
+    tempo_map: &TempoMap,
+) -> Result<f64, DslError> {
+    match &te.node {
+        TimeExpr::BarBeat(bar, beat) => Ok((bar - 1.0) * 4.0 + (beat - 1.0)),
+        TimeExpr::RelativeBeats(expr) => Ok(ctx.anchor_beat + eval_number(expr, &ctx.vars)?),
+        TimeExpr::AbsoluteBeats(expr) => eval_number(expr, &ctx.vars),
+        TimeExpr::Seconds(sec) => Ok(tempo_map.seconds_to_beat(*sec)),
+    }
+}
+
+fn eval_expr_as_beats(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>) -> Result<f64, DslError> {
+    match &expr.node {
+        Expr::Number(n, Unit::Beats | Unit::None) => Ok(*n),
+        _ => eval_number(expr, vars),
+    }
+}
+
+fn eval_seconds(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>) -> Result<f64, DslError> {
+    eval_number(expr, vars)
+}
+
+pub(crate) fn eval_number(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>) -> Result<f64, DslError> {
+    eval_raw_expr(&expr.node, expr.span, vars)
+}
+
+fn eval_raw_expr(
+    expr: &Expr,
+    span: Span,
+    vars: &HashMap<String, Expr>,
+) -> Result<f64, DslError> {
+    match expr {
+        Expr::Number(n, unit) => Ok(match unit {
+            Unit::Percent => n * 0.01,
+            Unit::Khz => n * 1000.0,
+            _ => *n,
+        }),
+        Expr::Ident(name) => {
+            if let Some(bound) = vars.get(name) {
+                eval_raw_expr(bound, span, vars)
+            } else {
+                Err(DslError::Compile {
+                    start: span.start,
+                    end: span.end,
+                    msg: format!("unbound numeric identifier '{name}'"),
+                })
+            }
+        }
+        Expr::Neg(inner) => Ok(-eval_raw_expr(&inner.node, inner.span, vars)?),
+        Expr::Binary(l, op, r) => {
+            let lv = eval_raw_expr(&l.node, l.span, vars)?;
+            let rv = eval_raw_expr(&r.node, r.span, vars)?;
+            Ok(match op {
+                BinOp::Add => lv + rv,
+                BinOp::Sub => lv - rv,
+                BinOp::Mul => lv * rv,
+                BinOp::Div => {
+                    if rv.abs() < 1e-12 {
+                        return Err(DslError::Compile {
+                            start: span.start,
+                            end: span.end,
+                            msg: "division by zero".into(),
+                        });
+                    }
+                    lv / rv
+                }
+            })
+        }
+        Expr::StringLit(_) => Err(DslError::Compile {
+            start: span.start,
+            end: span.end,
+            msg: "expected number, got string".into(),
+        }),
+    }
+}
+
+fn eval_pitch_mode(expr: &Spanned<Expr>) -> Result<PitchMode, DslError> {
+    match &expr.node {
+        Expr::Ident(s) if s == "key_lock" => Ok(PitchMode::KeyLock),
+        Expr::Ident(s) if s == "vinyl_warp" => Ok(PitchMode::VinylWarp),
+        _ => Err(DslError::Compile {
+            start: expr.span.start,
+            end: expr.span.end,
+            msg: "expected pitch_mode 'key_lock' or 'vinyl_warp'".into(),
+        }),
+    }
+}
+
+fn eval_sync_mode(expr: &Spanned<Expr>) -> Result<SyncMode, DslError> {
+    match &expr.node {
+        Expr::Ident(s) if s == "beatmatched" => Ok(SyncMode::Beatmatched),
+        Expr::Ident(s) if s == "free_run" => Ok(SyncMode::FreeRun),
+        _ => Err(DslError::Compile {
+            start: expr.span.start,
+            end: expr.span.end,
+            msg: "expected sync_mode 'beatmatched' or 'free_run'".into(),
+        }),
+    }
+}
+
+fn eval_param_value(
+    target: &ParamTarget,
+    expr: &Spanned<Expr>,
+    vars: &HashMap<String, Expr>,
+) -> Result<f64, DslError> {
+    if matches!(target, ParamTarget::DeckFilterMode { .. }) {
+        if let Expr::Ident(s) = &expr.node {
+            let mode = match s.as_str() {
+                "bypass" => FilterMode::Bypass,
+                "lpf" => FilterMode::LowPass,
+                "hpf" => FilterMode::HighPass,
+                "bpf" => FilterMode::BandPass,
+                "notch" => FilterMode::Notch,
+                _ => {
+                    return Err(DslError::Compile {
+                        start: expr.span.start,
+                        end: expr.span.end,
+                        msg: format!("unknown filter mode '{s}'"),
+                    });
+                }
+            };
+            return Ok(mode as u8 as f64);
+        }
+    }
+    eval_number(expr, vars)
+}
+
+fn parse_curve_type(name: Option<&str>) -> Result<CurveType, DslError> {
+    match name {
+        None | Some("linear") => Ok(CurveType::Linear),
+        Some("s_curve") => Ok(CurveType::SCurve),
+        Some("exp") => Ok(CurveType::Exponential { tension: 2.0 }),
+        Some("log") => Ok(CurveType::Logarithmic { tension: 2.0 }),
+        Some("step") => Ok(CurveType::Step),
+        Some(other) => Err(DslError::Compile {
+            start: 0,
+            end: 0,
+            msg: format!("unknown curve type '{other}'"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_script;
+
+    #[test]
+    fn compiles_templates_presets_tempo_ramps_and_automations() {
+        let src = r#"
+            set { sample_rate = 48000 initial_bpm = 124.0 }
+            track t1 "a.flac" { bpm = 124.0 }
+            track t2 "b.flac" { bpm = 126.0 }
+            preset warm_hpf : filter { mode = hpf resonance = 0.35 }
+            template bass_swap(from_deck, to_deck, bars = 16) {
+                ramp deck[to_deck].fader from 0% at +0b to 100% at +bars*0.5b curve s_curve
+                ramp deck[from_deck].eq.low from 100% at +bars*0.5b-1b to 0% at +bars*0.5b+1b curve linear
+            }
+            timeline {
+                play t1 on deck A at bar 1.1 { duration = 64b }
+                play t2 on deck B at bar 13.1 { duration = 64b }
+                at bar 13.1 {
+                    apply bass_swap(from_deck = A, to_deck = B, bars = 16)
+                    ramp tempo from 124.0 at +0b to 126.0 at +16b curve s_curve
+                    use preset warm_hpf on deck B
+                }
+            }
+        "#;
+        let ast = parse_script(src).unwrap();
+        let mix = compile_script(&ast, &HashMap::new()).unwrap();
+
+        assert_eq!(mix.placements.len(), 2);
+        assert_eq!(mix.markers.len(), 2);
+        assert!((mix.tempo_map.bpm_at_beat(48.0) - 124.0).abs() < 1e-6);
+        assert!((mix.tempo_map.bpm_at_beat(56.0) - 125.0).abs() < 1e-6);
+        assert!((mix.tempo_map.bpm_at_beat(64.0) - 126.0).abs() < 1e-6);
+        assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckFader { deck: "B".into() }));
+        assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckEq { deck: "A".into(), band: EqBand::Low }));
+    }
+}
