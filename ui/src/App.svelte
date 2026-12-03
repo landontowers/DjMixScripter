@@ -38,12 +38,18 @@
     } else if (e.key.toLowerCase() === 'l') {
       e.preventDefault();
       projectStore.loopRange = !projectStore.loopRange;
+    } else if (e.key.toLowerCase() === 's' && !mod && projectStore.selectedPlacementId !== null) {
+      e.preventDefault();
+      void projectStore.splitSelectedAtCursor();
     } else if (e.key === '0') {
       projectStore.soloDeck = null;
     } else if (e.key === '1') {
       projectStore.soloDeck = 'A';
     } else if (e.key === '2') {
       projectStore.soloDeck = 'B';
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && projectStore.selectedPlacementId !== null) {
+      e.preventDefault();
+      void projectStore.removePlacement(projectStore.selectedPlacementId);
     }
   }
 

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use mix_types::{
     AstOrigin, AutomationTrack, BeatGrid, CompiledMix, CurveType, EqBand, FilterMode, FilterParam,
-    Keyframe, ParamTarget, PitchMode, SyncMode, TempoCurveKind, TempoMap, TempoSegment,
+    Keyframe, ParamTarget, PitchMode, SyncMode, TempoCurveKind, TempoMap, TempoMode, TempoSegment,
     TimelineTime, TrackAsset, TrackPlacement, TracklistMarker,
 };
 
@@ -50,8 +50,22 @@ pub fn compile_script(
                         "initial_bpm" => {
                             initial_bpm = eval_number(&a.value, &HashMap::new())?;
                         }
+                        "tempo_mode" => {
+                            if let Expr::Ident(m) = &a.value.node {
+                                mix.tempo_mode = match m.as_str() {
+                                    "manual" => TempoMode::Manual,
+                                    _ => TempoMode::AutoCrossfade,
+                                };
+                            }
+                        }
                         "default_pitch_mode" => {
                             default_pitch_mode = eval_pitch_mode(&a.value)?;
+                        }
+                        "deck_count" => {
+                            let count = (eval_number(&a.value, &HashMap::new())?.round() as usize)
+                                .clamp(1, 4);
+                            let names = ["A", "B", "C", "D"];
+                            mix.decks = names[..count].iter().map(|s| s.to_string()).collect();
                         }
                         other => {
                             return Err(DslError::Compile {
@@ -160,6 +174,74 @@ pub fn compile_script(
         )?;
     }
 
+    // In AutoCrossfade mode, if no explicit tempo ramps were scripted, automatically crossfade
+    // tempos across overlapping song placements (Song 1 BPM -> Song 2 BPM).
+    if mix.tempo_mode == TempoMode::AutoCrossfade && tempo_ramps.is_empty() && !mix.placements.is_empty() {
+        let mut ordered = mix.placements.clone();
+        ordered.sort_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat));
+        let first_bpm = mix
+            .tracks
+            .get(&ordered[0].track_id)
+            .map(|t| t.beatgrid.bpm)
+            .unwrap_or(initial_bpm);
+
+        let mut auto_ramps = Vec::new();
+        for i in 0..ordered.len().saturating_sub(1) {
+            let p1 = &ordered[i];
+            let p2 = &ordered[i + 1];
+            let p1_end = p1.set_start_beat + p1.duration_beats;
+            let p2_end = p2.set_start_beat + p2.duration_beats;
+            let overlap_start = p2.set_start_beat;
+            let overlap_end = p1_end.min(p2_end);
+            if overlap_end > overlap_start + 0.25 {
+                let bpm1 = mix
+                    .tracks
+                    .get(&p1.track_id)
+                    .map(|t| t.beatgrid.bpm)
+                    .unwrap_or(first_bpm);
+                let bpm2 = mix
+                    .tracks
+                    .get(&p2.track_id)
+                    .map(|t| t.beatgrid.bpm)
+                    .unwrap_or(bpm1);
+                if (bpm1 - bpm2).abs() > 0.01 {
+                    auto_ramps.push((
+                        overlap_start,
+                        overlap_end,
+                        bpm1,
+                        bpm2,
+                        TempoCurveKind::SCurve,
+                    ));
+                }
+            }
+        }
+
+        if !auto_ramps.is_empty() {
+            if let Ok(tm) = build_tempo_map(first_bpm, &auto_ramps) {
+                mix.tempo_map = tm;
+                let tempo_track = auto_map
+                    .entry(ParamTarget::MasterTempoBpm)
+                    .or_insert_with(|| AutomationTrack::new(ParamTarget::MasterTempoBpm, first_bpm));
+                for (b0, b1, v0, v1, _) in &auto_ramps {
+                    tempo_track.keyframes.push(Keyframe {
+                        time: TimelineTime::from_beat(*b0, &mix.tempo_map, mix.sample_rate),
+                        value: *v0,
+                        curve: CurveType::SCurve,
+                        origin: None,
+                    });
+                    tempo_track.keyframes.push(Keyframe {
+                        time: TimelineTime::from_beat(*b1, &mix.tempo_map, mix.sample_rate),
+                        value: *v1,
+                        curve: CurveType::Linear,
+                        origin: None,
+                    });
+                }
+            }
+        } else {
+            mix.tempo_map = TempoMap::constant(first_bpm);
+        }
+    }
+
     // Ensure all automation keyframes are sorted by sample time
     for mut track in auto_map.into_values() {
         track
@@ -201,6 +283,14 @@ fn collect_tempo_ramps(
                     _ => TempoCurveKind::Linear,
                 };
                 out.push((b0, b1, v0, v1, kind));
+            }
+            TimelineStmt::SetParam(sp) if matches!(sp.target, TargetExpr::Tempo) => {
+                let b = match &sp.at {
+                    Some(t) => eval_time_beat(t, ctx, &temp_tm)?,
+                    None => ctx.anchor_beat,
+                };
+                let v = eval_number(&sp.value, &ctx.vars)?;
+                out.push((b, b + 0.01, v, v, TempoCurveKind::Linear));
             }
             TimelineStmt::ApplyTemplate(app) => {
                 if let Some(tpl) = templates.get(&app.template_name) {
@@ -364,6 +454,36 @@ fn compile_stmt(
         }
         TimelineStmt::Ramp(ramp) => {
             if matches!(ramp.target, TargetExpr::Tempo) {
+                let b0 = eval_time_beat(&ramp.from_at, ctx, &mix.tempo_map)?;
+                let b1 = eval_time_beat(&ramp.to_at, ctx, &mix.tempo_map)?;
+                let v0 = eval_number(&ramp.from_val, &ctx.vars)?;
+                let v1 = eval_number(&ramp.to_val, &ctx.vars)?;
+                let curve = parse_curve_type(ramp.curve.as_ref().map(|c| c.node.as_str()))?;
+                let track = auto_map
+                    .entry(ParamTarget::MasterTempoBpm)
+                    .or_insert_with(|| AutomationTrack::new(ParamTarget::MasterTempoBpm, v0));
+                track.keyframes.push(Keyframe {
+                    time: TimelineTime::from_beat(b0, &mix.tempo_map, mix.sample_rate),
+                    value: v0,
+                    curve,
+                    origin: Some(AstOrigin {
+                        node_id: ramp.from_val.id,
+                        byte_start: ramp.from_val.span.start,
+                        byte_end: ramp.from_at.span.end,
+                        template_call_id: ctx.template_call_id,
+                    }),
+                });
+                track.keyframes.push(Keyframe {
+                    time: TimelineTime::from_beat(b1, &mix.tempo_map, mix.sample_rate),
+                    value: v1,
+                    curve: CurveType::Linear,
+                    origin: Some(AstOrigin {
+                        node_id: ramp.to_val.id,
+                        byte_start: ramp.to_val.span.start,
+                        byte_end: ramp.to_at.span.end,
+                        template_call_id: ctx.template_call_id,
+                    }),
+                });
                 return Ok(());
             }
             let target = resolve_target(&ramp.target, ctx, stmt.span)?;
@@ -811,5 +931,51 @@ mod tests {
         assert!((mix.tempo_map.bpm_at_beat(64.0) - 126.0).abs() < 1e-6);
         assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckFader { deck: "B".into() }));
         assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckEq { deck: "A".into(), band: EqBand::Low }));
+    }
+
+    #[test]
+    fn supports_up_to_4_decks_via_deck_count() {
+        let src = r#"
+            set { deck_count = 4 }
+            track t1 "a.flac" { bpm = 128.0 }
+            timeline {
+                play t1 on deck C at bar 1.1 { duration = 16b }
+            }
+        "#;
+        let ast = parse_script(src).unwrap();
+        let mix = compile_script(&ast, &HashMap::new()).unwrap();
+        assert_eq!(mix.decks, vec!["A", "B", "C", "D"]);
+        assert_eq!(mix.placements[0].deck, "C");
+    }
+
+    #[test]
+    fn auto_crossfades_tempo_across_overlapping_songs_unless_manual() {
+        let auto_src = r#"
+            track t1 "a.flac" { bpm = 120.0 }
+            track t2 "b.flac" { bpm = 130.0 }
+            timeline {
+                play t1 on deck A at bar 1.1 { duration = 32b }
+                play t2 on deck B at bar 5.1 { duration = 32b }
+            }
+        "#;
+        let auto_mix = compile_script(&parse_script(auto_src).unwrap(), &HashMap::new()).unwrap();
+        assert_eq!(auto_mix.tempo_mode, TempoMode::AutoCrossfade);
+        // Overlap is beats 16..32: should start at 120, hit 125 at beat 24, and reach 130 at beat 32
+        assert!((auto_mix.tempo_map.bpm_at_beat(8.0) - 120.0).abs() < 1e-6);
+        assert!((auto_mix.tempo_map.bpm_at_beat(24.0) - 125.0).abs() < 1e-6);
+        assert!((auto_mix.tempo_map.bpm_at_beat(40.0) - 130.0).abs() < 1e-6);
+
+        let manual_src = r#"
+            set { initial_bpm = 126.0 tempo_mode = manual }
+            track t1 "a.flac" { bpm = 120.0 }
+            track t2 "b.flac" { bpm = 130.0 }
+            timeline {
+                play t1 on deck A at bar 1.1 { duration = 32b }
+                play t2 on deck B at bar 5.1 { duration = 32b }
+            }
+        "#;
+        let manual_mix = compile_script(&parse_script(manual_src).unwrap(), &HashMap::new()).unwrap();
+        assert_eq!(manual_mix.tempo_mode, TempoMode::Manual);
+        assert!((manual_mix.tempo_map.bpm_at_beat(24.0) - 126.0).abs() < 1e-6);
     }
 }

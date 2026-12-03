@@ -1,6 +1,6 @@
 <script lang="ts">
   import { projectStore, type ManipulationKind } from '../stores/project.svelte';
-  import type { AutomationTrack, Keyframe, ParamTarget } from '../ipc/types';
+  import type { AutomationTrack, Keyframe, ParamTarget, TrackPlacement } from '../ipc/types';
 
   type ManipSpec = {
     kind: Exclude<ManipulationKind, 'all'>;
@@ -14,6 +14,16 @@
   };
 
   const MANIP_SPECS: ManipSpec[] = [
+    {
+      kind: 'tempo',
+      label: 'Tempo (BPM)',
+      color: '#f8fafc',
+      pointColor: '#ffffff',
+      matches: (t) => t === 'MasterTempoBpm',
+      toNorm: (bpm) => Math.min(1, Math.max(0, (bpm - 60) / 140)),
+      fromNorm: (n) => 60 + Math.min(1, Math.max(0, n)) * 140,
+      formatDsl: (bpm) => bpm.toFixed(1),
+    },
     {
       kind: 'fader',
       label: 'Fader',
@@ -264,7 +274,24 @@
       }
     | null
   >(null);
-  let hoverCursor = $state<'crosshair' | 'grab' | 'ns-resize'>('crosshair');
+  let draggingPlacement = $state<{
+    placement: TrackPlacement;
+    targetDeck: string;
+    grabOffsetBeats: number;
+    beat: number;
+    startX: number;
+    startY: number;
+    hasDragged: boolean;
+  } | null>(null);
+  let draggingTrim = $state<{
+    placement: TrackPlacement;
+    side: 'left' | 'right';
+    startBeat: number;
+    cueInBeat: number;
+    durationBeats: number;
+    hasDragged: boolean;
+  } | null>(null);
+  let hoverCursor = $state<'crosshair' | 'grab' | 'ns-resize' | 'move' | 'ew-resize'>('crosshair');
 
   const LANE_HEIGHT = 240;
   const RULER_HEIGHT = 28;
@@ -407,27 +434,55 @@
         ctx.fillStyle = '#71717a';
         ctx.fillText(`Deck ${deckId}`, 8, y0 + 14);
 
-        const placements = snap.compiled.placements.filter((p) => p.deck === deckId);
+        const placements = snap.compiled.placements.filter((p) => {
+          if (draggingPlacement && draggingPlacement.placement.id === p.id) {
+            return draggingPlacement.targetDeck === deckId;
+          }
+          return p.deck === deckId;
+        });
         for (const p of placements) {
-          const x0 = beatToX(p.set_start_beat, pxPerBeat);
-          const w = p.duration_beats * pxPerBeat;
+          const isTrimmed = draggingTrim && draggingTrim.placement.id === p.id;
+          const startBeat = isTrimmed
+            ? draggingTrim!.startBeat
+            : draggingPlacement && draggingPlacement.placement.id === p.id
+              ? draggingPlacement.beat
+              : p.set_start_beat;
+          const durBeats = isTrimmed ? draggingTrim!.durationBeats : p.duration_beats;
+          const cueInBeats = isTrimmed ? draggingTrim!.cueInBeat : p.track_cue_in_beat;
+          const isSelected = projectStore.selectedPlacementId === p.id;
+          const x0 = beatToX(startBeat, pxPerBeat);
+          const w = durBeats * pxPerBeat;
           if (x0 + w < 0 || x0 > width) continue;
 
           const drawX0 = Math.max(0, x0);
           const drawX1 = Math.min(width, x0 + w);
-          ctx.fillStyle = 'rgba(37, 99, 235, 0.16)';
+          ctx.fillStyle = isSelected ? 'rgba(56, 189, 248, 0.24)' : 'rgba(37, 99, 235, 0.16)';
           ctx.fillRect(drawX0, y0 + 18, drawX1 - drawX0, LANE_HEIGHT - 24);
-          ctx.strokeStyle = '#3b82f6';
+          ctx.strokeStyle = isSelected ? '#38bdf8' : '#3b82f6';
+          ctx.lineWidth = isSelected ? 2 : 1;
           ctx.strokeRect(x0, y0 + 18, w, LANE_HEIGHT - 24);
+          ctx.lineWidth = 1;
 
           const peaks = projectStore.peaksByTrack[p.track_id] ?? [];
+          const asset = snap.compiled.tracks[p.track_id];
           if (peaks.length > 0 && w > 0) {
+            const totalTrackBeats =
+              asset && asset.sample_rate > 0
+                ? ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60
+                : durBeats;
+            const startFrac = Math.max(0, Math.min(1, cueInBeats / Math.max(1, totalTrackBeats)));
+            const endFrac = Math.max(
+              startFrac,
+              Math.min(1, (cueInBeats + durBeats) / Math.max(1, totalTrackBeats)),
+            );
+
             const midY = y0 + 18 + (LANE_HEIGHT - 24) / 2;
             const amp = (LANE_HEIGHT - 28) / 2;
             const startPx = Math.max(0, Math.floor(drawX0 - x0));
             const endPx = Math.min(Math.ceil(w), Math.ceil(drawX1 - x0));
             for (let px = startPx; px < endPx; px++) {
-              const bi = Math.min(peaks.length - 1, Math.floor((px / w) * peaks.length));
+              const frac = startFrac + (px / w) * (endFrac - startFrac);
+              const bi = Math.min(peaks.length - 1, Math.floor(frac * peaks.length));
               const b = peaks[bi];
               const top = midY - b.max * amp;
               const h = Math.max(1, (b.max - b.min) * amp);
@@ -440,8 +495,10 @@
             }
           }
 
+          const trackBpm = snap.compiled.tracks[p.track_id]?.beatgrid.bpm;
+          const label = trackBpm ? `${p.track_id} • ${trackBpm.toFixed(1)} BPM` : p.track_id;
           ctx.fillStyle = '#e4e4e7';
-          ctx.fillText(p.track_id, Math.max(6, x0 + 6), y0 + 30);
+          ctx.fillText(label, Math.max(6, x0 + 6), y0 + 30);
         }
 
         // Draw visible manipulation curves & points in their designated colors
@@ -524,9 +581,12 @@
     void projectStore.peaksByTrack;
     void projectStore.cursorBeat;
     void projectStore.activeManipulation;
+    void projectStore.selectedPlacementId;
     void viewStartBeat;
     void visibleBeats;
     void draggingKf;
+    void draggingPlacement;
+    void draggingTrim;
     draw();
   });
 
@@ -645,10 +705,13 @@
         }
       }
 
-      // 3. If a specific manipulation is selected and user clicks inside a deck lane (even with no line yet), create a point
+      // 3. If a specific effect is selected and this track has no points/lines yet, clicking creates the first point
       if (projectStore.activeManipulation !== 'all' && y >= y0 && y <= y0 + LANE_HEIGHT) {
         const spec = specs[0];
-        if (spec) {
+        const existing = spec
+          ? projectStore.snapshot.compiled.automations.find((a) => spec.matches(a.target, deckId))
+          : undefined;
+        if (spec && (!existing || existing.keyframes.length === 0)) {
           const beat = Math.max(0, Math.min(maxBeats, xToBeat(x, pxPerBeat)));
           const norm = yToNorm(y0, y);
           projectStore.cursorBeat = beat;
@@ -668,9 +731,57 @@
           return;
         }
       }
+
+      // 4. Hit-test song placements for selection, trimming, & moving within/between tracks
+      if (y >= y0 + 18 && y <= y0 + LANE_HEIGHT - 6) {
+        const placements = projectStore.snapshot.compiled.placements.filter(
+          (p) => p.deck === deckId,
+        );
+        for (const p of placements) {
+          const x0 = beatToX(p.set_start_beat, pxPerBeat);
+          const w = p.duration_beats * pxPerBeat;
+          if (x >= x0 && x <= x0 + w) {
+            projectStore.selectedPlacementId = p.id;
+            if (Math.abs(x - x0) < 8) {
+              draggingTrim = {
+                placement: p,
+                side: 'left',
+                startBeat: p.set_start_beat,
+                cueInBeat: p.track_cue_in_beat,
+                durationBeats: p.duration_beats,
+                hasDragged: false,
+              };
+              return;
+            }
+            if (Math.abs(x - (x0 + w)) < 8) {
+              draggingTrim = {
+                placement: p,
+                side: 'right',
+                startBeat: p.set_start_beat,
+                cueInBeat: p.track_cue_in_beat,
+                durationBeats: p.duration_beats,
+                hasDragged: false,
+              };
+              return;
+            }
+            const clickBeat = xToBeat(x, pxPerBeat);
+            draggingPlacement = {
+              placement: p,
+              targetDeck: p.deck,
+              grabOffsetBeats: clickBeat - p.set_start_beat,
+              beat: p.set_start_beat,
+              startX: x,
+              startY: y,
+              hasDragged: false,
+            };
+            return;
+          }
+        }
+      }
     }
 
     // Seek playhead to clicked beat (and jump live playback if currently playing)
+    projectStore.selectedPlacementId = null;
     const beat = Math.max(0, Math.min(maxBeats, xToBeat(x, pxPerBeat)));
     await projectStore.seekToBeat(beat);
   }
@@ -684,8 +795,58 @@
     const pxPerBeat = rect.width / visibleBeats;
     const specs = visibleSpecs();
 
+    if (draggingTrim) {
+      const p = draggingTrim.placement;
+      const asset = projectStore.snapshot?.compiled.tracks[p.track_id];
+      const totalTrackBeats =
+        asset && asset.sample_rate > 0
+          ? ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60
+          : Infinity;
+      const rawBeat = xToBeat(x, pxPerBeat);
+      const snappedBeat = e.altKey ? rawBeat : Math.round(rawBeat * 4) / 4;
+      if (draggingTrim.side === 'right') {
+        const maxDur = Math.max(1, totalTrackBeats - p.track_cue_in_beat);
+        const nextDur = Math.min(maxDur, Math.max(1, snappedBeat - p.set_start_beat));
+        draggingTrim = { ...draggingTrim, durationBeats: nextDur, hasDragged: true };
+      } else {
+        const endBeat = p.set_start_beat + p.duration_beats;
+        const clampedStart = Math.max(0, Math.min(endBeat - 1, snappedBeat));
+        const delta = clampedStart - p.set_start_beat;
+        const nextCue = Math.max(0, p.track_cue_in_beat + delta);
+        const actualDelta = nextCue - p.track_cue_in_beat;
+        draggingTrim = {
+          ...draggingTrim,
+          startBeat: p.set_start_beat + actualDelta,
+          cueInBeat: nextCue,
+          durationBeats: p.duration_beats - actualDelta,
+          hasDragged: true,
+        };
+      }
+      return;
+    }
+
+    if (draggingPlacement) {
+      const decks = projectStore.snapshot.compiled.decks;
+      const laneIdx = Math.max(
+        0,
+        Math.min(decks.length - 1, Math.floor((y - RULER_HEIGHT) / LANE_HEIGHT)),
+      );
+      const targetDeck = decks[laneIdx];
+      const rawBeat = Math.max(0, xToBeat(x, pxPerBeat) - draggingPlacement.grabOffsetBeats);
+      const beat = e.altKey ? rawBeat : Math.round(rawBeat * 4) / 4;
+      const moved =
+        Math.hypot(x - draggingPlacement.startX, y - draggingPlacement.startY) >= 4;
+      draggingPlacement = {
+        ...draggingPlacement,
+        targetDeck,
+        beat,
+        hasDragged: draggingPlacement.hasDragged || moved,
+      };
+      return;
+    }
+
     if (!draggingKf) {
-      let nextCursor: 'crosshair' | 'grab' | 'ns-resize' = 'crosshair';
+      let nextCursor: 'crosshair' | 'grab' | 'ns-resize' | 'move' | 'ew-resize' = 'crosshair';
       const decks = projectStore.snapshot.compiled.decks;
       for (let idx = 0; idx < decks.length; idx++) {
         const y0 = RULER_HEIGHT + idx * LANE_HEIGHT;
@@ -717,6 +878,20 @@
           }
           if (nextCursor !== 'crosshair') break;
         }
+        if (nextCursor === 'crosshair' && y >= y0 + 18 && y <= y0 + LANE_HEIGHT - 6) {
+          const placements = projectStore.snapshot.compiled.placements.filter(
+            (p) => p.deck === decks[idx],
+          );
+          for (const p of placements) {
+            const x0 = beatToX(p.set_start_beat, pxPerBeat);
+            const w = p.duration_beats * pxPerBeat;
+            if (x >= x0 && x <= x0 + w) {
+              nextCursor =
+                Math.abs(x - x0) < 8 || Math.abs(x - (x0 + w)) < 8 ? 'ew-resize' : 'move';
+              break;
+            }
+          }
+        }
       }
       hoverCursor = nextCursor;
       return;
@@ -736,7 +911,41 @@
     draggingKf = { ...draggingKf, beat, norm, hasDragged };
   }
 
-  async function handlePointerUp() {
+  async function handlePointerUp(e: PointerEvent) {
+    if (draggingTrim) {
+      const committed = draggingTrim;
+      draggingTrim = null;
+      if (committed.hasDragged) {
+        await projectStore.trimPlacement(
+          committed.placement.id,
+          committed.startBeat,
+          committed.cueInBeat,
+          committed.durationBeats,
+        );
+      }
+      return;
+    }
+
+    if (draggingPlacement) {
+      const committed = draggingPlacement;
+      draggingPlacement = null;
+      if (committed.hasDragged) {
+        await projectStore.movePlacement(
+          committed.placement.id,
+          committed.targetDeck,
+          committed.beat,
+        );
+      } else if (canvasEl) {
+        const rect = canvasEl.getBoundingClientRect();
+        const beat = Math.max(
+          0,
+          Math.min(totalBeats(), xToBeat(e.clientX - rect.left, rect.width / visibleBeats)),
+        );
+        await projectStore.seekToBeat(beat);
+      }
+      return;
+    }
+
     if (!draggingKf) return;
     const committed = draggingKf;
     draggingKf = null;
@@ -761,7 +970,11 @@
       const text = projectStore.snapshot.script_text;
       const lastBrace = text.lastIndexOf('}');
       if (lastBrace !== -1) {
-        const stmt = `  set deck[${committed.deckId}].${committed.spec.kind} = ${valStr} at ${committed.beat.toFixed(2)}b\n`;
+        const target =
+          committed.spec.kind === 'tempo'
+            ? 'tempo'
+            : `deck[${committed.deckId}].${committed.spec.kind}`;
+        const stmt = `  set ${target} = ${valStr} at ${committed.beat.toFixed(2)}b\n`;
         await projectStore.patchAst({
           kind: 'ReplaceSpan',
           byte_start: lastBrace,
@@ -783,29 +996,51 @@
     onwheel={handleWheel}
   ></canvas>
   <div class="nav-bar">
-    <input
-      type="range"
-      class="h-scroll"
-      min={0}
-      max={Math.max(0, totalBeats() - visibleBeats)}
-      step={0.25}
-      bind:value={viewStartBeat}
-      aria-label="Timeline horizontal scroll"
-    />
+    <label class="slider-group">
+      <span class="nav-lbl">Pos</span>
+      <input
+        type="range"
+        class="nav-slider"
+        min={0}
+        max={Math.max(0, totalBeats() - visibleBeats)}
+        step={0.25}
+        bind:value={viewStartBeat}
+        aria-label="Timeline horizontal scroll"
+      />
+    </label>
+    <label class="slider-group">
+      <span class="nav-lbl">Zoom</span>
+      <input
+        type="range"
+        class="nav-slider"
+        min={4}
+        max={Math.max(4, totalBeats())}
+        step={1}
+        value={Math.max(4, totalBeats()) + 4 - visibleBeats}
+        oninput={(e) => {
+          const maxB = Math.max(4, totalBeats());
+          const raw = Number((e.currentTarget as HTMLInputElement).value);
+          const nextVis = Math.max(4, Math.min(maxB, maxB + 4 - raw));
+          const center = viewStartBeat + visibleBeats * 0.5;
+          visibleBeats = nextVis;
+          viewStartBeat = center - nextVis * 0.5;
+          clampViewport();
+        }}
+        aria-label="Timeline horizontal zoom"
+      />
+    </label>
     <div class="zoom-controls">
       <label class="follow-toggle">
         <input type="checkbox" bind:checked={followPlayhead} />
         Follow
       </label>
-      <button onclick={() => zoomBy(0.7)}>Zoom +</button>
-      <button onclick={() => zoomBy(1.4)}>Zoom -</button>
       <button
         onclick={() => {
           visibleBeats = totalBeats();
           viewStartBeat = 0;
         }}
       >
-        Fit All
+        Fit
       </button>
       <span class="window-info">{Math.round(visibleBeats / 4)} bars</span>
     </div>
@@ -840,8 +1075,21 @@
     background: #141417;
     border-top: 1px solid #27272a;
   }
-  .h-scroll {
+  .slider-group {
     flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .nav-lbl {
+    font-size: 11px;
+    color: #a1a1aa;
+    white-space: nowrap;
+  }
+  .nav-slider {
+    flex: 1;
+    width: 100%;
     cursor: pointer;
     accent-color: #3b82f6;
   }

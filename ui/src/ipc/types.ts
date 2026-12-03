@@ -83,6 +83,7 @@ export interface CompiledMix {
   sample_rate: number;
   target_lufs: number;
   true_peak_ceiling_db: number;
+  tempo_mode: 'AutoCrossfade' | 'Manual';
   decks: string[];
   fx_buses: string[];
   tracks: Record<string, TrackAsset>;
@@ -107,7 +108,13 @@ export interface PlaybackCursor {
   sample: number;
   sec: number;
   beat: number;
+  bpm: number;
   is_playing: boolean;
+}
+
+export interface BeatPosition {
+  sec: number;
+  bpm: number;
 }
 
 export interface RenderOptions {

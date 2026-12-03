@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AstPatchPayload,
+  BeatPosition,
   PeakBucket,
   PlaybackCursor,
   ProjectSnapshot,
@@ -11,6 +12,60 @@ import type {
 export const backendIpc = {
   openProject(path: string): Promise<ProjectSnapshot> {
     return invoke('open_project', { path });
+  },
+
+  newProject(path: string): Promise<ProjectSnapshot> {
+    return invoke('new_project', { path });
+  },
+
+  setDeckCount(count: number): Promise<ProjectSnapshot> {
+    return invoke('set_deck_count', { count });
+  },
+
+  addSongToDeck(
+    flacPath: string,
+    deck: string,
+    startBeat: number | null,
+  ): Promise<ProjectSnapshot> {
+    return invoke('add_song_to_deck', { flacPath, deck, startBeat });
+  },
+
+  moveSongPlacement(
+    placementId: number,
+    newDeck: string,
+    newStartBeat: number,
+  ): Promise<ProjectSnapshot> {
+    return invoke('move_song_placement', { placementId, newDeck, newStartBeat });
+  },
+
+  removeSongPlacement(placementId: number): Promise<ProjectSnapshot> {
+    return invoke('remove_song_placement', { placementId });
+  },
+
+  trimSongPlacement(
+    placementId: number,
+    newStartBeat: number,
+    newCueInBeat: number,
+    newDurationBeats: number,
+  ): Promise<ProjectSnapshot> {
+    return invoke('trim_song_placement', {
+      placementId,
+      newStartBeat,
+      newCueInBeat,
+      newDurationBeats,
+    });
+  },
+
+  splitSongPlacement(placementId: number, splitBeat: number): Promise<ProjectSnapshot> {
+    return invoke('split_song_placement', { placementId, splitBeat });
+  },
+
+  setTrackBpm(trackId: string, bpm: number): Promise<ProjectSnapshot> {
+    return invoke('set_track_bpm', { trackId, bpm });
+  },
+
+  setTempoMode(manualBpm: number | null): Promise<ProjectSnapshot> {
+    return invoke('set_tempo_mode', { manualBpm });
   },
 
   updateScriptText(text: string, save: boolean): Promise<ProjectSnapshot> {
@@ -56,7 +111,7 @@ export const backendIpc = {
     return invoke('get_cursor');
   },
 
-  beatToSeconds(beat: number): Promise<number> {
+  beatToSeconds(beat: number): Promise<BeatPosition> {
     return invoke('beat_to_seconds', { beat });
   },
 

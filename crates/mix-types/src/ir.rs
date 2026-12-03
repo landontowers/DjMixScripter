@@ -122,12 +122,21 @@ pub struct TracklistMarker {
     pub start_sec: f64,
 }
 
+/// Whether set tempo automatically crossfades between overlapping songs or uses a manual override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TempoMode {
+    #[default]
+    AutoCrossfade,
+    Manual,
+}
+
 /// Flattened, sample-accurate Timeline IR consumed by `mix-engine`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledMix {
     pub sample_rate: u32,
     pub target_lufs: f64,
     pub true_peak_ceiling_db: f64,
+    pub tempo_mode: TempoMode,
     pub decks: Vec<DeckId>,
     pub fx_buses: Vec<BusId>,
     pub tracks: HashMap<TrackId, TrackAsset>,
@@ -143,6 +152,7 @@ impl Default for CompiledMix {
             sample_rate: 48_000,
             target_lufs: -14.0,
             true_peak_ceiling_db: -1.0,
+            tempo_mode: TempoMode::AutoCrossfade,
             decks: vec!["A".to_string(), "B".to_string()],
             fx_buses: vec!["echo".to_string(), "reverb".to_string()],
             tracks: HashMap::new(),

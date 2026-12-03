@@ -65,6 +65,15 @@ impl EngineService {
             .ok_or_else(|| MixError::DspInit("no script loaded".into()))
     }
 
+    pub fn snapshot(&self) -> Result<ProjectSnapshot, MixError> {
+        let compiled = self.compiled()?.clone();
+        Ok(ProjectSnapshot {
+            script_path: self.script_path.clone(),
+            script_text: self.script_text.clone(),
+            compiled,
+        })
+    }
+
     pub fn render_full(
         &self,
         output_flac: &Path,

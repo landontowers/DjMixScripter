@@ -8,6 +8,7 @@ import type {
 
 export type ManipulationKind =
   | 'all'
+  | 'tempo'
   | 'fader'
   | 'eq.low'
   | 'eq.mid'
@@ -34,10 +35,12 @@ class ProjectStore {
   isPaused = $state(false);
   cursorSec = $state(0);
   cursorBeat = $state(0);
+  currentBpm = $state(124.0);
   loopRange = $state(false);
   clickTrack = $state(false);
   soloDeck = $state<string | null>(null);
   activeManipulation = $state<ManipulationKind>('all');
+  selectedPlacementId = $state<number | null>(null);
   selectionStartSec = $state<number | null>(null);
   selectionEndSec = $state<number | null>(null);
   undoStack = $state<string[]>([]);
@@ -65,6 +68,155 @@ class ProjectStore {
     } catch (e) {
       this.error = String(e);
       this.statusMessage = 'Load failed';
+    }
+  }
+
+  async newProject(path: string) {
+    this.error = null;
+    this.statusMessage = `Creating ${path}...`;
+    try {
+      const snap = await backendIpc.newProject(path);
+      this.undoStack = [];
+      this.redoStack = [];
+      this.applySnapshot(snap);
+      this.statusMessage = `Created ${path}`;
+    } catch (e) {
+      this.error = String(e);
+      this.statusMessage = 'Create failed';
+    }
+  }
+
+  async setDeckCount(count: number) {
+    if (!this.snapshot) return;
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.setDeckCount(count);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      this.applySnapshot(snap);
+      this.statusMessage = `Decks: ${snap.compiled.decks.join(', ')}`;
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async addSongToDeck(flacPath: string, deck: string, startBeat: number | null = null) {
+    if (!this.snapshot) return;
+    this.error = null;
+    this.statusMessage = `Analyzing & adding song to Deck ${deck}...`;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.addSongToDeck(flacPath, deck, startBeat);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      this.applySnapshot(snap);
+      this.statusMessage = `Added song to Deck ${deck}`;
+    } catch (e) {
+      this.error = String(e);
+      this.statusMessage = 'Add song failed';
+    }
+  }
+
+  async movePlacement(placementId: number, newDeck: string, newStartBeat: number) {
+    if (!this.snapshot) return;
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.moveSongPlacement(placementId, newDeck, newStartBeat);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      this.applySnapshot(snap);
+      this.statusMessage = `Moved song to Deck ${newDeck} @ ${newStartBeat.toFixed(2)}b`;
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async removePlacement(placementId: number) {
+    if (!this.snapshot) return;
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.removeSongPlacement(placementId);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      if (this.selectedPlacementId === placementId) {
+        this.selectedPlacementId = null;
+      }
+      this.applySnapshot(snap);
+      this.statusMessage = 'Removed song from timeline';
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async trimPlacement(
+    placementId: number,
+    newStartBeat: number,
+    newCueInBeat: number,
+    newDurationBeats: number,
+  ) {
+    if (!this.snapshot) return;
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.trimSongPlacement(
+        placementId,
+        newStartBeat,
+        newCueInBeat,
+        newDurationBeats,
+      );
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      this.applySnapshot(snap);
+      this.statusMessage = `Trimmed song (${newDurationBeats.toFixed(1)}b)`;
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async splitSelectedAtCursor() {
+    if (!this.snapshot || this.selectedPlacementId === null) return;
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.splitSongPlacement(
+        this.selectedPlacementId,
+        this.cursorBeat,
+      );
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      this.selectedPlacementId = null;
+      this.applySnapshot(snap);
+      this.statusMessage = `Split song at ${this.cursorBeat.toFixed(2)}b`;
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async setTrackBpm(trackId: string, bpm: number) {
+    if (!this.snapshot) return;
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.setTrackBpm(trackId, bpm);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      this.applySnapshot(snap);
+      this.statusMessage = `Set ${trackId} tempo to ${bpm.toFixed(1)} BPM`;
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async setTempoMode(manualBpm: number | null) {
+    if (!this.snapshot) return;
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.setTempoMode(manualBpm);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      this.applySnapshot(snap);
+      this.statusMessage =
+        manualBpm !== null
+          ? `Manual tempo override: ${manualBpm.toFixed(1)} BPM (auto crossfade off)`
+          : 'Auto tempo crossfade enabled';
+    } catch (e) {
+      this.error = String(e);
     }
   }
 
@@ -156,12 +308,13 @@ class ProjectStore {
     const clampedBeat = Math.max(0, beat);
     this.cursorBeat = clampedBeat;
     try {
-      const sec = await backendIpc.beatToSeconds(clampedBeat);
-      this.cursorSec = sec;
-      this.selectionStartSec = sec;
-      this.selectionEndSec = sec + 16;
+      const pos = await backendIpc.beatToSeconds(clampedBeat);
+      this.cursorSec = pos.sec;
+      this.currentBpm = pos.bpm;
+      this.selectionStartSec = pos.sec;
+      this.selectionEndSec = pos.sec + 16;
       if (this.isPlaying) {
-        await this.play(sec, null);
+        await this.play(pos.sec, null);
       } else if (this.isPaused) {
         this.isPaused = false;
         await backendIpc.stopPlayback();
@@ -197,6 +350,41 @@ class ProjectStore {
     this.isPlaying = false;
     this.isPaused = false;
     this.stopCursorPolling();
+  }
+
+  private songBoundaries(): number[] {
+    const snap = this.snapshot;
+    if (!snap) return [0];
+    const pts = new Set<number>([0]);
+    for (const p of snap.compiled.placements) {
+      pts.add(p.set_start_beat);
+      pts.add(p.set_start_beat + p.duration_beats);
+    }
+    return Array.from(pts).sort((a, b) => a - b);
+  }
+
+  async skipToMixStart() {
+    await this.seekToBeat(0);
+  }
+
+  async skipToMixEnd() {
+    const pts = this.songBoundaries();
+    const end = pts[pts.length - 1] ?? 0;
+    await this.seekToBeat(end);
+  }
+
+  async skipPrevSong() {
+    const pts = this.songBoundaries();
+    const cur = this.cursorBeat;
+    const prev = [...pts].reverse().find((b) => b < cur - 0.5);
+    await this.seekToBeat(prev ?? 0);
+  }
+
+  async skipNextSong() {
+    const pts = this.songBoundaries();
+    const cur = this.cursorBeat;
+    const next = pts.find((b) => b > cur + 0.5);
+    await this.seekToBeat(next ?? (pts[pts.length - 1] ?? 0));
   }
 
   async exportBundle(name: string, sliceOnly: boolean) {
@@ -235,6 +423,13 @@ class ProjectStore {
       }
     }
     this.peaksByTrack = nextPeaks;
+    try {
+      const pos = await backendIpc.beatToSeconds(this.cursorBeat);
+      this.cursorSec = pos.sec;
+      this.currentBpm = pos.bpm;
+    } catch {
+      // ignore if empty project
+    }
   }
 
   private startCursorPolling() {
@@ -244,6 +439,7 @@ class ProjectStore {
         const c = await backendIpc.getCursor();
         this.cursorSec = c.sec;
         this.cursorBeat = c.beat;
+        this.currentBpm = c.bpm;
         this.isPlaying = c.is_playing;
         if (!c.is_playing) {
           this.stopCursorPolling();
