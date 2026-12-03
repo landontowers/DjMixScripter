@@ -1,249 +1,60 @@
 <script lang="ts">
-  import { projectStore, type ManipulationKind } from '../stores/project.svelte';
-  import type { AutomationTrack, Keyframe, ParamTarget, TrackPlacement } from '../ipc/types';
+  import { onMount } from 'svelte';
+  import { open, save } from '@tauri-apps/plugin-dialog';
+  import DeckHeaderColumn from './DeckHeaderColumn.svelte';
+  import MinimapNavBar from './MinimapNavBar.svelte';
+  import { MANIP_SPECS, type ManipSpec } from '../lib/manipSpecs';
+  import { projectStore } from '../stores/project.svelte';
+  import { uiStore } from '../stores/ui.svelte';
+  import type { AutomationTrack, Keyframe, TrackPlacement } from '../ipc/types';
 
-  type ManipSpec = {
-    kind: Exclude<ManipulationKind, 'all'>;
-    label: string;
-    color: string;
-    pointColor: string;
-    matches: (target: ParamTarget, deckId: string) => boolean;
-    toNorm: (val: number) => number;
-    fromNorm: (norm: number) => number;
-    formatDsl: (val: number) => string;
-  };
+  const RULER_H = 26;
+  const TEMPO_H = 22;
+  const HEADER_H = RULER_H + TEMPO_H;
+  const CLIP_PAD_Y = 4;
 
-  const MANIP_SPECS: ManipSpec[] = [
-    {
-      kind: 'tempo',
-      label: 'Tempo (BPM)',
-      color: '#f8fafc',
-      pointColor: '#ffffff',
-      matches: (t) => t === 'MasterTempoBpm',
-      toNorm: (bpm) => Math.min(1, Math.max(0, (bpm - 60) / 140)),
-      fromNorm: (n) => 60 + Math.min(1, Math.max(0, n)) * 140,
-      formatDsl: (bpm) => bpm.toFixed(1),
-    },
-    {
-      kind: 'fader',
-      label: 'Fader',
-      color: '#f59e0b',
-      pointColor: '#fbbf24',
-      matches: (t, d) => typeof t === 'object' && 'DeckFader' in t && t.DeckFader.deck === d,
-      toNorm: (v) => Math.min(1, Math.max(0, v)),
-      fromNorm: (n) => Math.min(1, Math.max(0, n)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-    {
-      kind: 'eq.low',
-      label: 'EQ Low',
-      color: '#10b981',
-      pointColor: '#34d399',
-      matches: (t, d) =>
-        typeof t === 'object' && 'DeckEq' in t && t.DeckEq.deck === d && t.DeckEq.band === 'Low',
-      toNorm: (v) => Math.min(1, Math.max(0, v)),
-      fromNorm: (n) => Math.min(1, Math.max(0, n)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-    {
-      kind: 'eq.mid',
-      label: 'EQ Mid',
-      color: '#14b8a6',
-      pointColor: '#2dd4bf',
-      matches: (t, d) =>
-        typeof t === 'object' && 'DeckEq' in t && t.DeckEq.deck === d && t.DeckEq.band === 'Mid',
-      toNorm: (v) => Math.min(1, Math.max(0, v)),
-      fromNorm: (n) => Math.min(1, Math.max(0, n)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-    {
-      kind: 'eq.high',
-      label: 'EQ High',
-      color: '#38bdf8',
-      pointColor: '#7dd3fc',
-      matches: (t, d) =>
-        typeof t === 'object' && 'DeckEq' in t && t.DeckEq.deck === d && t.DeckEq.band === 'High',
-      toNorm: (v) => Math.min(1, Math.max(0, v)),
-      fromNorm: (n) => Math.min(1, Math.max(0, n)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-    {
-      kind: 'filter.cutoff',
-      label: 'Filter Cutoff',
-      color: '#a855f7',
-      pointColor: '#c084fc',
-      matches: (t, d) =>
-        typeof t === 'object' &&
-        'DeckFilter' in t &&
-        t.DeckFilter.deck === d &&
-        t.DeckFilter.param === 'CutoffHz',
-      toNorm: (hz) => {
-        const clamped = Math.min(18000, Math.max(20, hz));
-        return Math.log(clamped / 20) / Math.log(18000 / 20);
-      },
-      fromNorm: (n) => 20 * Math.pow(18000 / 20, Math.min(1, Math.max(0, n))),
-      formatDsl: (hz) => `${Math.round(hz)}Hz`,
-    },
-    {
-      kind: 'filter.resonance',
-      label: 'Filter Reso',
-      color: '#8b5cf6',
-      pointColor: '#a78bfa',
-      matches: (t, d) =>
-        typeof t === 'object' &&
-        'DeckFilter' in t &&
-        t.DeckFilter.deck === d &&
-        t.DeckFilter.param === 'ResonanceQ',
-      toNorm: (q) => Math.min(1, Math.max(0, (q - 0.5) / 11.5)),
-      fromNorm: (n) => 0.5 + Math.min(1, Math.max(0, n)) * 11.5,
-      formatDsl: (q) => q.toFixed(2),
-    },
-    {
-      kind: 'filter.mix',
-      label: 'Filter Mix',
-      color: '#6366f1',
-      pointColor: '#818cf8',
-      matches: (t, d) =>
-        typeof t === 'object' &&
-        'DeckFilter' in t &&
-        t.DeckFilter.deck === d &&
-        t.DeckFilter.param === 'Mix',
-      toNorm: (v) => Math.min(1, Math.max(0, v)),
-      fromNorm: (n) => Math.min(1, Math.max(0, n)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-    {
-      kind: 'color_filter',
-      label: 'Color Filter',
-      color: '#d946ef',
-      pointColor: '#e879f9',
-      matches: (t, d) =>
-        typeof t === 'object' &&
-        'DeckInsertFx' in t &&
-        t.DeckInsertFx.deck === d &&
-        t.DeckInsertFx.fx_id === 'color_filter',
-      toNorm: (v) => Math.min(1, Math.max(0, (v + 1) * 0.5)),
-      fromNorm: (n) => Math.min(1, Math.max(-1, n * 2 - 1)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-    {
-      kind: 'pan',
-      label: 'Pan',
-      color: '#06b6d4',
-      pointColor: '#22d3ee',
-      matches: (t, d) =>
-        typeof t === 'object' &&
-        'DeckInsertFx' in t &&
-        t.DeckInsertFx.deck === d &&
-        t.DeckInsertFx.fx_id === 'pan',
-      toNorm: (v) => Math.min(1, Math.max(0, (v + 1) * 0.5)),
-      fromNorm: (n) => Math.min(1, Math.max(-1, n * 2 - 1)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-    {
-      kind: 'gate.mix',
-      label: 'Gate',
-      color: '#eab308',
-      pointColor: '#facc15',
-      matches: (t, d) =>
-        typeof t === 'object' &&
-        'DeckInsertFx' in t &&
-        t.DeckInsertFx.deck === d &&
-        t.DeckInsertFx.fx_id === 'gate',
-      toNorm: (v) => Math.min(1, Math.max(0, v)),
-      fromNorm: (n) => Math.min(1, Math.max(0, n)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-    {
-      kind: 'crush.mix',
-      label: 'Bitcrusher',
-      color: '#84cc16',
-      pointColor: '#a3e635',
-      matches: (t, d) =>
-        typeof t === 'object' &&
-        'DeckInsertFx' in t &&
-        t.DeckInsertFx.deck === d &&
-        t.DeckInsertFx.fx_id === 'crush',
-      toNorm: (v) => Math.min(1, Math.max(0, v)),
-      fromNorm: (n) => Math.min(1, Math.max(0, n)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-    {
-      kind: 'drive.mix',
-      label: 'Drive',
-      color: '#f97316',
-      pointColor: '#fb923c',
-      matches: (t, d) =>
-        typeof t === 'object' &&
-        'DeckInsertFx' in t &&
-        t.DeckInsertFx.deck === d &&
-        t.DeckInsertFx.fx_id === 'drive',
-      toNorm: (v) => Math.min(1, Math.max(0, v)),
-      fromNorm: (n) => Math.min(1, Math.max(0, n)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-    {
-      kind: 'flanger.mix',
-      label: 'Flanger',
-      color: '#22c55e',
-      pointColor: '#4ade80',
-      matches: (t, d) =>
-        typeof t === 'object' &&
-        'DeckInsertFx' in t &&
-        t.DeckInsertFx.deck === d &&
-        t.DeckInsertFx.fx_id === 'flanger',
-      toNorm: (v) => Math.min(1, Math.max(0, v)),
-      fromNorm: (n) => Math.min(1, Math.max(0, n)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-    {
-      kind: 'roll.active',
-      label: 'Beat Roll',
-      color: '#ef4444',
-      pointColor: '#f87171',
-      matches: (t, d) =>
-        typeof t === 'object' &&
-        'DeckInsertFx' in t &&
-        t.DeckInsertFx.deck === d &&
-        t.DeckInsertFx.fx_id === 'roll',
-      toNorm: (v) => (v >= 0.5 ? 1 : 0),
-      fromNorm: (n) => (n >= 0.5 ? 1 : 0),
-      formatDsl: (v) => (v >= 0.5 ? '1' : '0'),
-    },
-    {
-      kind: 'send.echo',
-      label: 'Echo Send',
-      color: '#ec4899',
-      pointColor: '#f472b6',
-      matches: (t, d) =>
-        typeof t === 'object' &&
-        'DeckSend' in t &&
-        t.DeckSend.deck === d &&
-        t.DeckSend.bus === 'echo',
-      toNorm: (v) => Math.min(1, Math.max(0, v)),
-      fromNorm: (n) => Math.min(1, Math.max(0, n)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-    {
-      kind: 'send.reverb',
-      label: 'Reverb Send',
-      color: '#f43f5e',
-      pointColor: '#fb7185',
-      matches: (t, d) =>
-        typeof t === 'object' &&
-        'DeckSend' in t &&
-        t.DeckSend.deck === d &&
-        t.DeckSend.bus === 'reverb',
-      toNorm: (v) => Math.min(1, Math.max(0, v)),
-      fromNorm: (n) => Math.min(1, Math.max(0, n)),
-      formatDsl: (v) => `${Math.round(v * 100)}%`,
-    },
-  ];
+  let headerCanvasEl = $state<HTMLCanvasElement | null>(null);
+  let lanesCanvasEl = $state<HTMLCanvasElement | null>(null);
+  let scrollWrapEl = $state<HTMLDivElement | null>(null);
 
-  let canvasEl = $state<HTMLCanvasElement | null>(null);
-  let viewStartBeat = $state(0);
-  let visibleBeats = $state(64); // Default 16-bar working window
-  let followPlayhead = $state(true);
+  let hoverCursor = $state<'crosshair' | 'grab' | 'ns-resize' | 'move' | 'ew-resize' | 'col-resize'>(
+    'crosshair',
+  );
+
+  let draggingRuler = $state<
+    | { mode: 'scrub' }
+    | { mode: 'inout'; anchorBeat: number }
+    | null
+  >(null);
+
+  let draggingLoop = $state<{
+    placement: TrackPlacement;
+    anchorBeat: number;
+    startBeat: number;
+    endBeat: number;
+  } | null>(null);
+
+  let draggingPlacement = $state<{
+    placement: TrackPlacement;
+    targetDeck: string;
+    grabOffsetBeats: number;
+    beat: number;
+    startX: number;
+    startY: number;
+    hasDragged: boolean;
+  } | null>(null);
+
+  let draggingTrim = $state<{
+    placement: TrackPlacement;
+    side: 'left' | 'right';
+    startBeat: number;
+    cueInBeat: number;
+    durationBeats: number;
+    minFullBeat: number;
+    maxFullBeat: number;
+    hasDragged: boolean;
+  } | null>(null);
+
   let draggingKf = $state<
     | {
         mode: 'keyframe';
@@ -274,35 +85,38 @@
       }
     | null
   >(null);
-  let draggingPlacement = $state<{
-    placement: TrackPlacement;
-    targetDeck: string;
-    grabOffsetBeats: number;
-    beat: number;
-    startX: number;
-    startY: number;
-    hasDragged: boolean;
-  } | null>(null);
-  let draggingTrim = $state<{
-    placement: TrackPlacement;
-    side: 'left' | 'right';
-    startBeat: number;
-    cueInBeat: number;
-    durationBeats: number;
-    hasDragged: boolean;
-  } | null>(null);
-  let hoverCursor = $state<'crosshair' | 'grab' | 'ns-resize' | 'move' | 'ew-resize'>('crosshair');
-
-  const LANE_HEIGHT = 240;
-  const RULER_HEIGHT = 28;
 
   function visibleSpecs(): ManipSpec[] {
-    const active = projectStore.activeManipulation;
-    if (active === 'all') return MANIP_SPECS;
-    return MANIP_SPECS.filter((s) => s.kind === active);
+    if (projectStore.activeManipulation === 'all') return MANIP_SPECS;
+    return MANIP_SPECS.filter((s) => s.kind === projectStore.activeManipulation);
   }
 
-  function distToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
+  function beatToX(beat: number, pxPerBeat: number): number {
+    return (beat - uiStore.viewStartBeat) * pxPerBeat;
+  }
+
+  function xToBeat(x: number, pxPerBeat: number): number {
+    return uiStore.viewStartBeat + x / pxPerBeat;
+  }
+
+  function valToY(laneTop: number, laneH: number, norm: number): number {
+    const pad = 10;
+    return laneTop + laneH - pad - norm * (laneH - pad * 2);
+  }
+
+  function yToNorm(laneTop: number, laneH: number, y: number): number {
+    const pad = 10;
+    return Math.min(1, Math.max(0, (laneTop + laneH - pad - y) / Math.max(1, laneH - pad * 2)));
+  }
+
+  function distToSegment(
+    px: number,
+    py: number,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+  ): number {
     const dx = x2 - x1;
     const dy = y2 - y1;
     const lenSq = dx * dx + dy * dy;
@@ -311,81 +125,197 @@
     return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
   }
 
-  function totalBeats(): number {
-    const placements = projectStore.snapshot?.compiled.placements ?? [];
-    let maxB = 64;
-    for (const p of placements) {
-      maxB = Math.max(maxB, p.set_start_beat + p.duration_beats);
+  function evalMixBpmAtBeat(beat: number): number {
+    const snap = projectStore.snapshot;
+    if (!snap) return 128;
+    const tempoAuto = snap.compiled.automations.find((a) => a.target === 'MasterTempoBpm');
+    if (tempoAuto && tempoAuto.keyframes.length > 0) {
+      const kfs = tempoAuto.keyframes;
+      if (beat <= kfs[0].time.beat) return kfs[0].value;
+      if (beat >= kfs[kfs.length - 1].time.beat) return kfs[kfs.length - 1].value;
+      for (let i = 0; i < kfs.length - 1; i++) {
+        const k0 = kfs[i];
+        const k1 = kfs[i + 1];
+        if (beat >= k0.time.beat && beat <= k1.time.beat) {
+          const span = Math.max(1e-6, k1.time.beat - k0.time.beat);
+          const t = (beat - k0.time.beat) / span;
+          return k0.value + (k1.value - k0.value) * t;
+        }
+      }
     }
-    return maxB;
-  }
-
-  function beatToX(beat: number, pxPerBeat: number): number {
-    return (beat - viewStartBeat) * pxPerBeat;
-  }
-
-  function xToBeat(x: number, pxPerBeat: number): number {
-    return viewStartBeat + x / pxPerBeat;
-  }
-
-  function clampViewport() {
-    const maxB = totalBeats();
-    visibleBeats = Math.max(4, Math.min(maxB, visibleBeats));
-    viewStartBeat = Math.max(0, Math.min(Math.max(0, maxB - visibleBeats), viewStartBeat));
-  }
-
-  function zoomBy(factor: number, anchorBeat?: number) {
-    const maxB = totalBeats();
-    const oldVis = visibleBeats;
-    const newVis = Math.max(4, Math.min(maxB, oldVis * factor));
-    const anchor = anchorBeat ?? viewStartBeat + oldVis * 0.5;
-    const ratio = (anchor - viewStartBeat) / oldVis;
-    visibleBeats = newVis;
-    viewStartBeat = anchor - ratio * newVis;
-    clampViewport();
-  }
-
-  function handleWheel(e: WheelEvent) {
-    if (!canvasEl) return;
-    e.preventDefault();
-    const rect = canvasEl.getBoundingClientRect();
-    const pxPerBeat = rect.width / visibleBeats;
-    const cursorBeatAtMouse = xToBeat(e.clientX - rect.left, pxPerBeat);
-
-    if (e.ctrlKey || e.metaKey || (!e.shiftKey && Math.abs(e.deltaY) >= Math.abs(e.deltaX))) {
-      // Zoom around cursor
-      const factor = e.deltaY > 0 ? 1.18 : 0.85;
-      zoomBy(factor, cursorBeatAtMouse);
-    } else {
-      // Scroll horizontally
-      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-      viewStartBeat += (delta / rect.width) * visibleBeats * 0.5;
-      clampViewport();
+    const firstPlacement = snap.compiled.placements[0];
+    if (firstPlacement) {
+      return snap.compiled.tracks[firstPlacement.track_id]?.beatgrid.bpm ?? projectStore.currentBpm;
     }
+    return projectStore.currentBpm;
   }
 
-  function valToY(y0: number, norm: number): number {
-    return y0 + LANE_HEIGHT - 8 - Math.min(1, Math.max(0, norm)) * (LANE_HEIGHT - 28);
-  }
-
-  function yToNorm(y0: number, y: number): number {
-    return Math.min(1, Math.max(0, 1 - (y - (y0 + 20)) / (LANE_HEIGHT - 28)));
-  }
-
-  function draw() {
-    if (!canvasEl) return;
-    const ctx = canvasEl.getContext('2d');
+  function drawHeaderCanvas() {
+    if (!headerCanvasEl) return;
+    const ctx = headerCanvasEl.getContext('2d');
     if (!ctx) return;
 
     const dpr = window.devicePixelRatio || 1;
-    const width = canvasEl.clientWidth;
-    const decks = projectStore.snapshot?.compiled.decks ?? ['A', 'B'];
-    const height = RULER_HEIGHT + decks.length * LANE_HEIGHT;
+    const width = headerCanvasEl.clientWidth;
+    if (width <= 0) return;
 
-    if (canvasEl.width !== width * dpr || canvasEl.height !== height * dpr) {
-      canvasEl.width = width * dpr;
-      canvasEl.height = height * dpr;
-      canvasEl.style.height = `${height}px`;
+    if (headerCanvasEl.width !== width * dpr || headerCanvasEl.height !== HEADER_H * dpr) {
+      headerCanvasEl.width = width * dpr;
+      headerCanvasEl.height = HEADER_H * dpr;
+    }
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // Ruler background
+    ctx.fillStyle = '#18181b';
+    ctx.fillRect(0, 0, width, RULER_H);
+    // Tempo strip background
+    ctx.fillStyle = '#101014';
+    ctx.fillRect(0, RULER_H, width, TEMPO_H);
+
+    const visBeats = uiStore.visibleBeats;
+    const pxPerBeat = width / visBeats;
+    const viewStart = uiStore.viewStartBeat;
+    const viewEnd = viewStart + visBeats;
+    const maxBeats = uiStore.totalBeats();
+
+    // [In .. Out] range bracket on Ruler
+    if (projectStore.hasValidInOut) {
+      const ix0 = Math.max(0, beatToX(projectStore.inBeat!, pxPerBeat));
+      const ix1 = Math.min(width, beatToX(projectStore.outBeat!, pxPerBeat));
+      if (ix1 > ix0) {
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
+        ctx.fillRect(ix0, 0, ix1 - ix0, RULER_H);
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(ix0, 0, ix1 - ix0, 3);
+        ctx.fillRect(ix0, 0, 2, RULER_H);
+        ctx.fillRect(ix1 - 2, 0, 2, RULER_H);
+      }
+    }
+
+    // Ruler ticks & bar labels
+    ctx.font = '10px ui-monospace, monospace';
+    const stepBeats =
+      visBeats <= 4
+        ? 0.25
+        : visBeats <= 16
+          ? 0.5
+          : visBeats <= 32
+            ? 1
+            : visBeats <= 96
+              ? 4
+              : 16;
+    const firstGrid = Math.floor(viewStart / stepBeats) * stepBeats;
+    for (let b = firstGrid; b <= viewEnd; b += stepBeats) {
+      if (b < 0 || b > maxBeats) continue;
+      const x = beatToX(b, pxPerBeat);
+      const isBar = Math.abs(b % 4) < 1e-6;
+      const isBeat = Math.abs(b % 1) < 1e-6;
+      const isPhrase = Math.abs(b % 16) < 1e-6;
+
+      ctx.strokeStyle = isPhrase ? '#52525b' : isBar ? '#3f3f46' : '#27272a';
+      ctx.beginPath();
+      ctx.moveTo(x, isBar ? 4 : isBeat ? 14 : 19);
+      ctx.lineTo(x, RULER_H);
+      ctx.stroke();
+
+      if (isBar && (visBeats <= 80 || isPhrase)) {
+        ctx.fillStyle = '#a1a1aa';
+        ctx.fillText(`bar ${Math.round(b / 4) + 1}`, x + 4, 16);
+      } else if (!isBar && isBeat && visBeats <= 16) {
+        const barNum = Math.floor(b / 4) + 1;
+        const beatNum = Math.round(b % 4) + 1;
+        ctx.fillStyle = '#71717a';
+        ctx.fillText(`${barNum}.${beatNum}`, x + 3, 16);
+      }
+    }
+
+    // Ruler bottom divider
+    ctx.strokeStyle = '#27272a';
+    ctx.beginPath();
+    ctx.moveTo(0, RULER_H);
+    ctx.lineTo(width, RULER_H);
+    ctx.stroke();
+
+    // Master Tempo Curve Strip (RULER_H .. HEADER_H)
+    if (projectStore.snapshot) {
+      const steps = Math.min(160, Math.max(32, Math.floor(width / 8)));
+      let minBpm = Infinity;
+      let maxBpm = -Infinity;
+      const samples: { x: number; bpm: number }[] = [];
+      for (let i = 0; i <= steps; i++) {
+        const x = (i / steps) * width;
+        const beat = xToBeat(x, pxPerBeat);
+        const bpm = evalMixBpmAtBeat(beat);
+        minBpm = Math.min(minBpm, bpm);
+        maxBpm = Math.max(maxBpm, bpm);
+        samples.push({ x, bpm });
+      }
+      const span = Math.max(4, maxBpm - minBpm);
+      const mid = (minBpm + maxBpm) * 0.5;
+      const lo = mid - span * 0.65;
+      const hi = mid + span * 0.65;
+
+      ctx.strokeStyle = '#e4e4e7';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      samples.forEach((pt, idx) => {
+        const norm = (pt.bpm - lo) / Math.max(0.1, hi - lo);
+        const y = RULER_H + TEMPO_H - 3 - norm * (TEMPO_H - 6);
+        if (idx === 0) ctx.moveTo(pt.x, y);
+        else ctx.lineTo(pt.x, y);
+      });
+      ctx.stroke();
+      ctx.lineWidth = 1;
+
+      ctx.fillStyle = '#71717a';
+      const tempoText =
+        Math.abs(maxBpm - minBpm) < 0.05
+          ? `${minBpm.toFixed(1)} BPM`
+          : `${minBpm.toFixed(1)}–${maxBpm.toFixed(1)} BPM`;
+      ctx.fillText(tempoText, 6, RULER_H + 14);
+    }
+
+    // Playhead cap & vertical line across Ruler + Tempo strip
+    const px = beatToX(projectStore.cursorBeat, pxPerBeat);
+    if (px >= -6 && px <= width + 6) {
+      ctx.fillStyle = '#ef4444';
+      ctx.beginPath();
+      ctx.moveTo(px - 5, 0);
+      ctx.lineTo(px + 5, 0);
+      ctx.lineTo(px, 7);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(px, 0);
+      ctx.lineTo(px, HEADER_H);
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+
+    ctx.restore();
+  }
+
+  function drawLanesCanvas() {
+    if (!lanesCanvasEl) return;
+    const ctx = lanesCanvasEl.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const width = lanesCanvasEl.clientWidth;
+    const decks = projectStore.snapshot?.compiled.decks ?? ['A', 'B'];
+    const laneH = uiStore.laneHeight;
+    const height = decks.length * laneH;
+    if (width <= 0 || height <= 0) return;
+
+    if (lanesCanvasEl.width !== width * dpr || lanesCanvasEl.height !== height * dpr) {
+      lanesCanvasEl.width = width * dpr;
+      lanesCanvasEl.height = height * dpr;
+      lanesCanvasEl.style.height = `${height}px`;
     }
 
     ctx.save();
@@ -393,46 +323,81 @@
     ctx.fillStyle = '#09090b';
     ctx.fillRect(0, 0, width, height);
 
-    const maxBeats = totalBeats();
-    const pxPerBeat = width / visibleBeats;
-    const viewEndBeat = viewStartBeat + visibleBeats;
+    const maxBeats = uiStore.totalBeats();
+    const visBeats = uiStore.visibleBeats;
+    const pxPerBeat = width / visBeats;
+    const viewStart = uiStore.viewStartBeat;
+    const viewEnd = viewStart + visBeats;
 
-    // Ruler & beatgrid (only visible beat range)
-    ctx.fillStyle = '#18181b';
-    ctx.fillRect(0, 0, width, RULER_HEIGHT);
-    ctx.font = '10px monospace';
-    const stepBeats = visibleBeats <= 16 ? 1 : visibleBeats <= 96 ? 4 : 16;
-    const firstGridBeat = Math.floor(viewStartBeat / stepBeats) * stepBeats;
-    for (let b = firstGridBeat; b <= viewEndBeat; b += stepBeats) {
+    // Alternating lane subtle background
+    decks.forEach((_, idx) => {
+      if (idx % 2 === 1) {
+        ctx.fillStyle = '#0d0d10';
+        ctx.fillRect(0, idx * laneH, width, laneH);
+      }
+    });
+
+    // Vertical grid lines
+    const stepBeats =
+      visBeats <= 4
+        ? 0.25
+        : visBeats <= 16
+          ? 0.5
+          : visBeats <= 32
+            ? 1
+            : visBeats <= 96
+              ? 4
+              : 16;
+    const firstGrid = Math.floor(viewStart / stepBeats) * stepBeats;
+    for (let b = firstGrid; b <= viewEnd; b += stepBeats) {
       if (b < 0 || b > maxBeats) continue;
       const x = beatToX(b, pxPerBeat);
-      const isBar = b % 4 === 0;
-      const isPhrase = b % 16 === 0;
-      ctx.strokeStyle = isPhrase ? '#3f3f46' : isBar ? '#27272a' : '#1f1f23';
+      const isBar = Math.abs(b % 4) < 1e-6;
+      const isPhrase = Math.abs(b % 16) < 1e-6;
+      ctx.strokeStyle = isPhrase ? '#323238' : isBar ? '#222227' : '#18181c';
       ctx.beginPath();
-      ctx.moveTo(x, RULER_HEIGHT);
+      ctx.moveTo(x, 0);
       ctx.lineTo(x, height);
       ctx.stroke();
-
-      if (isBar && (visibleBeats <= 64 || isPhrase)) {
-        ctx.fillStyle = '#a1a1aa';
-        ctx.fillText(`bar ${Math.floor(b / 4) + 1}`, x + 3, 18);
-      }
     }
 
     const snap = projectStore.snapshot;
     const specs = visibleSpecs();
+    const activeSingleSpec =
+      projectStore.activeManipulation === 'all' ? null : specs[0] ?? null;
+
     if (snap) {
+      ctx.font = '10px ui-monospace, monospace';
       decks.forEach((deckId, idx) => {
-        const y0 = RULER_HEIGHT + idx * LANE_HEIGHT;
+        const y0 = idx * laneH;
+        const clipTop = y0 + CLIP_PAD_Y;
+        const clipH = laneH - CLIP_PAD_Y * 2;
+        const clipBottom = clipTop + clipH;
+
+        // Bottom lane divider
         ctx.strokeStyle = '#27272a';
         ctx.beginPath();
-        ctx.moveTo(0, y0 + LANE_HEIGHT);
-        ctx.lineTo(width, y0 + LANE_HEIGHT);
+        ctx.moveTo(0, y0 + laneH);
+        ctx.lineTo(width, y0 + laneH);
         ctx.stroke();
 
-        ctx.fillStyle = '#71717a';
-        ctx.fillText(`Deck ${deckId}`, 8, y0 + 14);
+        // Neutral "no-effect" reference line when a specific parameter is selected
+        if (activeSingleSpec) {
+          const defVal =
+            activeSingleSpec.kind === 'echo.time'
+              ? snap.compiled.default_echo_beats
+              : activeSingleSpec.defaultPhysical;
+          const defNorm = activeSingleSpec.toNorm(defVal);
+          const defY = valToY(y0, laneH, defNorm);
+          ctx.save();
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.11)';
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(0, defY);
+          ctx.lineTo(width, defY);
+          ctx.stroke();
+          ctx.restore();
+        }
 
         const placements = snap.compiled.placements.filter((p) => {
           if (draggingPlacement && draggingPlacement.placement.id === p.id) {
@@ -440,6 +405,16 @@
           }
           return p.deck === deckId;
         });
+
+        if (placements.length === 0) {
+          ctx.fillStyle = '#52525b';
+          ctx.fillText(
+            `Deck ${deckId} — Empty • Click "+" on the Deck ${deckId} header to import FLAC`,
+            14,
+            y0 + laneH * 0.5 + 3,
+          );
+        }
+
         for (const p of placements) {
           const isTrimmed = draggingTrim && draggingTrim.placement.id === p.id;
           const startBeat = isTrimmed
@@ -450,17 +425,31 @@
           const durBeats = isTrimmed ? draggingTrim!.durationBeats : p.duration_beats;
           const cueInBeats = isTrimmed ? draggingTrim!.cueInBeat : p.track_cue_in_beat;
           const isSelected = projectStore.selectedPlacementId === p.id;
+
+          // Trim re-expansion ghost outline showing full uncropped recording bounds
+          if (isTrimmed) {
+            const gx0 = beatToX(draggingTrim!.minFullBeat, pxPerBeat);
+            const gx1 = beatToX(draggingTrim!.maxFullBeat, pxPerBeat);
+            if (gx1 > gx0) {
+              ctx.save();
+              ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+              ctx.setLineDash([5, 4]);
+              ctx.strokeRect(gx0, clipTop + 1, gx1 - gx0, clipH - 2);
+              ctx.restore();
+            }
+          }
+
           const x0 = beatToX(startBeat, pxPerBeat);
           const w = durBeats * pxPerBeat;
           if (x0 + w < 0 || x0 > width) continue;
 
           const drawX0 = Math.max(0, x0);
           const drawX1 = Math.min(width, x0 + w);
-          ctx.fillStyle = isSelected ? 'rgba(56, 189, 248, 0.24)' : 'rgba(37, 99, 235, 0.16)';
-          ctx.fillRect(drawX0, y0 + 18, drawX1 - drawX0, LANE_HEIGHT - 24);
+          ctx.fillStyle = isSelected ? 'rgba(56, 189, 248, 0.20)' : 'rgba(37, 99, 235, 0.14)';
+          ctx.fillRect(drawX0, clipTop, drawX1 - drawX0, clipH);
           ctx.strokeStyle = isSelected ? '#38bdf8' : '#3b82f6';
           ctx.lineWidth = isSelected ? 2 : 1;
-          ctx.strokeRect(x0, y0 + 18, w, LANE_HEIGHT - 24);
+          ctx.strokeRect(x0, clipTop, w, clipH);
           ctx.lineWidth = 1;
 
           const peaks = projectStore.peaksByTrack[p.track_id] ?? [];
@@ -470,67 +459,248 @@
               asset && asset.sample_rate > 0
                 ? ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60
                 : durBeats;
-            const startFrac = Math.max(0, Math.min(1, cueInBeats / Math.max(1, totalTrackBeats)));
+            const downbeatBeats =
+              asset && asset.sample_rate > 0
+                ? (asset.beatgrid.first_downbeat_sec * asset.beatgrid.bpm) / 60
+                : 0;
+            const startFrac = Math.max(
+              0,
+              Math.min(1, (downbeatBeats + cueInBeats) / Math.max(1, totalTrackBeats)),
+            );
             const endFrac = Math.max(
               startFrac,
-              Math.min(1, (cueInBeats + durBeats) / Math.max(1, totalTrackBeats)),
+              Math.min(1, (downbeatBeats + cueInBeats + durBeats) / Math.max(1, totalTrackBeats)),
             );
 
-            const midY = y0 + 18 + (LANE_HEIGHT - 24) / 2;
-            const amp = (LANE_HEIGHT - 28) / 2;
-            const startPx = Math.max(0, Math.floor(drawX0 - x0));
-            const endPx = Math.min(Math.ceil(w), Math.ceil(drawX1 - x0));
-            for (let px = startPx; px < endPx; px++) {
-              const frac = startFrac + (px / w) * (endFrac - startFrac);
-              const bi = Math.min(peaks.length - 1, Math.floor(frac * peaks.length));
-              const b = peaks[bi];
-              const top = midY - b.max * amp;
-              const h = Math.max(1, (b.max - b.min) * amp);
-              ctx.fillStyle = 'rgba(96, 165, 250, 0.45)';
-              ctx.fillRect(x0 + px, top, 1, h);
+            const midY = clipTop + clipH * 0.5;
+            const amp = (clipH - 6) * 0.5;
+            const barStep = 0.5; // 2x horizontal bar density (sub-pixel / retina-native columns)
+            const startPx = Math.max(0, Math.floor((drawX0 - x0) / barStep) * barStep);
+            const endPx = Math.min(w, Math.ceil((drawX1 - x0) / barStep) * barStep);
+            const nPeaks = peaks.length;
 
-              const rmsH = Math.max(1, b.rms * 2 * amp);
-              ctx.fillStyle = '#93c5fd';
-              ctx.fillRect(x0 + px, midY - rmsH / 2, 1, rmsH);
+            for (let px = startPx; px < endPx; px += barStep) {
+              const frac0 = startFrac + (px / w) * (endFrac - startFrac);
+              const frac1 = startFrac + ((px + barStep) / w) * (endFrac - startFrac);
+              const b0 = Math.min(nPeaks - 1, Math.max(0, Math.floor(frac0 * nPeaks)));
+              const b1 = Math.min(nPeaks, Math.max(b0 + 1, Math.ceil(frac1 * nPeaks)));
+
+              let lowPeak = 0;
+              let mhPeak = 0;
+              let fallbackPeak = 0;
+              for (let bi = b0; bi < b1; bi++) {
+                const bk = peaks[bi];
+                if (bk.low > lowPeak) lowPeak = bk.low;
+                if (bk.mid_high > mhPeak) mhPeak = bk.mid_high;
+                const env = Math.max(Math.abs(bk.max), Math.abs(bk.min));
+                if (env > fallbackPeak) fallbackPeak = env;
+              }
+
+              if (lowPeak === 0 && mhPeak === 0 && fallbackPeak > 0) {
+                mhPeak = fallbackPeak;
+              }
+
+              const lowH = Math.min(amp, lowPeak * amp);
+              const mhH = Math.min(amp, mhPeak * amp);
+
+              if (lowH >= mhH) {
+                const outerH = Math.max(1, lowH * 2);
+                ctx.fillStyle = 'rgba(249, 115, 22, 0.84)'; // Low end (< 250 Hz): warm bass orange
+                ctx.fillRect(x0 + px, midY - outerH * 0.5, barStep, outerH);
+
+                if (mhH > 0.25) {
+                  const innerH = Math.max(1, Math.min(mhH, lowH * 0.72) * 2);
+                  ctx.fillStyle = 'rgba(125, 211, 252, 0.90)'; // Mids & highs (>= 250 Hz): sky cyan
+                  ctx.fillRect(x0 + px, midY - innerH * 0.5, barStep, innerH);
+                }
+              } else {
+                const outerH = Math.max(1, mhH * 2);
+                ctx.fillStyle = 'rgba(56, 189, 248, 0.82)'; // Mids & highs (>= 250 Hz): sky cyan
+                ctx.fillRect(x0 + px, midY - outerH * 0.5, barStep, outerH);
+
+                if (lowH > 0.25) {
+                  const innerH = Math.max(1, Math.min(lowH, mhH * 0.72) * 2);
+                  ctx.fillStyle = 'rgba(251, 146, 60, 0.90)'; // Low end (< 250 Hz): warm bass orange
+                  ctx.fillRect(x0 + px, midY - innerH * 0.5, barStep, innerH);
+                }
+              }
             }
           }
 
-          const trackBpm = snap.compiled.tracks[p.track_id]?.beatgrid.bpm;
-          const label = trackBpm ? `${p.track_id} • ${trackBpm.toFixed(1)} BPM` : p.track_id;
-          ctx.fillStyle = '#e4e4e7';
-          ctx.fillText(label, Math.max(6, x0 + 6), y0 + 30);
+          // Zoom-scaled beatmarker ticks on waveform
+          if (w > 0) {
+            const beatMarkerStep = uiStore.currentBeatMarkerStep();
+            const customBeats = asset?.beatgrid.custom_beats_sec;
+
+            const drawTick = (mx: number, isBar: boolean) => {
+              if (mx < drawX0 || mx > drawX1) return;
+              const tickH = isBar ? 6 : 3;
+              ctx.strokeStyle = isBar ? 'rgba(255, 255, 255, 0.18)' : 'rgba(255, 255, 255, 0.09)';
+              ctx.beginPath();
+              ctx.moveTo(mx, clipTop);
+              ctx.lineTo(mx, clipTop + tickH);
+              ctx.moveTo(mx, clipBottom);
+              ctx.lineTo(mx, clipBottom - tickH);
+              ctx.stroke();
+            };
+
+            if (customBeats && customBeats.length > 0 && asset) {
+              const bpm = asset.beatgrid.bpm > 0 ? asset.beatgrid.bpm : 120;
+              const downbeatSec = asset.beatgrid.first_downbeat_sec;
+              const subdivs = beatMarkerStep < 1 ? Math.round(1 / beatMarkerStep) : 1;
+              for (let i = 0; i < customBeats.length; i++) {
+                const t0 = customBeats[i];
+                const sb0 = ((t0 - downbeatSec) * bpm) / 60;
+                if (subdivs === 1) {
+                  if (sb0 < cueInBeats || sb0 > cueInBeats + durBeats) continue;
+                  const beatIdx = Math.round(sb0);
+                  if (Math.abs(beatIdx) % beatMarkerStep !== 0) continue;
+                  const mx = beatToX(startBeat + (sb0 - cueInBeats), pxPerBeat);
+                  drawTick(mx, Math.abs(beatIdx) % 4 === 0);
+                } else {
+                  const tNext = i + 1 < customBeats.length ? customBeats[i + 1] : t0 + 60 / bpm;
+                  const sbNext = ((tNext - downbeatSec) * bpm) / 60;
+                  for (let k = 0; k < subdivs; k++) {
+                    const sb = sb0 + (k / subdivs) * (sbNext - sb0);
+                    if (sb < cueInBeats || sb > cueInBeats + durBeats) continue;
+                    const mx = beatToX(startBeat + (sb - cueInBeats), pxPerBeat);
+                    drawTick(mx, k === 0 && Math.abs(Math.round(sb0)) % 4 === 0);
+                  }
+                }
+              }
+            } else {
+              const firstBeat = Math.ceil(cueInBeats / beatMarkerStep) * beatMarkerStep;
+              for (let b = firstBeat; b <= cueInBeats + durBeats; b += beatMarkerStep) {
+                const mx = beatToX(startBeat + (b - cueInBeats), pxPerBeat);
+                drawTick(mx, Math.abs(b % 4) < 1e-6);
+              }
+            }
+          }
+
+          // Clip title pill badge with live tempo stretch %
+          const trackBpm = asset?.beatgrid.bpm;
+          let label = p.track_id;
+          if (trackBpm && trackBpm > 0) {
+            const mixBpmAtStart = evalMixBpmAtBeat(startBeat);
+            const pct = ((mixBpmAtStart - trackBpm) / trackBpm) * 100;
+            const stretchTag =
+              Math.abs(pct) >= 0.1 ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(1)}%)` : '';
+            label = `${p.track_id} • ${trackBpm.toFixed(1)} BPM${stretchTag}`;
+          }
+          const pillX = Math.max(6, x0 + 6);
+          if (pillX < x0 + w - 24) {
+            const textW = ctx.measureText(label).width;
+            ctx.fillStyle = 'rgba(9, 9, 11, 0.78)';
+            ctx.fillRect(pillX - 3, clipTop + 4, Math.min(textW + 8, x0 + w - pillX), 15);
+            ctx.fillStyle = '#f4f4f5';
+            ctx.fillText(label, pillX + 1, clipTop + 15);
+          }
+
+          // Active Loop Region Amber Overlay
+          const activeLoop =
+            draggingLoop && draggingLoop.placement.id === p.id
+              ? draggingLoop
+              : projectStore.loopRegion && projectStore.loopRegion.placementId === p.id
+                ? projectStore.loopRegion
+                : null;
+          if (activeLoop && activeLoop.endBeat > activeLoop.startBeat) {
+            const lx0 = Math.max(0, beatToX(activeLoop.startBeat, pxPerBeat));
+            const lx1 = Math.min(width, beatToX(activeLoop.endBeat, pxPerBeat));
+            if (lx1 > lx0) {
+              ctx.fillStyle = 'rgba(245, 158, 11, 0.25)';
+              ctx.fillRect(lx0, clipTop, lx1 - lx0, clipH);
+              ctx.strokeStyle = '#f59e0b';
+              ctx.lineWidth = 2;
+              ctx.strokeRect(lx0, clipTop, lx1 - lx0, clipH);
+              ctx.lineWidth = 1;
+              const loopLbl = `Loop ${(activeLoop.endBeat - activeLoop.startBeat).toFixed(2)}b ×${projectStore.loopCount}`;
+              ctx.fillStyle = 'rgba(9, 9, 11, 0.82)';
+              ctx.fillRect(lx0 + 3, clipBottom - 18, ctx.measureText(loopLbl).width + 8, 15);
+              ctx.fillStyle = '#fde68a';
+              ctx.fillText(loopLbl, lx0 + 7, clipBottom - 7);
+            }
+          }
         }
 
-        // Draw visible manipulation curves & points in their designated colors
+        // Draw visible manipulation curves & keyframes
         for (const spec of specs) {
           const track = snap.compiled.automations.find((a) => spec.matches(a.target, deckId));
           if (!track || track.keyframes.length === 0) continue;
 
+          // Pre-keyframe neutral "no-effect" dashed segment (< kf[0].beat)
+          const firstKf = track.keyframes[0];
+          const firstDragged = draggingKf?.mode === 'keyframe' && draggingKf.kf === firstKf;
+          const firstB = firstDragged ? draggingKf!.beat : firstKf.time.beat;
+          const firstNorm = firstDragged ? draggingKf!.norm : spec.toNorm(firstKf.value);
+          const firstX = beatToX(firstB, pxPerBeat);
+          const firstY = valToY(y0, laneH, firstNorm);
+          const defY = valToY(y0, laneH, spec.toNorm(track.default_value));
+
+          if (firstX > 0) {
+            ctx.save();
+            ctx.strokeStyle = spec.color;
+            ctx.globalAlpha = 0.4;
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(0, defY);
+            ctx.lineTo(Math.min(width, firstX), defY);
+            if (firstX <= width) {
+              ctx.lineTo(firstX, firstY);
+            }
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          // Solid curve across keyframes + tail hold
           ctx.strokeStyle = spec.color;
           ctx.lineWidth = 2;
           ctx.beginPath();
+          let lastX = firstX;
+          let lastY = firstY;
           track.keyframes.forEach((kf, kIdx) => {
             const isDragged = draggingKf?.mode === 'keyframe' && draggingKf.kf === kf;
             const b = isDragged ? draggingKf!.beat : kf.time.beat;
             const norm = isDragged ? draggingKf!.norm : spec.toNorm(kf.value);
             const kx = beatToX(b, pxPerBeat);
-            const ky = valToY(y0, norm);
+            const ky = valToY(y0, laneH, norm);
+            lastX = kx;
+            lastY = ky;
             if (kIdx === 0) ctx.moveTo(kx, ky);
             else ctx.lineTo(kx, ky);
           });
+          if (lastX < width) {
+            ctx.lineTo(width, lastY);
+          }
           ctx.stroke();
           ctx.lineWidth = 1;
 
+          // Keyframe nodes (with white outer selection ring when selected)
           for (const kf of track.keyframes) {
             const isDragged = draggingKf?.mode === 'keyframe' && draggingKf.kf === kf;
             const b = isDragged ? draggingKf!.beat : kf.time.beat;
             const norm = isDragged ? draggingKf!.norm : spec.toNorm(kf.value);
             const kx = beatToX(b, pxPerBeat);
-            if (kx < -12 || kx > width + 12) continue;
-            const ky = valToY(y0, norm);
+            if (kx < -14 || kx > width + 14) continue;
+            const ky = valToY(y0, laneH, norm);
+
+            const isSelectedKf =
+              uiStore.selectedKeyframe &&
+              kf.origin &&
+              uiStore.selectedKeyframe.origin.byte_start === kf.origin.byte_start &&
+              uiStore.selectedKeyframe.origin.byte_end === kf.origin.byte_end;
+
+            if (isSelectedKf || isDragged) {
+              ctx.strokeStyle = '#ffffff';
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.arc(kx, ky, 7.5, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.lineWidth = 1;
+            }
+
             ctx.fillStyle = spec.pointColor;
             ctx.beginPath();
-            ctx.arc(kx, ky, 5, 0, Math.PI * 2);
+            ctx.arc(kx, ky, 4.5, 0, Math.PI * 2);
             ctx.fill();
             ctx.strokeStyle = '#09090b';
             ctx.stroke();
@@ -542,152 +712,296 @@
             draggingKf.spec.kind === spec.kind
           ) {
             const lx = beatToX(draggingKf.beat, pxPerBeat);
-            const ly = valToY(y0, draggingKf.norm);
+            const ly = valToY(y0, laneH, draggingKf.norm);
             ctx.fillStyle = '#ffffff';
             ctx.beginPath();
-            ctx.arc(lx, ly, 6, 0, Math.PI * 2);
+            ctx.arc(lx, ly, 5.5, 0, Math.PI * 2);
             ctx.fill();
           }
+        }
+
+        // Dim muted or non-soloed deck lanes
+        const isMuted = projectStore.mutedDecks.includes(deckId);
+        const isDimmedBySolo =
+          projectStore.soloDeck !== null && projectStore.soloDeck !== deckId;
+        if (isMuted || isDimmedBySolo) {
+          ctx.fillStyle = 'rgba(9, 9, 11, 0.56)';
+          ctx.fillRect(0, y0, width, laneH - 1);
         }
       });
     }
 
-    // Playhead
-    const playheadBeat = projectStore.cursorBeat;
-    const px = beatToX(playheadBeat, pxPerBeat);
+    // Floating value @ beat tooltip during active keyframe drag
+    if (draggingKf) {
+      const idx = Math.max(
+        0,
+        (projectStore.snapshot?.compiled.decks ?? ['A', 'B']).indexOf(draggingKf.deckId),
+      );
+      const y0 = idx * laneH;
+      const tx = beatToX(draggingKf.beat, pxPerBeat);
+      const ty = valToY(y0, laneH, draggingKf.norm);
+      const valText = `${draggingKf.spec.formatDisplay(draggingKf.spec.fromNorm(draggingKf.norm))} @ ${draggingKf.beat.toFixed(2)}b`;
+      ctx.font = '10px ui-monospace, monospace';
+      const tw = ctx.measureText(valText).width + 10;
+      const bx = Math.max(4, Math.min(width - tw - 4, tx - tw * 0.5));
+      const by = Math.max(y0 + 4, ty - 24);
+      ctx.fillStyle = '#1e1e24';
+      ctx.strokeStyle = draggingKf.spec.color;
+      ctx.fillRect(bx, by, tw, 17);
+      ctx.strokeRect(bx, by, tw, 17);
+      ctx.fillStyle = '#f4f4f5';
+      ctx.fillText(valText, bx + 5, by + 12);
+    }
+
+    // Playhead vertical line
+    const px = beatToX(projectStore.cursorBeat, pxPerBeat);
     if (px >= 0 && px <= width) {
       ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(px, 0);
       ctx.lineTo(px, height);
       ctx.stroke();
+      ctx.lineWidth = 1;
     }
 
     ctx.restore();
   }
 
+  function drawAll() {
+    drawHeaderCanvas();
+    drawLanesCanvas();
+  }
+
+  // Follow Playhead (only when explicitly enabled by user; scrolling turns it off)
   $effect(() => {
-    if (followPlayhead && projectStore.isPlaying) {
+    if (uiStore.followPlayhead && projectStore.isPlaying) {
       const b = projectStore.cursorBeat;
-      if (b < viewStartBeat || b > viewStartBeat + visibleBeats * 0.92) {
-        viewStartBeat = Math.max(0, b - visibleBeats * 0.1);
-        clampViewport();
+      if (b < uiStore.viewStartBeat || b > uiStore.viewStartBeat + uiStore.visibleBeats * 0.92) {
+        uiStore.viewStartBeat = Math.max(0, b - uiStore.visibleBeats * 0.1);
+        uiStore.clampViewport();
       }
     }
   });
 
+  // Cancel any in-progress drag on Escape
+  $effect(() => {
+    if (uiStore.cancelDragToken > 0) {
+      draggingRuler = null;
+      draggingLoop = null;
+      draggingPlacement = null;
+      draggingTrim = null;
+      draggingKf = null;
+    }
+  });
+
+  // Reactive redraw
   $effect(() => {
     void projectStore.snapshot;
     void projectStore.peaksByTrack;
     void projectStore.cursorBeat;
     void projectStore.activeManipulation;
     void projectStore.selectedPlacementId;
-    void viewStartBeat;
-    void visibleBeats;
+    void projectStore.soloDeck;
+    void projectStore.mutedDecks;
+    void projectStore.loopRegion;
+    void projectStore.loopCount;
+    void projectStore.inBeat;
+    void projectStore.outBeat;
+    void uiStore.viewStartBeat;
+    void uiStore.visibleBeats;
+    void uiStore.laneHeight;
+    void uiStore.selectedKeyframe;
     void draggingKf;
     void draggingPlacement;
     void draggingTrim;
-    draw();
+    void draggingLoop;
+    drawAll();
   });
 
-  async function handlePointerDown(e: PointerEvent) {
-    if (!canvasEl || !projectStore.snapshot) return;
-    const rect = canvasEl.getBoundingClientRect();
+  onMount(() => {
+    const updateSizes = () => {
+      if (scrollWrapEl) {
+        const decks = projectStore.snapshot?.compiled.decks ?? ['A', 'B'];
+        const availH = scrollWrapEl.clientHeight;
+        if (availH > 0) {
+          uiStore.laneHeight = Math.max(
+            124,
+            Math.min(220, Math.floor(availH / Math.max(1, decks.length))),
+          );
+        }
+      }
+      drawAll();
+    };
+    const ro = new ResizeObserver(updateSizes);
+    if (scrollWrapEl) ro.observe(scrollWrapEl);
+    if (headerCanvasEl) ro.observe(headerCanvasEl);
+    updateSizes();
+    return () => ro.disconnect();
+  });
+
+  function handleWheel(e: WheelEvent) {
+    const target = lanesCanvasEl ?? headerCanvasEl;
+    if (!target) return;
+    e.preventDefault();
+    const rect = target.getBoundingClientRect();
+    const pxPerBeat = rect.width / uiStore.visibleBeats;
+    const cursorBeatAtMouse = xToBeat(e.clientX - rect.left, pxPerBeat);
+
+    if (e.ctrlKey || e.metaKey || (!e.shiftKey && Math.abs(e.deltaY) >= Math.abs(e.deltaX))) {
+      const factor = e.deltaY > 0 ? 1.18 : 0.85;
+      uiStore.zoomBy(factor, cursorBeatAtMouse);
+    } else {
+      uiStore.followPlayhead = false;
+      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      uiStore.viewStartBeat += (delta / Math.max(1, rect.width)) * uiStore.visibleBeats * 0.5;
+      uiStore.clampViewport();
+    }
+  }
+
+  // Ruler & Master Tempo Strip Pointer Handlers
+  async function handleHeaderPointerDown(e: PointerEvent) {
+    if (!headerCanvasEl || !projectStore.snapshot || e.button !== 0) return;
+    const rect = headerCanvasEl.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    const maxBeats = totalBeats();
-    const pxPerBeat = rect.width / visibleBeats;
+    const pxPerBeat = rect.width / uiStore.visibleBeats;
 
+    if (y > RULER_H) {
+      // Clicked inside Master Tempo Strip -> activate Tempo manipulation
+      projectStore.activeManipulation = 'tempo';
+      return;
+    }
+
+    headerCanvasEl.setPointerCapture(e.pointerId);
+    const beat = Math.max(0, Math.min(uiStore.totalBeats(), uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
+    if (e.shiftKey) {
+      draggingRuler = { mode: 'inout', anchorBeat: beat };
+      projectStore.inBeat = beat;
+      projectStore.outBeat = beat + uiStore.currentSnapStep();
+    } else {
+      draggingRuler = { mode: 'scrub' };
+      await projectStore.seekToBeat(beat);
+    }
+  }
+
+  function handleHeaderPointerMove(e: PointerEvent) {
+    if (!headerCanvasEl) return;
+    const rect = headerCanvasEl.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const pxPerBeat = rect.width / uiStore.visibleBeats;
+    const raw = Math.max(0, Math.min(uiStore.totalBeats(), xToBeat(x, pxPerBeat)));
+    uiStore.hoverBeat = raw;
+
+    if (!draggingRuler) return;
+    const snapped = uiStore.snapBeat(raw, e.altKey);
+    if (draggingRuler.mode === 'scrub') {
+      projectStore.cursorBeat = snapped;
+      projectStore.cursorSec = (snapped * 60) / (projectStore.currentBpm || 128);
+    } else {
+      projectStore.inBeat = Math.min(draggingRuler.anchorBeat, snapped);
+      projectStore.outBeat = Math.max(draggingRuler.anchorBeat, snapped);
+    }
+  }
+
+  async function handleHeaderPointerUp(e: PointerEvent) {
+    if (!headerCanvasEl || !draggingRuler) return;
+    if (headerCanvasEl.hasPointerCapture(e.pointerId)) {
+      headerCanvasEl.releasePointerCapture(e.pointerId);
+    }
+    const mode = draggingRuler.mode;
+    draggingRuler = null;
+    if (mode === 'scrub') {
+      await projectStore.seekToBeat(projectStore.cursorBeat);
+    }
+  }
+
+  // Lanes Canvas Pointer Handlers
+  async function handleLanesPointerDown(e: PointerEvent) {
+    if (!lanesCanvasEl || !projectStore.snapshot || e.button !== 0) return;
+    lanesCanvasEl.setPointerCapture(e.pointerId);
+    const rect = lanesCanvasEl.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const maxBeats = uiStore.totalBeats();
+    const pxPerBeat = rect.width / uiStore.visibleBeats;
     const decks = projectStore.snapshot.compiled.decks;
     const specs = visibleSpecs();
+    const laneH = uiStore.laneHeight;
 
     for (let idx = 0; idx < decks.length; idx++) {
-      const y0 = RULER_HEIGHT + idx * LANE_HEIGHT;
       const deckId = decks[idx];
+      const y0 = idx * laneH;
+      if (y < y0 || y > y0 + laneH) continue;
 
-      // 1. Hit-test existing points across visible manipulations
+      // 1. Hit-test existing keyframe nodes (Click = Select, Drag = Move)
       for (const spec of specs) {
         let track = projectStore.snapshot?.compiled.automations.find((a) =>
           spec.matches(a.target, deckId),
         );
         if (!track) continue;
 
-        for (let kIdx = 0; kIdx < track.keyframes.length; kIdx++) {
-          let kf = track.keyframes[kIdx];
+        for (let i = 0; i < track.keyframes.length; i++) {
+          const kf = track.keyframes[i];
           const kx = beatToX(kf.time.beat, pxPerBeat);
-          const norm = spec.toNorm(kf.value);
-          const ky = valToY(y0, norm);
+          const ky = valToY(y0, laneH, spec.toNorm(kf.value));
           if (Math.hypot(x - kx, y - ky) < 12) {
-            const beat = kf.time.beat;
-            projectStore.cursorBeat = beat;
-            projectStore.cursorSec = (beat * 60) / 128;
-
-            if (kf.origin?.template_call_id) {
+            if (kf.origin?.template_call_id !== null && kf.origin?.template_call_id !== undefined) {
               await projectStore.patchAst({
                 kind: 'UnrollTemplate',
                 call_id: kf.origin.template_call_id,
               });
-              if (projectStore.error) return;
               track = projectStore.snapshot?.compiled.automations.find((a) =>
                 spec.matches(a.target, deckId),
               );
-              if (!track) return;
-              const foundIdx = track.keyframes.findIndex(
-                (cand) => Math.abs(cand.time.beat - beat) < 0.01 && !cand.origin?.template_call_id,
-              );
-              if (foundIdx === -1) return;
-              kIdx = foundIdx;
-              kf = track.keyframes[kIdx];
+              if (!track || !track.keyframes[i]) return;
             }
+            const activeKf = track.keyframes[i];
+            const minBeat = i > 0 ? track.keyframes[i - 1].time.beat + 0.05 : 0;
+            const maxBeat =
+              i + 1 < track.keyframes.length ? track.keyframes[i + 1].time.beat - 0.05 : maxBeats;
 
-            if (kf.origin && !kf.origin.template_call_id) {
-              const minBeat = kIdx > 0 ? track.keyframes[kIdx - 1].time.beat + 0.05 : 0;
-              const maxBeat =
-                kIdx < track.keyframes.length - 1
-                  ? track.keyframes[kIdx + 1].time.beat - 0.05
-                  : maxBeats;
-              draggingKf = {
-                mode: 'keyframe',
-                deckId,
-                spec,
-                track,
-                kf,
-                kfIndex: kIdx,
-                minBeat,
-                maxBeat: Math.max(minBeat, maxBeat),
-                beat,
-                norm: spec.toNorm(kf.value),
-                startX: x,
-                startY: y,
-                hasDragged: false,
-              };
-            }
+            draggingKf = {
+              mode: 'keyframe',
+              deckId,
+              spec,
+              track,
+              kf: activeKf,
+              kfIndex: i,
+              minBeat,
+              maxBeat,
+              beat: activeKf.time.beat,
+              norm: spec.toNorm(activeKf.value),
+              startX: x,
+              startY: y,
+              hasDragged: false,
+            };
             return;
           }
         }
       }
 
-      // 2. Hit-test line segments across visible manipulations
+      // 2. Hit-test curve segments to insert an intermediate keyframe
       for (const spec of specs) {
         const track = projectStore.snapshot.compiled.automations.find((a) =>
           spec.matches(a.target, deckId),
         );
-        if (!track) continue;
+        if (!track || track.keyframes.length < 2) continue;
 
         for (let i = 0; i < track.keyframes.length - 1; i++) {
           const k0 = track.keyframes[i];
           const k1 = track.keyframes[i + 1];
           const x0 = beatToX(k0.time.beat, pxPerBeat);
-          const y_0 = valToY(y0, spec.toNorm(k0.value));
+          const y_0 = valToY(y0, laneH, spec.toNorm(k0.value));
           const x1 = beatToX(k1.time.beat, pxPerBeat);
-          const y_1 = valToY(y0, spec.toNorm(k1.value));
+          const y_1 = valToY(y0, laneH, spec.toNorm(k1.value));
+
           if (distToSegment(x, y, x0, y_0, x1, y_1) < 9) {
             const minBeat = k0.time.beat + 0.05;
-            const maxBeat = Math.max(minBeat, k1.time.beat - 0.05);
-            const beat = Math.max(minBeat, Math.min(maxBeat, xToBeat(x, pxPerBeat)));
-            const norm = yToNorm(y0, y);
-            projectStore.cursorBeat = beat;
-            projectStore.cursorSec = (beat * 60) / 128;
+            const maxBeat = k1.time.beat - 0.05;
+            const beat = Math.max(minBeat, Math.min(maxBeat, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
+            const norm = yToNorm(y0, laneH, y);
+
             draggingKf = {
               mode: 'line',
               deckId,
@@ -705,17 +1019,15 @@
         }
       }
 
-      // 3. If a specific effect is selected and this track has no points/lines yet, clicking creates the first point
-      if (projectStore.activeManipulation !== 'all' && y >= y0 && y <= y0 + LANE_HEIGHT) {
+      // 3. Create 1st or 2nd point on empty lane when a specific effect is selected
+      if (projectStore.activeManipulation !== 'all') {
         const spec = specs[0];
         const existing = spec
           ? projectStore.snapshot.compiled.automations.find((a) => spec.matches(a.target, deckId))
           : undefined;
-        if (spec && (!existing || existing.keyframes.length === 0)) {
-          const beat = Math.max(0, Math.min(maxBeats, xToBeat(x, pxPerBeat)));
-          const norm = yToNorm(y0, y);
-          projectStore.cursorBeat = beat;
-          projectStore.cursorSec = (beat * 60) / 128;
+        if (spec && (!existing || existing.keyframes.length < 2) && !projectStore.loopSelectMode) {
+          const beat = Math.max(0, Math.min(maxBeats, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
+          const norm = yToNorm(y0, laneH, y);
           draggingKf = {
             mode: 'line',
             deckId,
@@ -732,8 +1044,10 @@
         }
       }
 
-      // 4. Hit-test song placements for selection, trimming, & moving within/between tracks
-      if (y >= y0 + 18 && y <= y0 + LANE_HEIGHT - 6) {
+      // 4. Hit-test song placements (Loop Region, Trim Edges, or Select/Move)
+      const clipTop = y0 + CLIP_PAD_Y;
+      const clipBottom = y0 + laneH - CLIP_PAD_Y;
+      if (y >= clipTop && y <= clipBottom) {
         const placements = projectStore.snapshot.compiled.placements.filter(
           (p) => p.deck === deckId,
         );
@@ -742,6 +1056,60 @@
           const w = p.duration_beats * pxPerBeat;
           if (x >= x0 && x <= x0 + w) {
             projectStore.selectedPlacementId = p.id;
+            uiStore.selectedKeyframe = null;
+
+            // Drag existing Loop Region left/right handle if present on this clip
+            if (projectStore.loopRegion && projectStore.loopRegion.placementId === p.id) {
+              const lx0 = beatToX(projectStore.loopRegion.startBeat, pxPerBeat);
+              const lx1 = beatToX(projectStore.loopRegion.endBeat, pxPerBeat);
+              if (Math.abs(x - lx0) < 8) {
+                draggingLoop = {
+                  placement: p,
+                  anchorBeat: projectStore.loopRegion.endBeat,
+                  startBeat: projectStore.loopRegion.startBeat,
+                  endBeat: projectStore.loopRegion.endBeat,
+                };
+                return;
+              }
+              if (Math.abs(x - lx1) < 8) {
+                draggingLoop = {
+                  placement: p,
+                  anchorBeat: projectStore.loopRegion.startBeat,
+                  startBeat: projectStore.loopRegion.startBeat,
+                  endBeat: projectStore.loopRegion.endBeat,
+                };
+                return;
+              }
+            }
+
+            if (projectStore.loopSelectMode) {
+              const pEnd = p.set_start_beat + p.duration_beats;
+              const anchor = Math.max(
+                p.set_start_beat,
+                Math.min(pEnd, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)),
+              );
+              draggingLoop = {
+                placement: p,
+                anchorBeat: anchor,
+                startBeat: anchor,
+                endBeat: anchor,
+              };
+              return;
+            }
+
+            const asset = projectStore.snapshot.compiled.tracks[p.track_id];
+            const totalTrackBeats =
+              asset && asset.sample_rate > 0
+                ? ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60
+                : p.track_cue_in_beat + p.duration_beats;
+            const downbeatBeats =
+              asset && asset.sample_rate > 0
+                ? (asset.beatgrid.first_downbeat_sec * asset.beatgrid.bpm) / 60
+                : 0;
+            const minFullBeat = Math.max(0, p.set_start_beat - p.track_cue_in_beat);
+            const maxFullBeat =
+              p.set_start_beat + Math.max(p.duration_beats, totalTrackBeats - downbeatBeats - p.track_cue_in_beat);
+
             if (Math.abs(x - x0) < 8) {
               draggingTrim = {
                 placement: p,
@@ -749,6 +1117,8 @@
                 startBeat: p.set_start_beat,
                 cueInBeat: p.track_cue_in_beat,
                 durationBeats: p.duration_beats,
+                minFullBeat,
+                maxFullBeat,
                 hasDragged: false,
               };
               return;
@@ -760,10 +1130,13 @@
                 startBeat: p.set_start_beat,
                 cueInBeat: p.track_cue_in_beat,
                 durationBeats: p.duration_beats,
+                minFullBeat,
+                maxFullBeat,
                 hasDragged: false,
               };
               return;
             }
+
             const clickBeat = xToBeat(x, pxPerBeat);
             draggingPlacement = {
               placement: p,
@@ -780,20 +1153,36 @@
       }
     }
 
-    // Seek playhead to clicked beat (and jump live playback if currently playing)
+    // Clicked empty lane background: deselect clip & keyframe, seek playhead
     projectStore.selectedPlacementId = null;
-    const beat = Math.max(0, Math.min(maxBeats, xToBeat(x, pxPerBeat)));
+    uiStore.selectedKeyframe = null;
+    const beat = Math.max(0, Math.min(maxBeats, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
     await projectStore.seekToBeat(beat);
   }
 
-  function handlePointerMove(e: PointerEvent) {
-    if (!canvasEl || !projectStore.snapshot) return;
-    const rect = canvasEl.getBoundingClientRect();
+  function handleLanesPointerMove(e: PointerEvent) {
+    if (!lanesCanvasEl || !projectStore.snapshot) return;
+    const rect = lanesCanvasEl.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    const maxBeats = totalBeats();
-    const pxPerBeat = rect.width / visibleBeats;
-    const specs = visibleSpecs();
+    const pxPerBeat = rect.width / uiStore.visibleBeats;
+    const laneH = uiStore.laneHeight;
+    uiStore.hoverBeat = Math.max(0, xToBeat(x, pxPerBeat));
+
+    if (draggingLoop) {
+      const p = draggingLoop.placement;
+      const pEnd = p.set_start_beat + p.duration_beats;
+      const cur = Math.max(
+        p.set_start_beat,
+        Math.min(pEnd, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)),
+      );
+      draggingLoop = {
+        ...draggingLoop,
+        startBeat: Math.min(draggingLoop.anchorBeat, cur),
+        endBeat: Math.max(draggingLoop.anchorBeat, cur),
+      };
+      return;
+    }
 
     if (draggingTrim) {
       const p = draggingTrim.placement;
@@ -802,15 +1191,18 @@
         asset && asset.sample_rate > 0
           ? ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60
           : Infinity;
-      const rawBeat = xToBeat(x, pxPerBeat);
-      const snappedBeat = e.altKey ? rawBeat : Math.round(rawBeat * 4) / 4;
+      const downbeatBeats =
+        asset && asset.sample_rate > 0
+          ? (asset.beatgrid.first_downbeat_sec * asset.beatgrid.bpm) / 60
+          : 0;
+      const snappedBeat = uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey);
       if (draggingTrim.side === 'right') {
-        const maxDur = Math.max(1, totalTrackBeats - p.track_cue_in_beat);
-        const nextDur = Math.min(maxDur, Math.max(1, snappedBeat - p.set_start_beat));
+        const maxDur = Math.max(0.0625, totalTrackBeats - downbeatBeats - p.track_cue_in_beat);
+        const nextDur = Math.min(maxDur, Math.max(0.0625, snappedBeat - p.set_start_beat));
         draggingTrim = { ...draggingTrim, durationBeats: nextDur, hasDragged: true };
       } else {
         const endBeat = p.set_start_beat + p.duration_beats;
-        const clampedStart = Math.max(0, Math.min(endBeat - 1, snappedBeat));
+        const clampedStart = Math.max(0, Math.min(endBeat - 0.0625, snappedBeat));
         const delta = clampedStart - p.set_start_beat;
         const nextCue = Math.max(0, p.track_cue_in_beat + delta);
         const actualDelta = nextCue - p.track_cue_in_beat;
@@ -827,15 +1219,11 @@
 
     if (draggingPlacement) {
       const decks = projectStore.snapshot.compiled.decks;
-      const laneIdx = Math.max(
-        0,
-        Math.min(decks.length - 1, Math.floor((y - RULER_HEIGHT) / LANE_HEIGHT)),
-      );
+      const laneIdx = Math.max(0, Math.min(decks.length - 1, Math.floor(y / laneH)));
       const targetDeck = decks[laneIdx];
       const rawBeat = Math.max(0, xToBeat(x, pxPerBeat) - draggingPlacement.grabOffsetBeats);
-      const beat = e.altKey ? rawBeat : Math.round(rawBeat * 4) / 4;
-      const moved =
-        Math.hypot(x - draggingPlacement.startX, y - draggingPlacement.startY) >= 4;
+      const beat = uiStore.snapBeat(rawBeat, e.altKey);
+      const moved = Math.hypot(x - draggingPlacement.startX, y - draggingPlacement.startY) >= 4;
       draggingPlacement = {
         ...draggingPlacement,
         targetDeck,
@@ -846,10 +1234,11 @@
     }
 
     if (!draggingKf) {
-      let nextCursor: 'crosshair' | 'grab' | 'ns-resize' | 'move' | 'ew-resize' = 'crosshair';
+      let nextCursor: typeof hoverCursor = 'crosshair';
       const decks = projectStore.snapshot.compiled.decks;
+      const specs = visibleSpecs();
       for (let idx = 0; idx < decks.length; idx++) {
-        const y0 = RULER_HEIGHT + idx * LANE_HEIGHT;
+        const y0 = idx * laneH;
         for (const spec of specs) {
           const track = projectStore.snapshot.compiled.automations.find((a) =>
             spec.matches(a.target, decks[idx]),
@@ -857,7 +1246,7 @@
           if (!track) continue;
           for (const kf of track.keyframes) {
             const kx = beatToX(kf.time.beat, pxPerBeat);
-            const ky = valToY(y0, spec.toNorm(kf.value));
+            const ky = valToY(y0, laneH, spec.toNorm(kf.value));
             if (Math.hypot(x - kx, y - ky) < 12) {
               nextCursor = 'grab';
               break;
@@ -867,18 +1256,24 @@
           for (let i = 0; i < track.keyframes.length - 1; i++) {
             const k0 = track.keyframes[i];
             const k1 = track.keyframes[i + 1];
-            const x0 = beatToX(k0.time.beat, pxPerBeat);
-            const y_0 = valToY(y0, spec.toNorm(k0.value));
-            const x1 = beatToX(k1.time.beat, pxPerBeat);
-            const y_1 = valToY(y0, spec.toNorm(k1.value));
-            if (distToSegment(x, y, x0, y_0, x1, y_1) < 9) {
+            if (
+              distToSegment(
+                x,
+                y,
+                beatToX(k0.time.beat, pxPerBeat),
+                valToY(y0, laneH, spec.toNorm(k0.value)),
+                beatToX(k1.time.beat, pxPerBeat),
+                valToY(y0, laneH, spec.toNorm(k1.value)),
+              ) < 9
+            ) {
               nextCursor = 'ns-resize';
               break;
             }
           }
           if (nextCursor !== 'crosshair') break;
         }
-        if (nextCursor === 'crosshair' && y >= y0 + 18 && y <= y0 + LANE_HEIGHT - 6) {
+
+        if (nextCursor === 'crosshair' && y >= y0 + CLIP_PAD_Y && y <= y0 + laneH - CLIP_PAD_Y) {
           const placements = projectStore.snapshot.compiled.placements.filter(
             (p) => p.deck === decks[idx],
           );
@@ -886,8 +1281,12 @@
             const x0 = beatToX(p.set_start_beat, pxPerBeat);
             const w = p.duration_beats * pxPerBeat;
             if (x >= x0 && x <= x0 + w) {
-              nextCursor =
-                Math.abs(x - x0) < 8 || Math.abs(x - (x0 + w)) < 8 ? 'ew-resize' : 'move';
+              if (projectStore.loopSelectMode) {
+                nextCursor = 'col-resize';
+              } else {
+                nextCursor =
+                  Math.abs(x - x0) < 8 || Math.abs(x - (x0 + w)) < 8 ? 'ew-resize' : 'move';
+              }
               break;
             }
           }
@@ -899,19 +1298,35 @@
 
     const decks = projectStore.snapshot.compiled.decks;
     const idx = Math.max(0, decks.indexOf(draggingKf.deckId));
-    const y0 = RULER_HEIGHT + idx * LANE_HEIGHT;
-    const norm = yToNorm(y0, y);
-    const beat = Math.max(draggingKf.minBeat, Math.min(draggingKf.maxBeat, xToBeat(x, pxPerBeat)));
-
-    projectStore.cursorBeat = beat;
-    projectStore.cursorSec = (beat * 60) / 128;
+    const y0 = idx * laneH;
+    const norm = yToNorm(y0, laneH, y);
+    const beat = Math.max(
+      draggingKf.minBeat,
+      Math.min(draggingKf.maxBeat, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)),
+    );
 
     const moved = Math.hypot(x - draggingKf.startX, y - draggingKf.startY) >= 4;
-    const hasDragged = draggingKf.hasDragged || moved;
-    draggingKf = { ...draggingKf, beat, norm, hasDragged };
+    draggingKf = { ...draggingKf, beat, norm, hasDragged: draggingKf.hasDragged || moved };
   }
 
-  async function handlePointerUp(e: PointerEvent) {
+  async function handleLanesPointerUp(e: PointerEvent) {
+    if (lanesCanvasEl && lanesCanvasEl.hasPointerCapture(e.pointerId)) {
+      lanesCanvasEl.releasePointerCapture(e.pointerId);
+    }
+
+    if (draggingLoop) {
+      const committed = draggingLoop;
+      draggingLoop = null;
+      if (committed.endBeat - committed.startBeat >= 0.0625) {
+        projectStore.loopRegion = {
+          placementId: committed.placement.id,
+          startBeat: committed.startBeat,
+          endBeat: committed.endBeat,
+        };
+      }
+      return;
+    }
+
     if (draggingTrim) {
       const committed = draggingTrim;
       draggingTrim = null;
@@ -935,11 +1350,14 @@
           committed.targetDeck,
           committed.beat,
         );
-      } else if (canvasEl) {
-        const rect = canvasEl.getBoundingClientRect();
+      } else if (lanesCanvasEl) {
+        const rect = lanesCanvasEl.getBoundingClientRect();
         const beat = Math.max(
           0,
-          Math.min(totalBeats(), xToBeat(e.clientX - rect.left, rect.width / visibleBeats)),
+          Math.min(
+            uiStore.totalBeats(),
+            uiStore.snapBeat(xToBeat(e.clientX - rect.left, rect.width / uiStore.visibleBeats), e.altKey),
+          ),
         );
         await projectStore.seekToBeat(beat);
       }
@@ -955,15 +1373,20 @@
 
     if (committed.mode === 'keyframe' && committed.kf.origin) {
       if (!committed.hasDragged) {
-        await projectStore.patchAst({
-          kind: 'DeleteKeyframe',
+        // Safe single-click: Select keyframe for inspection instead of accidental deletion!
+        uiStore.selectedKeyframe = {
+          deckId: committed.deckId,
+          specKind: committed.spec.kind,
+          beat: committed.kf.time.beat,
+          value: committed.kf.value,
           origin: committed.kf.origin,
-        });
+        };
       } else {
+        uiStore.selectedKeyframe = null;
         await projectStore.patchAst({
           kind: 'UpdateKeyframe',
           origin: committed.kf.origin,
-          replacement: `${valStr} at ${committed.beat.toFixed(2)}b`,
+          replacement: `${valStr} at ${committed.beat.toFixed(4)}b`,
         });
       }
     } else if (committed.mode === 'line' && projectStore.snapshot) {
@@ -974,7 +1397,7 @@
           committed.spec.kind === 'tempo'
             ? 'tempo'
             : `deck[${committed.deckId}].${committed.spec.kind}`;
-        const stmt = `  set ${target} = ${valStr} at ${committed.beat.toFixed(2)}b\n`;
+        const stmt = `  set ${target} = ${valStr} at ${committed.beat.toFixed(4)}b\n`;
         await projectStore.patchAst({
           kind: 'ReplaceSpan',
           byte_start: lastBrace,
@@ -984,162 +1407,245 @@
       }
     }
   }
+
+  async function deleteKeyframeAtPointer(e: MouseEvent) {
+    if (!lanesCanvasEl || !projectStore.snapshot) return;
+    const rect = lanesCanvasEl.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const pxPerBeat = rect.width / uiStore.visibleBeats;
+    const decks = projectStore.snapshot.compiled.decks;
+    const laneH = uiStore.laneHeight;
+
+    for (let idx = 0; idx < decks.length; idx++) {
+      const y0 = idx * laneH;
+      if (y < y0 || y > y0 + laneH) continue;
+      for (const spec of visibleSpecs()) {
+        const track = projectStore.snapshot.compiled.automations.find((a) =>
+          spec.matches(a.target, decks[idx]),
+        );
+        if (!track) continue;
+        for (const kf of track.keyframes) {
+          const kx = beatToX(kf.time.beat, pxPerBeat);
+          const ky = valToY(y0, laneH, spec.toNorm(kf.value));
+          if (Math.hypot(x - kx, y - ky) < 12 && kf.origin) {
+            e.preventDefault();
+            if (
+              uiStore.selectedKeyframe &&
+              uiStore.selectedKeyframe.origin.byte_start === kf.origin.byte_start
+            ) {
+              uiStore.selectedKeyframe = null;
+            }
+            await projectStore.patchAst({
+              kind: 'DeleteKeyframe',
+              origin: kf.origin,
+            });
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  async function handleColdNew() {
+    const selected = await save({
+      filters: [{ name: 'Mix Script', extensions: ['mix'] }],
+      defaultPath: 'new_set.mix',
+    });
+    if (typeof selected === 'string') {
+      await projectStore.newProject(selected);
+    }
+  }
+
+  async function handleColdOpen() {
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: 'Mix Script', extensions: ['mix'] }],
+    });
+    if (typeof selected === 'string') {
+      await projectStore.openProject(selected);
+    }
+  }
 </script>
 
-<div class="timeline-wrap">
-  <canvas
-    bind:this={canvasEl}
-    style:cursor={hoverCursor}
-    onpointerdown={handlePointerDown}
-    onpointermove={handlePointerMove}
-    onpointerup={handlePointerUp}
-    onwheel={handleWheel}
-  ></canvas>
-  <div class="nav-bar">
-    <label class="slider-group">
-      <span class="nav-lbl">Pos</span>
-      <input
-        type="range"
-        class="nav-slider"
-        min={0}
-        max={Math.max(0, totalBeats() - visibleBeats)}
-        step={0.25}
-        bind:value={viewStartBeat}
-        aria-label="Timeline horizontal scroll"
-      />
-    </label>
-    <label class="slider-group">
-      <span class="nav-lbl">Zoom</span>
-      <input
-        type="range"
-        class="nav-slider"
-        min={4}
-        max={Math.max(4, totalBeats())}
-        step={1}
-        value={Math.max(4, totalBeats()) + 4 - visibleBeats}
-        oninput={(e) => {
-          const maxB = Math.max(4, totalBeats());
-          const raw = Number((e.currentTarget as HTMLInputElement).value);
-          const nextVis = Math.max(4, Math.min(maxB, maxB + 4 - raw));
-          const center = viewStartBeat + visibleBeats * 0.5;
-          visibleBeats = nextVis;
-          viewStartBeat = center - nextVis * 0.5;
-          clampViewport();
-        }}
-        aria-label="Timeline horizontal zoom"
-      />
-    </label>
-    <div class="zoom-controls">
-      <label class="follow-toggle">
-        <input type="checkbox" bind:checked={followPlayhead} />
-        Follow
-      </label>
-      <button
-        onclick={() => {
-          visibleBeats = totalBeats();
-          viewStartBeat = 0;
-        }}
-      >
-        Fit
-      </button>
-      <span class="window-info">{Math.round(visibleBeats / 4)} bars</span>
+<div class="arrangement">
+  <!-- Pinned 48px Header Strip: 104px Gutter + Sticky Ruler (26px) + Master Tempo Strip (22px) -->
+  <div class="header-strip">
+    <div class="gutter-stack tabular">
+      <div class="gutter-ruler">BAR.BEAT</div>
+      <div class="gutter-tempo">
+        <span>BPM</span>
+        <span class="mode-tag">
+          {projectStore.snapshot?.compiled.tempo_mode === 'Manual' ? 'Man' : 'Auto'}
+        </span>
+      </div>
+    </div>
+    <canvas
+      bind:this={headerCanvasEl}
+      class="header-canvas"
+      height={HEADER_H}
+      title="Drag ruler to scrub playhead; Shift+Drag to set In–Out range; Double-click to clear"
+      onpointerdown={handleHeaderPointerDown}
+      onpointermove={handleHeaderPointerMove}
+      onpointerup={handleHeaderPointerUp}
+      onpointerleave={() => (uiStore.hoverBeat = null)}
+      ondblclick={() => projectStore.clearInOutRange()}
+      onwheel={handleWheel}
+    ></canvas>
+  </div>
+
+  <!-- Multi-Deck Scroll Area: Pinned 104px Deck Headers + Full-Height Waveform Canvas -->
+  <div bind:this={scrollWrapEl} class="decks-scroll scroller">
+    <DeckHeaderColumn />
+    <div class="lanes-stage">
+      <canvas
+        bind:this={lanesCanvasEl}
+        class="lanes-canvas"
+        style:cursor={hoverCursor}
+        onpointerdown={handleLanesPointerDown}
+        onpointermove={handleLanesPointerMove}
+        onpointerup={handleLanesPointerUp}
+        onpointerleave={() => (uiStore.hoverBeat = null)}
+        oncontextmenu={deleteKeyframeAtPointer}
+        ondblclick={deleteKeyframeAtPointer}
+        onwheel={handleWheel}
+      ></canvas>
+
+      {#if !projectStore.snapshot}
+        <div class="onboarding-card">
+          <h2>DjMixScripter</h2>
+          <p>Create a new mix script or open an existing <code>.mix</code> file to begin arranging.</p>
+          <div class="onboarding-actions">
+            <button type="button" class="ui-btn primary" onclick={handleColdNew}>
+              Create New .mix
+            </button>
+            <button type="button" class="ui-btn" onclick={handleColdOpen}>
+              Open Existing .mix
+            </button>
+          </div>
+        </div>
+      {/if}
     </div>
   </div>
-  <div class="legend">
-    {#each visibleSpecs() as spec}
-      <span class="legend-item">
-        <span class="swatch" style:background={spec.color}></span>
-        {spec.label}
-      </span>
-    {/each}
-  </div>
+
+  <!-- Pinned 32px Overview Minimap + Logarithmic Zoom Bar -->
+  <MinimapNavBar />
 </div>
 
 <style>
-  .timeline-wrap {
+  .arrangement {
     flex: 1;
-    overflow: auto;
-    background: #09090b;
+    min-width: 0;
+    min-height: 0;
     display: flex;
     flex-direction: column;
+    background: var(--bg-canvas);
   }
-  canvas {
+
+  .header-strip {
+    height: 48px;
+    flex-shrink: 0;
+    display: flex;
+    border-bottom: 1px solid var(--border-subtle);
+    user-select: none;
+  }
+
+  .gutter-stack {
+    width: 104px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-panel);
+    border-right: 1px solid var(--border-subtle);
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .gutter-ruler {
+    height: 26px;
+    padding: 0 8px;
+    display: flex;
+    align-items: center;
+    background: var(--bg-chrome);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .gutter-tempo {
+    height: 22px;
+    padding: 0 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: #101014;
+  }
+
+  .mode-tag {
+    color: var(--accent-bright);
+    font-weight: 600;
+  }
+
+  .header-canvas {
+    flex: 1;
+    min-width: 0;
+    height: 48px;
+    display: block;
+    cursor: ew-resize;
+  }
+
+  .decks-scroll {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow-y: auto;
+    overflow-x: hidden;
+    position: relative;
+  }
+
+  .lanes-stage {
+    flex: 1;
+    min-width: 0;
+    position: relative;
+  }
+
+  .lanes-canvas {
     width: 100%;
     display: block;
   }
-  .nav-bar {
+
+  .onboarding-card {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    padding: 18px 22px;
+    max-width: 360px;
+    text-align: center;
     display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 6px 12px;
-    background: #141417;
-    border-top: 1px solid #27272a;
+    flex-direction: column;
+    gap: 10px;
   }
-  .slider-group {
-    flex: 1;
+
+  .onboarding-card h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .onboarding-card p {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.4;
+  }
+
+  .onboarding-actions {
     display: flex;
-    align-items: center;
+    justify-content: center;
     gap: 8px;
-    min-width: 0;
-  }
-  .nav-lbl {
-    font-size: 11px;
-    color: #a1a1aa;
-    white-space: nowrap;
-  }
-  .nav-slider {
-    flex: 1;
-    width: 100%;
-    cursor: pointer;
-    accent-color: #3b82f6;
-  }
-  .zoom-controls {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    color: #d4d4d8;
-  }
-  .zoom-controls button {
-    background: #27272a;
-    color: #f4f4f5;
-    border: 1px solid #3f3f46;
-    border-radius: 4px;
-    padding: 2px 8px;
-    font-size: 11px;
-    cursor: pointer;
-  }
-  .follow-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    cursor: pointer;
-  }
-  .window-info {
-    font-family: monospace;
-    color: #a1a1aa;
-    min-width: 52px;
-    text-align: right;
-  }
-  .legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 14px;
-    padding: 6px 12px;
-    font-size: 11px;
-    color: #d4d4d8;
-    border-top: 1px solid #27272a;
-    background: #18181b;
-  }
-  .legend-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .swatch {
-    width: 10px;
-    height: 10px;
-    border-radius: 2px;
-    display: inline-block;
+    margin-top: 4px;
   }
 </style>

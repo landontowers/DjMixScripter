@@ -67,8 +67,8 @@ pub fn analyze_flac_track(id: TrackId, path: &Path) -> Result<AnalyzedTrack, Mix
         None
     };
 
-    // ~512 samples/bucket (~10.6 ms at 48 kHz)
-    let peaks = WaveformPeaks::compute(&decoded.left, &decoded.right, 512);
+    // ~256 samples/bucket (~5.3 ms at 48 kHz) with 250 Hz Low vs Mid/High split
+    let peaks = WaveformPeaks::compute_bands(&decoded.left, &decoded.right, sr, 256);
 
     Ok(AnalyzedTrack {
         asset: TrackAsset {

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use mix_analysis::{DecodedFlac, decode_flac_stereo};
 use mix_dsp::{
-    AudioGraph, FxProcessor, RubberBandStretcher, VinylResampler, db_to_lin, resample_stereo,
+    AudioGraph, RubberBandStretcher, VinylResampler, db_to_lin, resample_stereo,
 };
 use mix_types::{
     CompiledMix, EqBand, FilterMode, FilterParam, MixError, ParamTarget, PitchMode, SyncMode,
@@ -15,6 +15,7 @@ pub struct RenderOptions {
     pub block_size: usize,
     pub click_track: bool,
     pub solo_deck: Option<String>,
+    pub muted_decks: Vec<String>,
 }
 
 impl Default for RenderOptions {
@@ -23,6 +24,7 @@ impl Default for RenderOptions {
             block_size: 512,
             click_track: false,
             solo_deck: None,
+            muted_decks: Vec::new(),
         }
     }
 }
@@ -186,6 +188,9 @@ pub fn decode_mix_tracks(mix: &CompiledMix) -> Result<HashMap<String, Arc<Decode
 /// Block-by-block streaming mix engine used by both offline rendering and live preview.
 pub struct MixPlaybackEngine {
     mix: CompiledMix,
+    mix_rev: u64,
+    live_mix: Option<Arc<std::sync::RwLock<(u64, CompiledMix)>>>,
+    explicit_end_sec: Option<f64>,
     decoded_cache: HashMap<String, Arc<DecodedFlac>>,
     graph: AudioGraph,
     active: HashMap<u64, ActivePlacement>,
@@ -219,6 +224,9 @@ impl MixPlaybackEngine {
 
         Ok(Self {
             mix,
+            mix_rev: 0,
+            live_mix: None,
+            explicit_end_sec: end_sec,
             decoded_cache,
             graph,
             active: HashMap::new(),
@@ -231,6 +239,16 @@ impl MixPlaybackEngine {
             opts,
             prev_click_beat: -1,
         })
+    }
+
+    pub fn with_live_mix(
+        mut self,
+        rev: u64,
+        live_mix: Arc<std::sync::RwLock<(u64, CompiledMix)>>,
+    ) -> Self {
+        self.mix_rev = rev;
+        self.live_mix = Some(live_mix);
+        self
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -252,6 +270,25 @@ impl MixPlaybackEngine {
 
     /// Renders the next block, returning `(left, right, valid_frames)` or `None` at EOF.
     pub fn next_block(&mut self) -> Result<Option<(&[f64], &[f64], usize)>, MixError> {
+        if let Some(live) = &self.live_mix {
+            if let Ok(guard) = live.try_read() {
+                if guard.0 != self.mix_rev && guard.1.sample_rate == self.mix.sample_rate {
+                    self.mix_rev = guard.0;
+                    self.mix = guard.1.clone();
+                    if self.explicit_end_sec.is_none() {
+                        let end_beat = total_mix_beats(&self.mix);
+                        let full_end_sec = self.mix.tempo_map.beat_to_seconds(end_beat);
+                        self.end_sample = (full_end_sec * self.mix.sample_rate as f64).round() as u64;
+                    }
+                    // Reset per-deck params & sends to neutral defaults before re-applying automations
+                    for deck in self.graph.decks.values_mut() {
+                        deck.params = mix_dsp::DeckParams::default();
+                        deck.sends.clear();
+                    }
+                }
+            }
+        }
+
         if self.cursor_sample >= self.end_sample {
             return Ok(None);
         }
@@ -264,11 +301,24 @@ impl MixPlaybackEngine {
         let mid_beat = self.mix.tempo_map.sample_to_beat(mid_sample as f64, sr);
         let inst_bpm = self.mix.tempo_map.bpm_at_beat(mid_beat);
         self.graph.bpm = inst_bpm;
-
-        if let Some(echo_bus) = self.graph.fx_buses.get_mut("echo") {
-            if let FxProcessor::Echo(delay) = &mut echo_bus.processor {
-                delay.set_tempo_synced(inst_bpm, 0.75, 0.45, 0.35);
-            }
+        let fx = &self.mix.fx_defaults;
+        self.graph.echo_beats = fx.echo_beats;
+        self.graph.echo_feedback = fx.echo_feedback;
+        self.graph.echo_damping = fx.echo_damping;
+        self.graph.reverb_size = fx.reverb_size;
+        self.graph.reverb_damping = fx.reverb_damping;
+        for deck in self.graph.decks.values_mut() {
+            deck.params.gate_rate_beats = fx.gate_rate_beats;
+            deck.params.gate_duty = fx.gate_duty;
+            deck.params.roll_beats = fx.roll_beats;
+            deck.params.crush_bits = fx.crush_bits;
+            deck.params.crush_downsample = fx.crush_downsample.round().clamp(1.0, 32.0) as usize;
+            deck.params.drive_amount = fx.drive_amount;
+            deck.params.flanger_rate_hz = fx.flanger_rate_hz;
+            deck.params.flanger_feedback = fx.flanger_feedback;
+            deck.params.echo_time_beats = None;
+            deck.params.echo_feedback = None;
+            deck.params.echo_damping = None;
         }
 
         apply_automations(&self.mix, mid_sample, &mut self.graph);
@@ -282,6 +332,9 @@ impl MixPlaybackEngine {
                 if &p.deck != solo {
                     continue;
                 }
+            }
+            if self.opts.muted_decks.iter().any(|m| m == &p.deck) {
+                continue;
             }
             let p_end = p.set_start_beat + p.duration_beats;
             if b1 < p.set_start_beat || b0 >= p_end {
@@ -450,21 +503,44 @@ fn apply_automations(mix: &CompiledMix, sample: u64, graph: &mut AudioGraph) {
                     ch.sends.insert(bus.clone(), val);
                 }
             }
-            ParamTarget::DeckInsertFx { deck, fx_id, .. } => {
+            ParamTarget::DeckInsertFx { deck, fx_id, param } => {
                 if let Some(ch) = graph.decks.get_mut(deck) {
-                    match fx_id.as_str() {
-                        "color_filter" => ch.params.color_filter = val,
-                        "pan" => ch.params.pan = val,
-                        "gate" => ch.params.gate_mix = val,
-                        "crush" => ch.params.crush_mix = val,
-                        "drive" => ch.params.drive_mix = val,
-                        "flanger" => ch.params.flanger_mix = val,
-                        "roll" => ch.params.roll_active = val >= 0.5,
+                    match (fx_id.as_str(), param.as_str()) {
+                        ("color_filter", _) => ch.params.color_filter = val,
+                        ("pan", _) => ch.params.pan = val,
+                        ("gate", "rate") => ch.params.gate_rate_beats = val.clamp(0.0625, 4.0),
+                        ("gate", "duty") => ch.params.gate_duty = val.clamp(0.1, 0.9),
+                        ("gate", _) => ch.params.gate_mix = val,
+                        ("crush", "bits") => ch.params.crush_bits = val.clamp(2.0, 24.0),
+                        ("crush", "downsample") => {
+                            ch.params.crush_downsample = val.round().clamp(1.0, 32.0) as usize
+                        }
+                        ("crush", _) => ch.params.crush_mix = val,
+                        ("drive", "amount") => ch.params.drive_amount = val.clamp(1.0, 10.0),
+                        ("drive", _) => ch.params.drive_mix = val,
+                        ("flanger", "rate") => ch.params.flanger_rate_hz = val.clamp(0.05, 5.0),
+                        ("flanger", "feedback") => {
+                            ch.params.flanger_feedback = val.clamp(-0.85, 0.85)
+                        }
+                        ("flanger", _) => ch.params.flanger_mix = val,
+                        ("roll", "beats") => ch.params.roll_beats = val.clamp(0.0625, 4.0),
+                        ("roll", _) => ch.params.roll_active = val >= 0.5,
+                        ("echo", "feedback") => ch.params.echo_feedback = Some(val.clamp(0.0, 0.95)),
+                        ("echo", "damping") => ch.params.echo_damping = Some(val.clamp(0.0, 0.95)),
+                        ("echo", _) => ch.params.echo_time_beats = Some(val.clamp(0.0625, 4.0)),
                         _ => {}
                     }
                 }
             }
-            ParamTarget::BusParam { .. } | ParamTarget::MasterTempoBpm => {}
+            ParamTarget::BusParam { bus, param } => match (bus.as_str(), param.as_str()) {
+                ("echo", "time" | "beats") => graph.echo_beats = val.clamp(0.0625, 4.0),
+                ("echo", "feedback") => graph.echo_feedback = val.clamp(0.0, 0.95),
+                ("echo", "damping") => graph.echo_damping = val.clamp(0.0, 0.95),
+                ("reverb", "size") => graph.reverb_size = val.clamp(0.1, 0.96),
+                ("reverb", "damping") => graph.reverb_damping = val.clamp(0.0, 0.95),
+                _ => {}
+            },
+            ParamTarget::MasterTempoBpm => {}
         }
     }
 }

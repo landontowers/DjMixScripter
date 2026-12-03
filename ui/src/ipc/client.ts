@@ -18,8 +18,20 @@ export const backendIpc = {
     return invoke('new_project', { path });
   },
 
+  openLastProject(): Promise<ProjectSnapshot | null> {
+    return invoke('open_last_project');
+  },
+
   setDeckCount(count: number): Promise<ProjectSnapshot> {
     return invoke('set_deck_count', { count });
+  },
+
+  setEchoTime(beats: number): Promise<ProjectSnapshot> {
+    return invoke('set_echo_time', { beats });
+  },
+
+  setFxDefault(key: string, value: number): Promise<ProjectSnapshot> {
+    return invoke('set_fx_default', { key, value });
   },
 
   addSongToDeck(
@@ -58,6 +70,27 @@ export const backendIpc = {
 
   splitSongPlacement(placementId: number, splitBeat: number): Promise<ProjectSnapshot> {
     return invoke('split_song_placement', { placementId, splitBeat });
+  },
+
+  loopSongRegion(
+    placementId: number,
+    loopStartBeat: number,
+    loopEndBeat: number,
+    loopCount: number,
+  ): Promise<ProjectSnapshot> {
+    return invoke('loop_song_region', {
+      placementId,
+      loopStartBeat,
+      loopEndBeat,
+      loopCount,
+    });
+  },
+
+  setPlacementPitchMode(
+    placementId: number,
+    pitchMode: 'KeyLock' | 'VinylWarp',
+  ): Promise<ProjectSnapshot> {
+    return invoke('set_placement_pitch_mode', { placementId, pitchMode });
   },
 
   setTrackBpm(trackId: string, bpm: number): Promise<ProjectSnapshot> {
@@ -109,6 +142,10 @@ export const backendIpc = {
 
   getCursor(): Promise<PlaybackCursor> {
     return invoke('get_cursor');
+  },
+
+  clearAnalysisCache(): Promise<number> {
+    return invoke('clear_analysis_cache');
   },
 
   beatToSeconds(beat: number): Promise<BeatPosition> {

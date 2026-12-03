@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use mix_types::{
     AstOrigin, AutomationTrack, BeatGrid, CompiledMix, CurveType, EqBand, FilterMode, FilterParam,
-    Keyframe, ParamTarget, PitchMode, SyncMode, TempoCurveKind, TempoMap, TempoMode, TempoSegment,
-    TimelineTime, TrackAsset, TrackPlacement, TracklistMarker,
+    FxDefaults, Keyframe, ParamTarget, PitchMode, SyncMode, TempoCurveKind, TempoMap, TempoMode,
+    TempoSegment, TimelineTime, TrackAsset, TrackPlacement, TracklistMarker,
 };
 
 use crate::ast::*;
@@ -66,6 +66,59 @@ pub fn compile_script(
                                 .clamp(1, 4);
                             let names = ["A", "B", "C", "D"];
                             mix.decks = names[..count].iter().map(|s| s.to_string()).collect();
+                        }
+                        "echo_time" => {
+                            let v = eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
+                            mix.default_echo_beats = v;
+                            mix.fx_defaults.echo_beats = v;
+                        }
+                        "gate_rate" => {
+                            mix.fx_defaults.gate_rate_beats =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
+                        }
+                        "gate_duty" => {
+                            mix.fx_defaults.gate_duty =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.1, 0.9);
+                        }
+                        "roll_beats" => {
+                            mix.fx_defaults.roll_beats =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
+                        }
+                        "crush_bits" => {
+                            mix.fx_defaults.crush_bits =
+                                eval_number(&a.value, &HashMap::new())?.clamp(2.0, 24.0);
+                        }
+                        "crush_downsample" => {
+                            mix.fx_defaults.crush_downsample =
+                                eval_number(&a.value, &HashMap::new())?.clamp(1.0, 32.0).round();
+                        }
+                        "drive_amount" => {
+                            mix.fx_defaults.drive_amount =
+                                eval_number(&a.value, &HashMap::new())?.clamp(1.0, 10.0);
+                        }
+                        "flanger_rate" => {
+                            mix.fx_defaults.flanger_rate_hz =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.05, 5.0);
+                        }
+                        "flanger_feedback" => {
+                            mix.fx_defaults.flanger_feedback =
+                                eval_number(&a.value, &HashMap::new())?.clamp(-0.85, 0.85);
+                        }
+                        "echo_feedback" => {
+                            mix.fx_defaults.echo_feedback =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
+                        }
+                        "echo_damping" => {
+                            mix.fx_defaults.echo_damping =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
+                        }
+                        "reverb_size" => {
+                            mix.fx_defaults.reverb_size =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.1, 0.96);
+                        }
+                        "reverb_damping" => {
+                            mix.fx_defaults.reverb_damping =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
                         }
                         other => {
                             return Err(DslError::Compile {
@@ -499,7 +552,7 @@ fn compile_stmt(
 
             let track = auto_map
                 .entry(target.clone())
-                .or_insert_with(|| AutomationTrack::new(target, v0));
+                .or_insert_with(|| AutomationTrack::new(target.clone(), default_param_value(&target, &mix.fx_defaults)));
 
             track.keyframes.push(Keyframe {
                 time: TimelineTime::from_beat(b0, &mix.tempo_map, mix.sample_rate),
@@ -533,12 +586,21 @@ fn compile_stmt(
             let val = eval_param_value(&target, &sp.value, &ctx.vars)?;
             let track = auto_map
                 .entry(target.clone())
-                .or_insert_with(|| AutomationTrack::new(target, val));
+                .or_insert_with(|| AutomationTrack::new(target.clone(), default_param_value(&target, &mix.fx_defaults)));
             let span_end = sp.at.as_ref().map(|t| t.span.end).unwrap_or(sp.value.span.end);
+            let is_discrete = match &target {
+                ParamTarget::DeckFilterMode { .. } => true,
+                ParamTarget::DeckInsertFx { fx_id, .. } => fx_id == "roll",
+                _ => false,
+            };
             track.keyframes.push(Keyframe {
                 time: TimelineTime::from_beat(b, &mix.tempo_map, mix.sample_rate),
                 value: val,
-                curve: CurveType::Step,
+                curve: if is_discrete {
+                    CurveType::Step
+                } else {
+                    CurveType::Linear
+                },
                 origin: Some(AstOrigin {
                     node_id: sp.value.id,
                     byte_start: sp.value.span.start,
@@ -625,6 +687,48 @@ fn compile_stmt(
         }
     }
     Ok(())
+}
+
+fn default_param_value(target: &ParamTarget, fx: &FxDefaults) -> f64 {
+    match target {
+        ParamTarget::DeckFader { .. }
+        | ParamTarget::DeckEq { .. }
+        | ParamTarget::DeckFilter {
+            param: FilterParam::Mix,
+            ..
+        } => 1.0,
+        ParamTarget::DeckFilter {
+            param: FilterParam::CutoffHz,
+            ..
+        } => 1_000.0,
+        ParamTarget::DeckFilter {
+            param: FilterParam::ResonanceQ,
+            ..
+        } => 0.707,
+        ParamTarget::DeckInsertFx { fx_id, param, .. } => match (fx_id.as_str(), param.as_str()) {
+            ("echo", "time") => fx.echo_beats,
+            ("echo", "feedback") => fx.echo_feedback,
+            ("echo", "damping") => fx.echo_damping,
+            ("gate", "rate") => fx.gate_rate_beats,
+            ("gate", "duty") => fx.gate_duty,
+            ("roll", "beats") => fx.roll_beats,
+            ("crush", "bits") => fx.crush_bits,
+            ("crush", "downsample") => fx.crush_downsample,
+            ("drive", "amount") => fx.drive_amount,
+            ("flanger", "rate") => fx.flanger_rate_hz,
+            ("flanger", "feedback") => fx.flanger_feedback,
+            _ => 0.0,
+        },
+        ParamTarget::BusParam { bus, param } => match (bus.as_str(), param.as_str()) {
+            ("echo", "time" | "beats") => fx.echo_beats,
+            ("echo", "feedback") => fx.echo_feedback,
+            ("echo", "damping") => fx.echo_damping,
+            ("reverb", "size") => fx.reverb_size,
+            ("reverb", "damping") => fx.reverb_damping,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
 }
 
 fn bind_template_args(
@@ -732,6 +836,21 @@ fn resolve_target(
                     fx_id: "roll".into(),
                     param: "active".into(),
                 }),
+                "echo.time" => Ok(ParamTarget::DeckInsertFx {
+                    deck: deck_name,
+                    fx_id: "echo".into(),
+                    param: "time".into(),
+                }),
+                "echo.feedback" | "echo.damping" | "gate.rate" | "gate.duty" | "roll.beats"
+                | "crush.bits" | "crush.downsample" | "drive.amount" | "flanger.rate"
+                | "flanger.feedback" => {
+                    let (fx, param) = joined.split_once('.').unwrap_or((joined.as_str(), ""));
+                    Ok(ParamTarget::DeckInsertFx {
+                        deck: deck_name,
+                        fx_id: fx.to_string(),
+                        param: param.to_string(),
+                    })
+                }
                 _ => Err(DslError::Compile {
                     start: span.start,
                     end: span.end,
@@ -946,6 +1065,94 @@ mod tests {
         let mix = compile_script(&ast, &HashMap::new()).unwrap();
         assert_eq!(mix.decks, vec!["A", "B", "C", "D"]);
         assert_eq!(mix.placements[0].deck, "C");
+    }
+
+    #[test]
+    fn set_param_keyframes_interpolate_linearly_for_reverb_and_continuous_fx() {
+        let src = r#"
+            set { sample_rate = 48000 initial_bpm = 120.0 }
+            track t1 "a.flac" { bpm = 120.0 }
+            timeline {
+                play t1 on deck A at 0b { duration = 64b }
+                set deck[A].send.reverb = 0% at 16b
+                set deck[A].send.reverb = 80% at 32b
+            }
+        "#;
+        let ast = parse_script(src).unwrap();
+        let mix = compile_script(&ast, &HashMap::new()).unwrap();
+        let rev = mix
+            .automations
+            .iter()
+            .find(|a| {
+                a.target
+                    == ParamTarget::DeckSend {
+                        deck: "A".into(),
+                        bus: "reverb".into(),
+                    }
+            })
+            .unwrap();
+        // At 120 BPM, 1 beat = 0.5s = 24,000 samples at 48kHz; beat 24 = 576,000 samples
+        let mid_val = rev.evaluate_at_sample(24 * 24_000);
+        assert!(
+            (mid_val - 0.40).abs() < 1e-6,
+            "expected 0.40 halfway along reverb ramp, got {mid_val}"
+        );
+    }
+
+    #[test]
+    fn compiles_effect_sub_parameters_defaults_and_automation() {
+        let src = r#"
+            set { sample_rate = 48000 initial_bpm = 120.0 gate_rate = 0.25 gate_duty = 30% reverb_size = 0.7 crush_bits = 4 }
+            track t1 "a.flac" { bpm = 120.0 }
+            timeline {
+                play t1 on deck A at 0b { duration = 32b }
+                set deck[A].gate.duty = 0.8 at 8b
+            }
+        "#;
+        let ast = parse_script(src).unwrap();
+        let mix = compile_script(&ast, &HashMap::new()).unwrap();
+        assert!((mix.fx_defaults.gate_rate_beats - 0.25).abs() < 1e-9);
+        assert!((mix.fx_defaults.gate_duty - 0.3).abs() < 1e-9);
+        assert!((mix.fx_defaults.reverb_size - 0.7).abs() < 1e-9);
+        assert!((mix.fx_defaults.crush_bits - 4.0).abs() < 1e-9);
+        let duty = mix
+            .automations
+            .iter()
+            .find(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "gate" && param == "duty"))
+            .unwrap();
+        assert!((duty.default_value - 0.3).abs() < 1e-9);
+        assert!((duty.evaluate_at_sample(8 * 24_000) - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compiles_echo_time_in_set_block_deck_and_bus() {
+        let src = r#"
+            set { sample_rate = 48000 initial_bpm = 120.0 echo_time = 0.5b }
+            track t1 "a.flac" { bpm = 120.0 }
+            timeline {
+                play t1 on deck A at 0b { duration = 32b }
+                set deck[A].echo.time = 0.25 at 8b
+                set bus[echo].time = 1.0 at 16b
+            }
+        "#;
+        let ast = parse_script(src).unwrap();
+        let mix = compile_script(&ast, &HashMap::new()).unwrap();
+        assert!((mix.default_echo_beats - 0.5).abs() < 1e-6);
+
+        let deck_echo = mix
+            .automations
+            .iter()
+            .find(|a| {
+                matches!(
+                    &a.target,
+                    ParamTarget::DeckInsertFx { deck, fx_id, param }
+                        if deck == "A" && fx_id == "echo" && param == "time"
+                )
+            })
+            .unwrap();
+        assert!((deck_echo.default_value - 0.5).abs() < 1e-6);
+        assert!((deck_echo.evaluate_at_sample(0) - 0.5).abs() < 1e-6);
+        assert!((deck_echo.evaluate_at_sample(8 * 24_000) - 0.25).abs() < 1e-6);
     }
 
     #[test]

@@ -280,16 +280,17 @@ impl BeatRepeatRoll {
 
     pub fn set_params(&mut self, active: bool, slice_beats: f64, bpm: f64) {
         self.slice_beats = slice_beats.clamp(0.0625, 4.0);
+        let max_cap = self.sample_rate as usize * 4;
         let target_len = ((self.slice_beats * 60.0 / bpm.max(20.0)) * self.sample_rate as f64)
             .round() as usize;
-        let target_len = target_len.clamp(64, self.sample_rate as usize * 4);
+        let target_len = target_len.clamp(64, max_cap);
 
         if active && !self.active {
             self.buf_l.clear();
             self.buf_r.clear();
-            self.captured_len = target_len;
             self.read_idx = 0;
         }
+        self.captured_len = target_len;
         self.active = active;
     }
 
@@ -297,14 +298,18 @@ impl BeatRepeatRoll {
         if !self.active {
             return;
         }
+        let max_cap = self.sample_rate as usize * 4;
         for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
-            if self.buf_l.len() < self.captured_len {
+            // Keep capturing up to max_cap on first pass so slice_beats can both shrink and grow mid-roll
+            if self.buf_l.len() < self.captured_len && self.buf_l.len() < max_cap {
                 self.buf_l.push(*l);
                 self.buf_r.push(*r);
             } else if !self.buf_l.is_empty() {
-                *l = self.buf_l[self.read_idx];
-                *r = self.buf_r[self.read_idx];
-                self.read_idx = (self.read_idx + 1) % self.buf_l.len();
+                let loop_len = self.captured_len.min(self.buf_l.len()).max(1);
+                let idx = self.read_idx % loop_len;
+                *l = self.buf_l[idx];
+                *r = self.buf_r[idx];
+                self.read_idx = (idx + 1) % loop_len;
             }
         }
     }

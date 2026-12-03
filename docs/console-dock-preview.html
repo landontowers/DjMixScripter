@@ -1,0 +1,1105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DjMixScripter — Console Dock v1.1 (Redesigned UI Preview)</title>
+  <style>
+    :root {
+      --bg-canvas: #09090b;
+      --bg-lane-alt: #0d0d10;
+      --bg-panel: #121215;
+      --bg-chrome: #18181b;
+      --bg-elevated: #1e1e24;
+      --bg-control: #27272a;
+      --bg-control-hover: #323238;
+      --border-faint: #1b1b20;
+      --border-subtle: #27272a;
+      --border-strong: #3f3f46;
+      --text-primary: #f4f4f5;
+      --text-secondary: #a1a1aa;
+      --text-muted: #71717a;
+      --accent-primary: #2563eb;
+      --accent-bright: #38bdf8;
+      --accent-playhead: #ef4444;
+      --accent-loop: #f59e0b;
+      --accent-loop-fill: rgba(245, 158, 11, 0.24);
+      --accent-solo-bg: #422006;
+      --accent-solo-fg: #fde047;
+      --accent-success: #34d399;
+      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+
+    button, input, select {
+      font-family: inherit;
+      font-size: 12px;
+      color: var(--text-primary);
+    }
+
+    /* 1. Top 40px Clutter-Free Transport Bar */
+    .topbar {
+      height: 40px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 10px;
+      background: var(--bg-chrome);
+      border-bottom: 1px solid var(--border-subtle);
+      position: relative;
+      z-index: 30;
+    }
+
+    .cluster {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .divider {
+      width: 1px;
+      height: 18px;
+      background: var(--border-subtle);
+      margin: 0 3px;
+    }
+
+    .btn {
+      height: 26px;
+      padding: 0 9px;
+      background: var(--bg-control);
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      white-space: nowrap;
+      transition: background 80ms linear, border-color 80ms linear;
+    }
+    .btn:hover { background: var(--bg-control-hover); }
+    .btn.primary { background: var(--accent-primary); border-color: #3b82f6; font-weight: 500; }
+    .btn.play-fixed { min-width: 84px; }
+    .btn.icon-sq { width: 28px; padding: 0; }
+    .btn.active-toggle {
+      background: rgba(37, 99, 235, 0.22);
+      border-color: var(--accent-bright);
+      color: #e0f2fe;
+    }
+    .btn.amber {
+      background: rgba(245, 158, 11, 0.18);
+      border-color: var(--accent-loop);
+      color: #fde68a;
+    }
+
+    .project-pill {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      padding: 3px 8px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 4px;
+    }
+
+    /* Master LCD Bezel */
+    .lcd {
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      overflow: hidden;
+    }
+    .lcd-cell {
+      padding: 0 9px;
+      border-right: 1px solid var(--border-subtle);
+      display: inline-flex;
+      align-items: center;
+      height: 100%;
+    }
+    .lcd-cell:last-child { border-right: none; }
+    .lcd-cell.bpm { color: var(--accent-bright); font-weight: 600; }
+
+    /* Anchored Popovers (Export & Settings) */
+    .popover {
+      position: absolute;
+      top: 38px;
+      right: 10px;
+      width: 276px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 10px 12px;
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 50;
+    }
+    .popover.open { display: flex; }
+
+    /* 2. Main Workspace */
+    .workspace {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    /* Left Console Dock (240px / 36px collapsible) */
+    .dock {
+      width: 240px;
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      transition: width 120ms ease-out;
+    }
+    .dock.collapsed { width: 36px; overflow: hidden; }
+    .dock.collapsed .dock-body { display: none; }
+
+    .dock-top {
+      height: 26px;
+      padding: 0 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-chrome);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+    }
+
+    .dock-body {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .section {
+      padding: 10px 11px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .sec-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 5px;
+    }
+
+    .badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+    }
+    .badge.key { color: #34d399; border-color: rgba(52, 211, 153, 0.35); }
+
+    .seg-group {
+      display: flex;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 4px;
+      padding: 1px;
+      gap: 1px;
+    }
+    .seg {
+      flex: 1;
+      height: 22px;
+      padding: 0 7px;
+      background: transparent;
+      border: none;
+      border-radius: 3px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+    .seg.active {
+      background: var(--bg-control);
+      color: var(--text-primary);
+      font-weight: 500;
+    }
+
+    .input {
+      height: 24px;
+      padding: 0 7px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+    }
+    .input.mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      width: 62px;
+    }
+
+    .clip-card {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 4px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-height: 158px;
+    }
+
+    .clip-name {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent-bright);
+    }
+
+    /* Categorized 2-Col Automation Pill Matrix */
+    .cat-lbl {
+      font-size: 9px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+    .pill-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+    }
+    .param-pill {
+      height: 23px;
+      padding: 0 7px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 4px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 5px;
+    }
+    .param-pill.has-pts {
+      background: #17171d;
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+    .param-pill.selected {
+      background: rgba(37, 99, 235, 0.22);
+      border-color: var(--accent-bright);
+      color: #ffffff;
+    }
+    .param-left { display: flex; align-items: center; gap: 5px; overflow: hidden; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+    .dot.hollow { background: transparent !important; border: 1.5px solid var(--c); }
+    .pt-count { font-family: var(--font-mono); font-size: 9px; color: var(--text-muted); }
+
+    .kf-inspector {
+      margin-top: 4px;
+      padding: 6px 8px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    /* 3. Arrangement Area (104px Gutter + Canvas Strips) */
+    .arrange {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-canvas);
+    }
+
+    .strip-row {
+      display: flex;
+      flex-shrink: 0;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .gutter-cell {
+      width: 104px;
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border-subtle);
+      padding: 0 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-muted);
+    }
+
+    /* 26px Sticky Bar/Beat Ruler with [In..Out] Bracket */
+    .ruler-track {
+      height: 26px;
+      flex: 1;
+      background: var(--bg-chrome);
+      display: grid;
+      grid-template-columns: repeat(8, 1fr);
+      position: relative;
+      cursor: ew-resize;
+    }
+    .ruler-bar {
+      border-left: 1px solid var(--border-strong);
+      padding: 6px 0 0 5px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-secondary);
+    }
+    .inout-bracket {
+      position: absolute;
+      top: 0;
+      height: 5px;
+      left: 36%;
+      width: 26%;
+      background: var(--accent-loop);
+    }
+    .inout-label {
+      position: absolute;
+      top: 6px;
+      left: 36.4%;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      color: #fde68a;
+    }
+
+    /* 22px Master Tempo Curve Strip */
+    .tempo-track {
+      height: 22px;
+      flex: 1;
+      background: #101014;
+      position: relative;
+    }
+
+    /* Deck Rows (104px Header + Full-Height Waveform Lane) */
+    .decks-scroll {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      position: relative;
+    }
+
+    .deck-row {
+      flex: 1;
+      min-height: 150px;
+      display: flex;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .deck-header {
+      width: 104px;
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border-subtle);
+      padding: 8px 10px 8px 8px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      position: relative;
+    }
+    .deck-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .deck-remove {
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      padding: 0 2px;
+    }
+    .deck-btns {
+      display: flex;
+      gap: 4px;
+    }
+    .mini-btn {
+      height: 22px;
+      min-width: 24px;
+      padding: 0 5px;
+      background: var(--bg-control);
+      border: 1px solid var(--border-strong);
+      border-radius: 3px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .mini-btn.solo-on {
+      background: var(--accent-solo-bg);
+      border-color: #eab308;
+      color: var(--accent-solo-fg);
+    }
+    .meter {
+      position: absolute;
+      right: 2px;
+      top: 6px;
+      bottom: 6px;
+      width: 4px;
+      background: var(--bg-canvas);
+      border-radius: 2px;
+      overflow: hidden;
+      display: flex;
+      align-items: flex-end;
+    }
+    .meter-fill {
+      width: 100%;
+      background: linear-gradient(to top, #10b981 0%, #34d399 75%, #f59e0b 95%);
+    }
+
+    /* Full-Height Waveform Lane (4px top/bottom pad, no 18px dead space!) */
+    .lane-canvas {
+      flex: 1;
+      position: relative;
+      background-color: var(--bg-canvas);
+      background-image: repeating-linear-gradient(
+        to right,
+        transparent 0,
+        transparent calc(12.5% - 1px),
+        var(--border-faint) calc(12.5% - 1px),
+        var(--border-faint) 12.5%
+      );
+    }
+
+    .neutral-line {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 8px;
+      border-top: 1px dashed rgba(255, 255, 255, 0.12);
+      pointer-events: none;
+      z-index: 2;
+    }
+
+    .clip {
+      position: absolute;
+      top: 4px;
+      bottom: 4px;
+      background: rgba(37, 99, 235, 0.14);
+      border: 1px solid #3b82f6;
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .clip.selected {
+      background: rgba(56, 189, 248, 0.2);
+      border: 2px solid var(--accent-bright);
+    }
+    .clip-pill {
+      position: absolute;
+      top: 5px;
+      left: 6px;
+      padding: 1px 6px;
+      background: rgba(9, 9, 11, 0.78);
+      border-radius: 3px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-primary);
+      z-index: 4;
+    }
+
+    .waveform {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      gap: 1px;
+      padding: 0 2px;
+    }
+    .bar {
+      flex: 1;
+      background: rgba(96, 165, 250, 0.44);
+      position: relative;
+    }
+    .bar::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 27%;
+      bottom: 27%;
+      background: #93c5fd;
+    }
+
+    .ticks {
+      position: absolute;
+      inset: 0;
+      background-image: repeating-linear-gradient(
+        to right,
+        rgba(255, 255, 255, 0.16) 0 1px,
+        transparent 1px 24px
+      );
+      mask-image: linear-gradient(
+        to bottom,
+        black 0 5px,
+        transparent 5px calc(100% - 5px),
+        black calc(100% - 5px) 100%
+      );
+      pointer-events: none;
+    }
+
+    .loop-overlay {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 38%;
+      width: 22%;
+      background: var(--accent-loop-fill);
+      border-left: 2px solid var(--accent-loop);
+      border-right: 2px solid var(--accent-loop);
+      z-index: 4;
+      display: flex;
+      align-items: flex-end;
+      padding: 4px 6px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: #fde68a;
+    }
+
+    .auto-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 5;
+    }
+
+    .drag-tooltip {
+      position: absolute;
+      left: 42%;
+      top: 14px;
+      transform: translateX(-50%);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      border-radius: 3px;
+      padding: 2px 6px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: #fde68a;
+      z-index: 7;
+    }
+
+    /* Playhead spanning Ruler + Tempo + Lanes */
+    .playhead-line {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: calc(104px + (100% - 104px) * 0.44);
+      width: 1.5px;
+      background: var(--accent-playhead);
+      z-index: 20;
+      pointer-events: none;
+    }
+
+    /* 4. Bottom 32px Overview Minimap + Logarithmic Zoom Bar */
+    .minimap-bar {
+      height: 32px;
+      flex-shrink: 0;
+      display: flex;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .minimap-trench {
+      flex: 1;
+      margin: 4px 10px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 3px;
+      position: relative;
+      cursor: pointer;
+    }
+    .mm-clip-a {
+      position: absolute;
+      top: 3px;
+      height: 7px;
+      left: 4%;
+      width: 48%;
+      background: rgba(56, 189, 248, 0.55);
+      border-radius: 1px;
+    }
+    .mm-clip-b {
+      position: absolute;
+      bottom: 3px;
+      height: 7px;
+      left: 38%;
+      width: 52%;
+      background: rgba(59, 130, 246, 0.45);
+      border-radius: 1px;
+    }
+    .mm-lens {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 16%;
+      width: 34%;
+      background: rgba(255, 255, 255, 0.07);
+      border: 1px solid var(--accent-bright);
+      border-radius: 2px;
+      cursor: grab;
+    }
+    .mm-playhead {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 31%;
+      width: 1px;
+      background: var(--accent-playhead);
+    }
+
+    .zoom-pod {
+      width: 236px;
+      padding: 0 10px;
+      border-left: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    .zoom-pod input[type="range"] {
+      flex: 1;
+      accent-color: #3b82f6;
+    }
+
+    /* 5. 24px Status & Telemetry Footer */
+    .footer {
+      height: 24px;
+      flex-shrink: 0;
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--bg-chrome);
+      border-top: 1px solid var(--border-subtle);
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    .telemetry {
+      display: flex;
+      gap: 14px;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <!-- 1. Clutter-Free 40px Top Transport Bar -->
+    <header class="topbar">
+      <div class="cluster">
+        <button class="btn">New</button>
+        <button class="btn">Open</button>
+        <span class="project-pill" title="/home/user/mixes/summer_set.mix">summer_set.mix</span>
+        <div class="divider"></div>
+        <button class="btn icon-sq" title="Undo (Ctrl+Z)">&#8630;</button>
+        <button class="btn icon-sq" title="Redo (Ctrl+Shift+Z)">&#8631;</button>
+      </div>
+
+      <!-- SVG Transport + Master LCD -->
+      <div class="cluster">
+        <button class="btn icon-sq" title="Skip to Mix Start (Home)">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M2 3h2v10H2V3zm3.5 5L14 3v10L5.5 8z"/></svg>
+        </button>
+        <button class="btn icon-sq" title="Prev Song Boundary ([)">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M1 8l7-5v10L1 8zm7 0l7-5v10L8 8z"/></svg>
+        </button>
+        <button class="btn primary play-fixed" title="Play / Pause (Space)">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M4 2.5l10 5.5-10 5.5V2.5z"/></svg>
+          Play
+        </button>
+        <button class="btn icon-sq" title="Stop (Shift+Space)">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><rect x="3" y="3" width="10" height="10" rx="1"/></svg>
+        </button>
+        <button class="btn icon-sq" title="Next Song Boundary (])">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M15 8L8 13V3l7 5zM8 8L1 13V3l7 5z"/></svg>
+        </button>
+        <button class="btn icon-sq" title="Skip to Mix End (End)">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M12 3h2v10h-2V3zM2 13V3l8.5 5L2 13z"/></svg>
+        </button>
+
+        <div class="lcd">
+          <span class="lcd-cell">01:14.82</span>
+          <span class="lcd-cell">Bar 17.2</span>
+          <span class="lcd-cell bpm">126.4 BPM &#8599;</span>
+        </div>
+      </div>
+
+      <!-- Session Toggles + Settings & Export Popover Triggers -->
+      <div class="cluster">
+        <button class="btn" title="Metronome Click Track">Click</button>
+        <button class="btn active-toggle" title="Loop In-Out Range (L)">Loop</button>
+        <button class="btn" title="Follow Playhead (F — auto-off on scroll)">Follow</button>
+        <div class="divider"></div>
+        <button class="btn icon-sq" id="btn-settings" title="Mix Settings & Cache">&#9881;</button>
+        <button class="btn primary" id="btn-export" title="Export Mix or Range (Ctrl+E)">Export&hellip;</button>
+      </div>
+
+      <!-- Settings Popover (Replaces permanent Clear Cache header button) -->
+      <div class="popover" id="pop-settings" style="right: 88px; width: 240px;">
+        <div class="sec-title"><span>Project &amp; Cache</span></div>
+        <div class="row"><span>Sample Rate</span><span class="badge">48.0 kHz</span></div>
+        <div class="row"><span>Target Loudness</span><span class="badge">-14.0 LUFS</span></div>
+        <button class="btn" style="width: 100%">Clear Track Analysis Cache (12)</button>
+      </div>
+
+      <!-- Export Popover (Replaces permanent text box + 2 export buttons) -->
+      <div class="popover" id="pop-export">
+        <div class="sec-title"><span>Render &amp; Export</span><span>24-bit FLAC</span></div>
+        <div class="row">
+          <span style="color: var(--text-secondary)">Bundle</span>
+          <input class="input" style="width: 170px" type="text" value="summer_set_v1" />
+        </div>
+        <div class="seg-group">
+          <button class="seg active">Full Mix</button>
+          <button class="seg">In–Out (Bar 7–11)</button>
+        </div>
+        <label class="row" style="justify-content: flex-start; gap: 6px; color: var(--text-secondary)">
+          <input type="checkbox" checked /> Include .cue + Tracklist JSON/TXT
+        </label>
+        <button class="btn primary" style="width: 100%">Start Export</button>
+      </div>
+    </header>
+
+    <!-- 2. Main Workspace -->
+    <div class="workspace">
+      <!-- Collapsible 240px Left Console Dock -->
+      <aside class="dock" id="dock">
+        <div class="dock-top">
+          <span>Inspector</span>
+          <button class="deck-remove" id="btn-collapse" title="Collapse Dock (B)">&laquo;</button>
+        </div>
+
+        <div class="dock-body">
+          <!-- Fixed-Slot Selected Clip & Loop Region Card -->
+          <div class="section">
+            <div class="sec-title">
+              <span>Selected Clip</span>
+              <div>
+                <span class="badge key">8A</span>
+                <span class="badge">-13.9 LUFS</span>
+              </div>
+            </div>
+            <div class="clip-card">
+              <div class="clip-name">midnight_groove.flac</div>
+              <div class="row">
+                <span style="color: var(--text-secondary)">Deck</span>
+                <div class="seg-group" style="width: 110px">
+                  <button class="seg active">A</button>
+                  <button class="seg">B</button>
+                </div>
+              </div>
+              <div class="row">
+                <span style="color: var(--text-secondary)">Native BPM</span>
+                <input class="input mono" type="number" value="124.0" step="0.5" />
+              </div>
+              <div class="row">
+                <button class="btn" style="flex: 1">Split (S)</button>
+                <button class="btn amber" style="flex: 1">Loop Reg (R)</button>
+              </div>
+              <div class="row">
+                <div class="seg-group" style="flex: 1">
+                  <button class="seg">&times;2</button>
+                  <button class="seg active">&times;4</button>
+                  <button class="seg">&times;8</button>
+                </div>
+                <button class="btn primary">Apply</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tempo Mode Segmented Switch -->
+          <div class="section">
+            <div class="sec-title"><span>Mix Tempo Mode</span></div>
+            <div class="seg-group">
+              <button class="seg active">Auto Crossfade</button>
+              <button class="seg">Manual Lock</button>
+            </div>
+          </div>
+
+          <!-- Categorized Automation Matrix + Selected Keyframe Inspector -->
+          <div class="section" style="border-bottom: none">
+            <div class="sec-title">
+              <span>Automation</span>
+              <span class="badge" style="cursor: pointer">All Active (3)</span>
+            </div>
+
+            <div class="cat-lbl">Core</div>
+            <div class="pill-grid">
+              <button class="param-pill has-pts">
+                <span class="param-left"><span class="dot" style="background:#f8fafc"></span>Tempo</span>
+                <span class="pt-count">2</span>
+              </button>
+              <button class="param-pill has-pts selected">
+                <span class="param-left"><span class="dot" style="background:#f59e0b"></span>Fader</span>
+                <span class="pt-count">2</span>
+              </button>
+              <button class="param-pill">
+                <span class="param-left"><span class="dot hollow" style="--c:#06b6d4"></span>Pan</span>
+              </button>
+            </div>
+
+            <div class="cat-lbl">3-Band Isolator EQ</div>
+            <div class="pill-grid">
+              <button class="param-pill has-pts">
+                <span class="param-left"><span class="dot" style="background:#10b981"></span>EQ Low</span>
+                <span class="pt-count">2</span>
+              </button>
+              <button class="param-pill">
+                <span class="param-left"><span class="dot hollow" style="--c:#14b8a6"></span>EQ Mid</span>
+              </button>
+              <button class="param-pill">
+                <span class="param-left"><span class="dot hollow" style="--c:#38bdf8"></span>EQ High</span>
+              </button>
+            </div>
+
+            <div class="cat-lbl">Filter &amp; FX</div>
+            <div class="pill-grid">
+              <button class="param-pill">
+                <span class="param-left"><span class="dot hollow" style="--c:#a855f7"></span>Cutoff</span>
+              </button>
+              <button class="param-pill">
+                <span class="param-left"><span class="dot hollow" style="--c:#d946ef"></span>Color</span>
+              </button>
+              <button class="param-pill">
+                <span class="param-left"><span class="dot hollow" style="--c:#ec4899"></span>Echo</span>
+              </button>
+              <button class="param-pill">
+                <span class="param-left"><span class="dot hollow" style="--c:#f43f5e"></span>Reverb</span>
+              </button>
+            </div>
+
+            <!-- Selected Keyframe Numeric Inspector -->
+            <div class="kf-inspector">
+              <div class="row">
+                <span style="color: #fbbf24">Fader Pt #1</span>
+                <span style="color: var(--text-muted)">Def: 100%</span>
+              </div>
+              <div class="row">
+                <span>32.00b</span>
+                <span>100% &rarr; S-Curve</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- 3. Arrangement View (104px Deck Headers + Ruler + Tempo Strip + Full-Height Lanes) -->
+      <main class="arrange" style="position: relative">
+        <div class="playhead-line"></div>
+
+        <!-- Sticky 26px Ruler -->
+        <div class="strip-row">
+          <div class="gutter-cell"><span>BAR.BEAT</span></div>
+          <div class="ruler-track">
+            <div class="inout-bracket"></div>
+            <div class="inout-label">In 24.0b &ndash; Out 40.0b</div>
+            <div class="ruler-bar">bar 1</div>
+            <div class="ruler-bar">bar 3</div>
+            <div class="ruler-bar">bar 5</div>
+            <div class="ruler-bar">bar 7</div>
+            <div class="ruler-bar">bar 9</div>
+            <div class="ruler-bar">bar 11</div>
+            <div class="ruler-bar">bar 13</div>
+            <div class="ruler-bar">bar 15</div>
+          </div>
+        </div>
+
+        <!-- Pinned 22px Master Tempo Curve Strip -->
+        <div class="strip-row">
+          <div class="gutter-cell"><span>BPM</span><span style="color:var(--accent-bright)">Auto</span></div>
+          <div class="tempo-track">
+            <svg width="100%" height="22" viewBox="0 0 1000 22" preserveAspectRatio="none">
+              <polyline fill="none" stroke="#f8fafc" stroke-width="1.5" points="0,16 380,16 580,5 1000,5" />
+            </svg>
+          </div>
+        </div>
+
+        <!-- Deck Rows -->
+        <div class="decks-scroll">
+          <!-- Deck A -->
+          <div class="deck-row">
+            <div class="deck-header">
+              <div class="deck-title-row">
+                <span>Deck A</span>
+                <button class="deck-remove" title="Remove Deck">&times;</button>
+              </div>
+              <div class="deck-btns">
+                <button class="mini-btn" title="Solo Deck A (1)">S</button>
+                <button class="mini-btn" title="Mute Deck A">M</button>
+                <button class="mini-btn" title="Import FLAC onto Deck A">+</button>
+              </div>
+              <div class="meter"><div class="meter-fill" style="height: 74%"></div></div>
+            </div>
+
+            <div class="lane-canvas">
+              <div class="neutral-line" title="Neutral Fader Default (100%)"></div>
+              <div class="clip selected" style="left: 2%; width: 58%">
+                <span class="clip-pill">midnight_groove &bull; 124.0 BPM (+1.9%)</span>
+                <div class="waveform" id="wf-a"></div>
+                <div class="ticks"></div>
+                <div class="loop-overlay">Loop 4.00b &times;4</div>
+              </div>
+              <div class="drag-tooltip">100% @ 32.00b</div>
+              <svg class="auto-svg" viewBox="0 0 1000 160" preserveAspectRatio="none">
+                <line x1="0" y1="12" x2="420" y2="12" stroke="rgba(245,158,11,0.45)" stroke-dasharray="4 4" stroke-width="1.5" />
+                <polyline fill="none" stroke="#f59e0b" stroke-width="2" points="420,12 600,148 1000,148" />
+                <!-- Selected keyframe outer white ring -->
+                <circle cx="420" cy="12" r="7" fill="none" stroke="#ffffff" stroke-width="1.5" />
+                <circle cx="420" cy="12" r="4.5" fill="#fbbf24" stroke="#09090b" />
+                <circle cx="600" cy="148" r="4.5" fill="#fbbf24" stroke="#09090b" />
+              </svg>
+            </div>
+          </div>
+
+          <!-- Deck B -->
+          <div class="deck-row">
+            <div class="deck-header">
+              <div class="deck-title-row">
+                <span>Deck B</span>
+                <button class="deck-remove" title="Remove Deck">&times;</button>
+              </div>
+              <div class="deck-btns">
+                <button class="mini-btn" title="Solo Deck B (2)">S</button>
+                <button class="mini-btn" title="Mute Deck B">M</button>
+                <button class="mini-btn" title="Import FLAC onto Deck B">+</button>
+              </div>
+              <div class="meter"><div class="meter-fill" style="height: 52%"></div></div>
+            </div>
+
+            <div class="lane-canvas">
+              <div class="clip" style="left: 39%; width: 56%">
+                <span class="clip-pill">horizon_pulse &bull; 128.0 BPM (-1.2%)</span>
+                <div class="waveform" id="wf-b"></div>
+                <div class="ticks"></div>
+              </div>
+              <svg class="auto-svg" viewBox="0 0 1000 160" preserveAspectRatio="none">
+                <line x1="0" y1="12" x2="390" y2="12" stroke="rgba(16,185,129,0.4)" stroke-dasharray="4 4" stroke-width="1.5" />
+                <polyline fill="none" stroke="#10b981" stroke-width="2" points="390,146 580,12 1000,12" />
+                <circle cx="390" cy="146" r="4.5" fill="#34d399" stroke="#09090b" />
+                <circle cx="580" cy="12" r="4.5" fill="#34d399" stroke="#09090b" />
+              </svg>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. Bottom 32px Overview Minimap + Logarithmic Zoom Pod -->
+        <div class="minimap-bar">
+          <div class="gutter-cell" style="border-top: none">
+            <button class="mini-btn" style="width: 100%">+ Add Deck</button>
+          </div>
+          <div class="minimap-trench" title="Overview Minimap — Drag lens to pan past playhead">
+            <div class="mm-clip-a"></div>
+            <div class="mm-clip-b"></div>
+            <div class="mm-playhead"></div>
+            <div class="mm-lens"></div>
+          </div>
+          <div class="zoom-pod">
+            <span>Zoom</span>
+            <input type="range" min="0" max="100" value="62" title="Logarithmic Zoom (1b – Full Mix)" />
+            <button class="mini-btn">Fit</button>
+            <span>32.0b</span>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- 5. 24px Status & Telemetry Footer -->
+    <footer class="footer">
+      <span>Loaded cached beatmarkers for 2 tracks &mdash; Click keyframe to inspect, Right-Click/Del to remove</span>
+      <div class="telemetry">
+        <span>Hover: Bar 9.1 (32.00b)</span>
+        <span>Snap: 0.25b (Alt = Free)</span>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    function fillWaveform(id, seed) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      for (let i = 0; i < 150; i++) {
+        const h = 22 + Math.round(Math.abs(Math.sin(i * 0.35 + seed) * Math.cos(i * 0.12)) * 72);
+        const bar = document.createElement('div');
+        bar.className = 'bar';
+        bar.style.height = `${h}%`;
+        el.appendChild(bar);
+      }
+    }
+    fillWaveform('wf-a', 1.1);
+    fillWaveform('wf-b', 2.7);
+
+    // Interactive Popover & Dock Collapse Toggles for Preview
+    const popExport = document.getElementById('pop-export');
+    const popSettings = document.getElementById('pop-settings');
+    document.getElementById('btn-export').onclick = () => {
+      popSettings.classList.remove('open');
+      popExport.classList.toggle('open');
+    };
+    document.getElementById('btn-settings').onclick = () => {
+      popExport.classList.remove('open');
+      popSettings.classList.toggle('open');
+    };
+    document.getElementById('btn-collapse').onclick = () => {
+      document.getElementById('dock').classList.toggle('collapsed');
+    };
+  </script>
+</body>
+</html>

@@ -138,8 +138,16 @@ impl AllpassFilter {
     }
 }
 
-/// Algorithmic Freeverb-style stereo reverb (`f64`) for send buses.
+/// Algorithmic DJ hall/plate stereo reverb (`f64`) with pre-delay and input low-cut for send buses.
 pub struct StereoReverb {
+    predelay_l: Vec<f64>,
+    predelay_r: Vec<f64>,
+    predelay_idx: usize,
+    hp_coeff: f64,
+    hp_in_l: f64,
+    hp_out_l: f64,
+    hp_in_r: f64,
+    hp_out_r: f64,
     combs_l: Vec<CombFilter>,
     combs_r: Vec<CombFilter>,
     allpasses_l: Vec<AllpassFilter>,
@@ -150,10 +158,16 @@ pub struct StereoReverb {
 
 impl StereoReverb {
     pub fn new(sample_rate: u32) -> Self {
-        let scale = sample_rate as f64 / 44_100.0;
+        let sr = sample_rate.max(8_000) as f64;
+        let scale = sr / 44_100.0;
         let comb_tunings = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
         let allpass_tunings = [556, 441, 341, 225];
-        let stereo_spread = 23;
+        let stereo_spread = 29;
+
+        // ~22 ms pre-delay keeps drum/vocal transients clear ahead of the lush tail
+        let predelay_len = ((0.022 * sr).round() as usize).max(1);
+        // ~150 Hz 1-pole high-pass prevents sub-bass muddiness in the reverb tank
+        let hp_coeff = (-2.0 * std::f64::consts::PI * 150.0 / sr).exp();
 
         let combs_l = comb_tunings
             .iter()
@@ -173,12 +187,20 @@ impl StereoReverb {
             .collect();
 
         Self {
+            predelay_l: vec![0.0; predelay_len],
+            predelay_r: vec![0.0; predelay_len],
+            predelay_idx: 0,
+            hp_coeff,
+            hp_in_l: 0.0,
+            hp_out_l: 0.0,
+            hp_in_r: 0.0,
+            hp_out_r: 0.0,
             combs_l,
             combs_r,
             allpasses_l,
             allpasses_r,
-            room_size: 0.78,
-            damping: 0.4,
+            room_size: 0.89,
+            damping: 0.24,
         }
     }
 
@@ -188,17 +210,39 @@ impl StereoReverb {
     }
 
     pub fn process_wet(&mut self, block: &mut StereoBlock) {
-        let input_gain = 0.015;
+        let input_gain = 0.055;
+        let wet_gain = 1.65;
+        let pd_len = self.predelay_l.len();
+
         for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
-            let mono = (*l + *r) * input_gain;
+            // 150 Hz high-pass on send input
+            let hpf_l = self.hp_coeff * (self.hp_out_l + *l - self.hp_in_l);
+            self.hp_in_l = *l;
+            self.hp_out_l = hpf_l;
+
+            let hpf_r = self.hp_coeff * (self.hp_out_r + *r - self.hp_in_r);
+            self.hp_in_r = *r;
+            self.hp_out_r = hpf_r;
+
+            // Stereo pre-delay
+            let delayed_l = self.predelay_l[self.predelay_idx];
+            let delayed_r = self.predelay_r[self.predelay_idx];
+            self.predelay_l[self.predelay_idx] = hpf_l;
+            self.predelay_r[self.predelay_idx] = hpf_r;
+            self.predelay_idx = (self.predelay_idx + 1) % pd_len;
+
+            // Stereo cross-feed preserves spatial width while diffusing across both channels
+            let drive_l = (delayed_l * 0.75 + delayed_r * 0.25) * input_gain;
+            let drive_r = (delayed_r * 0.75 + delayed_l * 0.25) * input_gain;
+
             let mut out_l = 0.0;
             let mut out_r = 0.0;
 
             for c in &mut self.combs_l {
-                out_l += c.process(mono, self.room_size, self.damping);
+                out_l += c.process(drive_l, self.room_size, self.damping);
             }
             for c in &mut self.combs_r {
-                out_r += c.process(mono, self.room_size, self.damping);
+                out_r += c.process(drive_r, self.room_size, self.damping);
             }
             for ap in &mut self.allpasses_l {
                 out_l = ap.process(out_l);
@@ -207,12 +251,19 @@ impl StereoReverb {
                 out_r = ap.process(out_r);
             }
 
-            *l = out_l;
-            *r = out_r;
+            *l = out_l * wet_gain;
+            *r = out_r * wet_gain;
         }
     }
 
     pub fn reset(&mut self) {
+        self.predelay_l.fill(0.0);
+        self.predelay_r.fill(0.0);
+        self.predelay_idx = 0;
+        self.hp_in_l = 0.0;
+        self.hp_out_l = 0.0;
+        self.hp_in_r = 0.0;
+        self.hp_out_r = 0.0;
         for c in &mut self.combs_l {
             c.reset();
         }
@@ -260,12 +311,12 @@ mod tests {
         block.right[0] = 1.0;
         rev.process_wet(&mut block);
         let mut rev_energy = 0.0;
-        for _ in 0..4 {
+        for _ in 0..8 {
             block.clear();
             rev.process_wet(&mut block);
             rev_energy += block.left.iter().map(|x| x * x).sum::<f64>();
         }
-        assert!(rev_energy > 0.001, "expected reverb tail, got {rev_energy}");
+        assert!(rev_energy > 0.02, "expected audible reverb tail, got {rev_energy}");
         rev.reset();
     }
 }

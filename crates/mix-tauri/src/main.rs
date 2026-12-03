@@ -21,6 +21,8 @@ struct RenderOptionsDto {
     block_size: usize,
     click_track: bool,
     solo_deck: Option<String>,
+    #[serde(default)]
+    muted_decks: Vec<String>,
 }
 
 impl From<RenderOptionsDto> for RenderOptions {
@@ -29,6 +31,7 @@ impl From<RenderOptionsDto> for RenderOptions {
             block_size: d.block_size,
             click_track: d.click_track,
             solo_deck: d.solo_deck,
+            muted_decks: d.muted_decks,
         }
     }
 }
@@ -93,10 +96,24 @@ struct BeatPositionDto {
     bpm: f64,
 }
 
+fn last_project_file() -> PathBuf {
+    default_cache_dir().join("last_project.txt")
+}
+
+fn save_last_project(path: &Path) {
+    let file = last_project_file();
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(file, path.to_string_lossy().as_bytes());
+}
+
 #[tauri::command]
 fn open_project(state: State<'_, AppState>, path: String) -> Result<ProjectSnapshot, String> {
     let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
-    eng.load_script(Path::new(&path)).map_err(|e| e.to_string())
+    let snap = eng.load_script(Path::new(&path)).map_err(|e| e.to_string())?;
+    save_last_project(Path::new(&path));
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -114,7 +131,126 @@ timeline {
 "#;
     std::fs::write(&path, starter).map_err(|e| e.to_string())?;
     let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
-    eng.load_script(Path::new(&path)).map_err(|e| e.to_string())
+    let snap = eng.load_script(Path::new(&path)).map_err(|e| e.to_string())?;
+    save_last_project(Path::new(&path));
+    Ok(snap)
+}
+
+#[tauri::command]
+fn open_last_project(state: State<'_, AppState>) -> Result<Option<ProjectSnapshot>, String> {
+    let Ok(raw) = std::fs::read_to_string(last_project_file()) else {
+        return Ok(None);
+    };
+    let path_str = raw.trim();
+    if path_str.is_empty() {
+        return Ok(None);
+    }
+    let path = Path::new(path_str);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    match eng.load_script(path) {
+        Ok(snap) => Ok(Some(snap)),
+        Err(_) => Ok(None),
+    }
+}
+
+#[tauri::command]
+fn set_echo_time(state: State<'_, AppState>, beats: f64) -> Result<ProjectSnapshot, String> {
+    let beats = beats.clamp(0.0625, 4.0);
+    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let snap = eng.snapshot().map_err(|e| e.to_string())?;
+    let text = snap.script_text;
+
+    let ast = mix_dsl::parse_script(&text).map_err(|e| e.to_string())?;
+    let mut patched = None;
+    for item in &ast.items {
+        if let mix_dsl::ast::TopItem::Set(assigns) = &item.node {
+            if let Some(et) = assigns.iter().find(|a| a.key == "echo_time") {
+                patched = Some(AstPatch::ReplaceSpan {
+                    byte_start: et.value.span.start,
+                    byte_end: et.value.span.end,
+                    replacement: format!("{beats:.4}b"),
+                });
+            } else {
+                patched = Some(AstPatch::ReplaceSpan {
+                    byte_start: item.span.end - 1,
+                    byte_end: item.span.end - 1,
+                    replacement: format!("  echo_time = {beats:.4}b\n"),
+                });
+            }
+            break;
+        }
+    }
+
+    let patch = patched.unwrap_or_else(|| AstPatch::ReplaceSpan {
+        byte_start: 0,
+        byte_end: 0,
+        replacement: format!("set {{\n  echo_time = {beats:.4}b\n}}\n\n"),
+    });
+    eng.apply_ast_patch(patch).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_fx_default(
+    state: State<'_, AppState>,
+    key: String,
+    value: f64,
+) -> Result<ProjectSnapshot, String> {
+    // (key, min, max, DSL suffix)
+    const KEYS: &[(&str, f64, f64, &str)] = &[
+        ("echo_time", 0.0625, 4.0, "b"),
+        ("echo_feedback", 0.0, 0.95, ""),
+        ("echo_damping", 0.0, 0.95, ""),
+        ("reverb_size", 0.1, 0.96, ""),
+        ("reverb_damping", 0.0, 0.95, ""),
+        ("gate_rate", 0.0625, 4.0, ""),
+        ("gate_duty", 0.1, 0.9, ""),
+        ("roll_beats", 0.0625, 4.0, ""),
+        ("crush_bits", 2.0, 24.0, ""),
+        ("crush_downsample", 1.0, 32.0, ""),
+        ("drive_amount", 1.0, 10.0, ""),
+        ("flanger_rate", 0.05, 5.0, ""),
+        ("flanger_feedback", -0.85, 0.85, ""),
+    ];
+    let &(_, lo, hi, suffix) = KEYS
+        .iter()
+        .find(|(k, ..)| *k == key.as_str())
+        .ok_or_else(|| format!("unknown effect setting '{key}'"))?;
+    let v = value.clamp(lo, hi);
+
+    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let snap = eng.snapshot().map_err(|e| e.to_string())?;
+    let text = snap.script_text;
+    let ast = mix_dsl::parse_script(&text).map_err(|e| e.to_string())?;
+
+    let rendered = format!("{v:.4}{suffix}");
+    let mut patched = None;
+    for item in &ast.items {
+        if let mix_dsl::ast::TopItem::Set(assigns) = &item.node {
+            if let Some(a) = assigns.iter().find(|a| a.key == key) {
+                patched = Some(AstPatch::ReplaceSpan {
+                    byte_start: a.value.span.start,
+                    byte_end: a.value.span.end,
+                    replacement: rendered.clone(),
+                });
+            } else {
+                patched = Some(AstPatch::ReplaceSpan {
+                    byte_start: item.span.end - 1,
+                    byte_end: item.span.end - 1,
+                    replacement: format!("  {key} = {rendered}\n"),
+                });
+            }
+            break;
+        }
+    }
+    let patch = patched.unwrap_or_else(|| AstPatch::ReplaceSpan {
+        byte_start: 0,
+        byte_end: 0,
+        replacement: format!("set {{\n  {key} = {rendered}\n}}\n\n"),
+    });
+    eng.apply_ast_patch(patch).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -162,7 +298,10 @@ async fn add_song_to_deck(
 ) -> Result<ProjectSnapshot, String> {
     let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
-        let analyzed = mix_analysis::analyze_flac_track("tmp".into(), Path::new(&flac_path))
+        let cache = mix_analysis::AnalysisCache::new(default_cache_dir())
+            .map_err(|e| e.to_string())?;
+        let analyzed = cache
+            .load_or_analyze("tmp".into(), Path::new(&flac_path))
             .map_err(|e| e.to_string())?;
         let mut eng = engine.lock().map_err(|e| e.to_string())?;
         let snap = eng.snapshot().map_err(|e| e.to_string())?;
@@ -272,7 +411,7 @@ fn move_song_placement(
     edits.push((
         origin.byte_start + on_pos,
         origin.byte_start + brace_pos,
-        format!("on deck {new_deck} at {:.2}b ", new_start_beat.max(0.0)),
+        format!("on deck {new_deck} at {:.4}b ", new_start_beat.max(0.0)),
     ));
 
     // Carry song-associated keyframes (fader, EQ, filters, FX, tempo) with the song
@@ -313,7 +452,7 @@ fn move_song_placement(
                         edits.push((
                             ko.byte_start,
                             ko.byte_end,
-                            format!("{val_part} at {new_b:.2}b"),
+                            format!("{val_part} at {new_b:.3}b"),
                         ));
                     }
                 }
@@ -540,10 +679,10 @@ fn trim_song_placement(
         mix_types::PitchMode::VinylWarp => "vinyl_warp",
     };
     let replacement = format!(
-        "play {track_id} on deck {deck} at {:.2}b {{\n    cue_in = {:.2}b\n    duration = {:.2}b\n    pitch_mode = {pitch_str}\n  }}",
+        "play {track_id} on deck {deck} at {:.4}b {{\n    cue_in = {:.4}b\n    duration = {:.4}b\n    pitch_mode = {pitch_str}\n  }}",
         new_start_beat.max(0.0),
         new_cue_in_beat.max(0.0),
-        new_duration_beats.max(1.0),
+        new_duration_beats.max(0.0625),
     );
 
     eng.apply_ast_patch(AstPatch::ReplaceSpan {
@@ -575,8 +714,8 @@ fn split_song_placement(
 
     let left_dur = split_beat - placement.set_start_beat;
     let right_dur = (placement.set_start_beat + placement.duration_beats) - split_beat;
-    if left_dur < 1.0 || right_dur < 1.0 {
-        return Err("split point must be at least 1 beat from both edges".into());
+    if left_dur < 0.0625 || right_dur < 0.0625 {
+        return Err("split point must be at least 0.0625 beats from both edges".into());
     }
 
     let deck = &placement.deck;
@@ -588,7 +727,7 @@ fn split_song_placement(
     let right_cue = placement.track_cue_in_beat + left_dur;
 
     let replacement = format!(
-        "play {track_id} on deck {deck} at {:.2}b {{\n    cue_in = {:.2}b\n    duration = {:.2}b\n    pitch_mode = {pitch_str}\n  }}\n  play {track_id} on deck {deck} at {:.2}b {{\n    cue_in = {:.2}b\n    duration = {:.2}b\n    pitch_mode = {pitch_str}\n  }}",
+        "play {track_id} on deck {deck} at {:.4}b {{\n    cue_in = {:.4}b\n    duration = {:.4}b\n    pitch_mode = {pitch_str}\n  }}\n  play {track_id} on deck {deck} at {:.4}b {{\n    cue_in = {:.4}b\n    duration = {:.4}b\n    pitch_mode = {pitch_str}\n  }}",
         placement.set_start_beat,
         placement.track_cue_in_beat,
         left_dur,
@@ -603,6 +742,125 @@ fn split_song_placement(
         replacement,
     })
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn loop_song_region(
+    state: State<'_, AppState>,
+    placement_id: u64,
+    loop_start_beat: f64,
+    loop_end_beat: f64,
+    loop_count: usize,
+) -> Result<ProjectSnapshot, String> {
+    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let snap = eng.snapshot().map_err(|e| e.to_string())?;
+    let placement = snap
+        .compiled
+        .placements
+        .iter()
+        .find(|p| p.id == placement_id)
+        .ok_or_else(|| format!("placement {placement_id} not found"))?;
+    let origin = placement
+        .origin
+        .as_ref()
+        .ok_or_else(|| "placement has no AST origin".to_string())?;
+
+    let p_start = placement.set_start_beat;
+    let p_end = placement.set_start_beat + placement.duration_beats;
+    let a = loop_start_beat.max(p_start);
+    let b = loop_end_beat.min(p_end);
+    let loop_dur = b - a;
+    if loop_dur < 0.0625 {
+        return Err("loop region must be at least 0.0625 beats".into());
+    }
+    let count = loop_count.clamp(2, 64);
+
+    let deck = &placement.deck;
+    let track_id = &placement.track_id;
+    let pitch_str = match placement.pitch_mode {
+        mix_types::PitchMode::KeyLock => "key_lock",
+        mix_types::PitchMode::VinylWarp => "vinyl_warp",
+    };
+
+    let format_play = |start: f64, cue: f64, dur: f64| {
+        format!(
+            "play {track_id} on deck {deck} at {start:.4}b {{\n    cue_in = {cue:.4}b\n    duration = {dur:.4}b\n    pitch_mode = {pitch_str}\n  }}"
+        )
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    let before_dur = a - p_start;
+    if before_dur >= 0.0625 {
+        parts.push(format_play(p_start, placement.track_cue_in_beat, before_dur));
+    }
+
+    let loop_cue = placement.track_cue_in_beat + before_dur;
+    for k in 0..count {
+        let copy_start = a + (k as f64) * loop_dur;
+        parts.push(format_play(copy_start, loop_cue, loop_dur));
+    }
+
+    let after_dur = p_end - b;
+    if after_dur >= 0.0625 {
+        let after_start = a + (count as f64) * loop_dur;
+        let after_cue = placement.track_cue_in_beat + (b - p_start);
+        parts.push(format_play(after_start, after_cue, after_dur));
+    }
+
+    let replacement = parts.join("\n  ");
+    eng.apply_ast_patch(AstPatch::ReplaceSpan {
+        byte_start: origin.byte_start,
+        byte_end: origin.byte_end,
+        replacement,
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_placement_pitch_mode(
+    state: State<'_, AppState>,
+    placement_id: u64,
+    pitch_mode: String,
+) -> Result<ProjectSnapshot, String> {
+    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let snap = eng.snapshot().map_err(|e| e.to_string())?;
+    let placement = snap
+        .compiled
+        .placements
+        .iter()
+        .find(|p| p.id == placement_id)
+        .ok_or_else(|| format!("placement {placement_id} not found"))?;
+    let origin = placement
+        .origin
+        .as_ref()
+        .ok_or_else(|| "placement has no AST origin".to_string())?;
+
+    let pitch_str = if pitch_mode == "VinylWarp" || pitch_mode == "vinyl_warp" {
+        "vinyl_warp"
+    } else {
+        "key_lock"
+    };
+    let deck = &placement.deck;
+    let track_id = &placement.track_id;
+    let replacement = format!(
+        "play {track_id} on deck {deck} at {:.4}b {{\n    cue_in = {:.4}b\n    duration = {:.4}b\n    pitch_mode = {pitch_str}\n  }}",
+        placement.set_start_beat.max(0.0),
+        placement.track_cue_in_beat.max(0.0),
+        placement.duration_beats.max(0.0625),
+    );
+
+    eng.apply_ast_patch(AstPatch::ReplaceSpan {
+        byte_start: origin.byte_start,
+        byte_end: origin.byte_end,
+        replacement,
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_analysis_cache(state: State<'_, AppState>) -> Result<usize, String> {
+    let eng = state.engine.lock().map_err(|e| e.to_string())?;
+    eng.clear_analysis_cache().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -801,14 +1059,20 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             open_project,
             new_project,
+            open_last_project,
             set_deck_count,
+            set_echo_time,
+            set_fx_default,
             add_song_to_deck,
             move_song_placement,
             remove_song_placement,
             trim_song_placement,
             split_song_placement,
+            loop_song_region,
+            set_placement_pitch_mode,
             set_track_bpm,
             set_tempo_mode,
+            clear_analysis_cache,
             update_script_text,
             apply_ast_patch,
             get_waveform_peaks,

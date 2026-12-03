@@ -1,0 +1,191 @@
+:root {
+  color-scheme: dark;
+  accent-color: #3b82f6;
+
+  /* Surface Elevation Ladder */
+  --bg-canvas: #09090b;
+  --bg-lane-alt: #0d0d10;
+  --bg-panel: #121215;
+  --bg-chrome: #18181b;
+  --bg-elevated: #1e1e24;
+  --bg-control: #27272a;
+  --bg-control-hover: #323238;
+  --bg-control-active: #3f3f46;
+
+  /* Borders & Hairlines */
+  --border-faint: #1b1b20;
+  --border-subtle: #27272a;
+  --border-strong: #3f3f46;
+  --border-focus: #38bdf8;
+
+  /* Text Hierarchy */
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --text-disabled: #52525b;
+
+  /* Semantic Signal Accents */
+  --accent-primary: #2563eb;
+  --accent-bright: #38bdf8;
+  --accent-playhead: #ef4444;
+  --accent-loop: #f59e0b;
+  --accent-loop-fill: rgba(245, 158, 11, 0.24);
+  --accent-solo-bg: #422006;
+  --accent-solo-fg: #fde047;
+  --accent-mute-bg: #450a0a;
+  --accent-mute-fg: #fca5a5;
+  --accent-danger: #f87171;
+  --accent-success: #34d399;
+
+  /* Scrollbar Tokens (>= 3:1 contrast) */
+  --scrollbar-thumb: #52525b;
+  --scrollbar-track: #121215;
+
+  /* Typography */
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  overflow: hidden;
+}
+
+::selection {
+  background: rgba(56, 189, 248, 0.28);
+  color: var(--text-primary);
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 1px solid var(--border-focus);
+  outline-offset: 1px;
+}
+
+input:not([type='range']):user-invalid {
+  border-color: var(--accent-danger);
+}
+
+.tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.scroller {
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: auto;
+}
+
+@supports not (scrollbar-color: auto) {
+  .scroller {
+    scrollbar-width: auto;
+  }
+  .scroller::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  .scroller::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 3px;
+  }
+  .scroller::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* Shared Studio Button & Input Primitives */
+.ui-btn {
+  min-block-size: 26px;
+  min-inline-size: 26px;
+  padding: 0 9px;
+  background: var(--bg-control);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text-primary);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  user-select: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ui-btn {
+    transition: background-color 80ms linear, border-color 80ms linear;
+  }
+}
+
+@media (hover: hover) {
+  .ui-btn:hover:not(:disabled):not([aria-disabled='true']) {
+    background: var(--bg-control-hover);
+  }
+}
+
+.ui-btn:disabled,
+.ui-btn[aria-disabled='true'] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ui-btn.primary {
+  background: var(--accent-primary);
+  border-color: #3b82f6;
+  font-weight: 500;
+}
+
+@media (hover: hover) {
+  .ui-btn.primary:hover:not(:disabled):not([aria-disabled='true']) {
+    background: #1d4ed8;
+  }
+}
+
+.ui-btn[aria-pressed='true'] {
+  background: rgba(37, 99, 235, 0.24);
+  border-color: var(--accent-bright);
+  color: #e0f2fe;
+}
+
+.ui-btn.amber[aria-pressed='true'],
+.ui-btn.amber-solid {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: var(--accent-loop);
+  color: #fde68a;
+}
+
+.ui-input {
+  height: 26px;
+  padding: 0 7px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text-primary);
+}
+
+.ui-input:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

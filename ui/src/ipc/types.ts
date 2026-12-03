@@ -79,11 +79,29 @@ export interface TracklistMarker {
   start_sec: number;
 }
 
+export interface FxDefaults {
+  gate_rate_beats: number;
+  gate_duty: number;
+  roll_beats: number;
+  crush_bits: number;
+  crush_downsample: number;
+  drive_amount: number;
+  flanger_rate_hz: number;
+  flanger_feedback: number;
+  echo_beats: number;
+  echo_feedback: number;
+  echo_damping: number;
+  reverb_size: number;
+  reverb_damping: number;
+}
+
 export interface CompiledMix {
   sample_rate: number;
   target_lufs: number;
   true_peak_ceiling_db: number;
   tempo_mode: 'AutoCrossfade' | 'Manual';
+  default_echo_beats: number;
+  fx_defaults: FxDefaults;
   decks: string[];
   fx_buses: string[];
   tracks: Record<string, TrackAsset>;
@@ -102,6 +120,8 @@ export interface PeakBucket {
   min: number;
   max: number;
   rms: number;
+  low: number;
+  mid_high: number;
 }
 
 export interface PlaybackCursor {
@@ -121,6 +141,7 @@ export interface RenderOptions {
   block_size: number;
   click_track: boolean;
   solo_deck: string | null;
+  muted_decks: string[];
 }
 
 export interface AstPatchPayload {

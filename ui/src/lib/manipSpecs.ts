@@ -1,0 +1,490 @@
+import type { ManipulationKind } from '../stores/project.svelte';
+import type { FxDefaults, ParamTarget } from '../ipc/types';
+
+export type ManipCategory = 'Core' | '3-Band EQ' | 'Filter' | 'FX & Sends';
+
+export interface ManipSpec {
+  kind: Exclude<ManipulationKind, 'all'>;
+  category: ManipCategory;
+  label: string;
+  shortLabel: string;
+  color: string;
+  pointColor: string;
+  defaultPhysical: number;
+  defaultLabel: string;
+  rangeLabel: string;
+  matches: (target: ParamTarget, deckId: string) => boolean;
+  toNorm: (val: number) => number;
+  fromNorm: (norm: number) => number;
+  formatDsl: (val: number) => string;
+  formatDisplay: (val: number) => string;
+}
+
+export const MANIP_CATEGORIES: ManipCategory[] = ['Core', '3-Band EQ', 'Filter', 'FX & Sends'];
+
+export interface FxControl {
+  /** Key written into the `.mix` `set { }` block. */
+  key: string;
+  /** Field read back from `CompiledMix.fx_defaults`. */
+  field: keyof FxDefaults;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  format: (v: number) => string;
+  presets?: { label: string; value: number }[];
+}
+
+const beatLabel = (b: number): string => {
+  const known: [number, string][] = [
+    [0.0625, '1/16 beat'],
+    [0.125, '1/8 beat'],
+    [0.25, '1/4 beat'],
+    [0.5, '1/2 beat'],
+    [0.75, '3/4 beat'],
+    [1, '1 beat'],
+    [2, '2 beats'],
+  ];
+  for (const [v, l] of known) if (Math.abs(b - v) < 0.008) return l;
+  return `${b.toFixed(3)} beats`;
+};
+
+const BEAT_PRESETS = [
+  { label: '1/8', value: 0.125 },
+  { label: '1/4', value: 0.25 },
+  { label: '1/2', value: 0.5 },
+  { label: '3/4', value: 0.75 },
+  { label: '1b', value: 1 },
+  { label: '2b', value: 2 },
+];
+
+const pct = (v: number) => `${Math.round(v * 100)}%`;
+
+/** Effect-specific controls shown in the permanent Effect Controls box. */
+export const EFFECT_CONTROLS: Partial<Record<ManipSpec['kind'], FxControl[]>> = {
+  'send.echo': [
+    { key: 'echo_time', field: 'echo_beats', label: 'Delay Time', min: 0.0625, max: 4, step: 0.0625, format: beatLabel, presets: BEAT_PRESETS },
+    { key: 'echo_feedback', field: 'echo_feedback', label: 'Feedback', min: 0, max: 0.95, step: 0.01, format: pct },
+    { key: 'echo_damping', field: 'echo_damping', label: 'Damping', min: 0, max: 0.95, step: 0.01, format: pct },
+  ],
+  'echo.time': [
+    { key: 'echo_time', field: 'echo_beats', label: 'Delay Time', min: 0.0625, max: 4, step: 0.0625, format: beatLabel, presets: BEAT_PRESETS },
+    { key: 'echo_feedback', field: 'echo_feedback', label: 'Feedback', min: 0, max: 0.95, step: 0.01, format: pct },
+    { key: 'echo_damping', field: 'echo_damping', label: 'Damping', min: 0, max: 0.95, step: 0.01, format: pct },
+  ],
+  'send.reverb': [
+    { key: 'reverb_size', field: 'reverb_size', label: 'Room Size', min: 0.1, max: 0.96, step: 0.01, format: pct },
+    { key: 'reverb_damping', field: 'reverb_damping', label: 'Damping', min: 0, max: 0.95, step: 0.01, format: pct },
+  ],
+  'gate.mix': [
+    { key: 'gate_rate', field: 'gate_rate_beats', label: 'Gate Rate', min: 0.0625, max: 4, step: 0.0625, format: beatLabel, presets: BEAT_PRESETS },
+    { key: 'gate_duty', field: 'gate_duty', label: 'Open Time (Duty)', min: 0.1, max: 0.9, step: 0.01, format: pct },
+  ],
+  'roll.active': [
+    { key: 'roll_beats', field: 'roll_beats', label: 'Roll Length', min: 0.0625, max: 4, step: 0.0625, format: beatLabel, presets: BEAT_PRESETS },
+  ],
+  'crush.mix': [
+    { key: 'crush_bits', field: 'crush_bits', label: 'Bit Depth', min: 2, max: 24, step: 1, format: (v) => `${Math.round(v)} bit` },
+    { key: 'crush_downsample', field: 'crush_downsample', label: 'Downsample', min: 1, max: 32, step: 1, format: (v) => `÷${Math.round(v)}` },
+  ],
+  'drive.mix': [
+    { key: 'drive_amount', field: 'drive_amount', label: 'Drive Amount', min: 1, max: 10, step: 0.1, format: (v) => `${v.toFixed(1)}×` },
+  ],
+  'flanger.mix': [
+    { key: 'flanger_rate', field: 'flanger_rate_hz', label: 'LFO Rate', min: 0.05, max: 5, step: 0.05, format: (v) => `${v.toFixed(2)} Hz` },
+    { key: 'flanger_feedback', field: 'flanger_feedback', label: 'Feedback', min: -0.85, max: 0.85, step: 0.01, format: pct },
+  ],
+};
+
+export const MANIP_SPECS: ManipSpec[] = [
+  {
+    kind: 'tempo',
+    category: 'Core',
+    label: 'Tempo (BPM)',
+    shortLabel: 'Tempo',
+    color: '#f8fafc',
+    pointColor: '#ffffff',
+    defaultPhysical: 128,
+    defaultLabel: 'Track BPM',
+    rangeLabel: '60–200 BPM',
+    matches: (t) => t === 'MasterTempoBpm',
+    toNorm: (bpm) => Math.min(1, Math.max(0, (bpm - 60) / 140)),
+    fromNorm: (n) => 60 + Math.min(1, Math.max(0, n)) * 140,
+    formatDsl: (bpm) => bpm.toFixed(1),
+    formatDisplay: (bpm) => `${bpm.toFixed(1)} BPM`,
+  },
+  {
+    kind: 'fader',
+    category: 'Core',
+    label: 'Fader',
+    shortLabel: 'Fader',
+    color: '#f59e0b',
+    pointColor: '#fbbf24',
+    defaultPhysical: 1,
+    defaultLabel: '100% (Unity)',
+    rangeLabel: '0–100%',
+    matches: (t, d) => typeof t === 'object' && 'DeckFader' in t && t.DeckFader.deck === d,
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'pan',
+    category: 'Core',
+    label: 'Stereo Pan',
+    shortLabel: 'Pan',
+    color: '#06b6d4',
+    pointColor: '#22d3ee',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Center)',
+    rangeLabel: '-100%..+100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'pan',
+    toNorm: (v) => Math.min(1, Math.max(0, (v + 1) * 0.5)),
+    fromNorm: (n) => Math.min(1, Math.max(-1, n * 2 - 1)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => {
+      const pct = Math.round(v * 100);
+      return pct === 0 ? 'C' : pct < 0 ? `${Math.abs(pct)}L` : `${pct}R`;
+    },
+  },
+  {
+    kind: 'eq.low',
+    category: '3-Band EQ',
+    label: 'EQ Low',
+    shortLabel: 'EQ Low',
+    color: '#10b981',
+    pointColor: '#34d399',
+    defaultPhysical: 1,
+    defaultLabel: '100% (Flat)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' && 'DeckEq' in t && t.DeckEq.deck === d && t.DeckEq.band === 'Low',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'eq.mid',
+    category: '3-Band EQ',
+    label: 'EQ Mid',
+    shortLabel: 'EQ Mid',
+    color: '#14b8a6',
+    pointColor: '#2dd4bf',
+    defaultPhysical: 1,
+    defaultLabel: '100% (Flat)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' && 'DeckEq' in t && t.DeckEq.deck === d && t.DeckEq.band === 'Mid',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'eq.high',
+    category: '3-Band EQ',
+    label: 'EQ High',
+    shortLabel: 'EQ High',
+    color: '#38bdf8',
+    pointColor: '#7dd3fc',
+    defaultPhysical: 1,
+    defaultLabel: '100% (Flat)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' && 'DeckEq' in t && t.DeckEq.deck === d && t.DeckEq.band === 'High',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'filter.cutoff',
+    category: 'Filter',
+    label: 'Filter Cutoff',
+    shortLabel: 'Cutoff',
+    color: '#a855f7',
+    pointColor: '#c084fc',
+    defaultPhysical: 1000,
+    defaultLabel: '1000 Hz',
+    rangeLabel: '20–18k Hz',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckFilter' in t &&
+      t.DeckFilter.deck === d &&
+      t.DeckFilter.param === 'CutoffHz',
+    toNorm: (hz) => {
+      const clamped = Math.min(18000, Math.max(20, hz));
+      return Math.log(clamped / 20) / Math.log(18000 / 20);
+    },
+    fromNorm: (n) => 20 * Math.pow(18000 / 20, Math.min(1, Math.max(0, n))),
+    formatDsl: (hz) => `${Math.round(hz)}Hz`,
+    formatDisplay: (hz) => (hz >= 1000 ? `${(hz / 1000).toFixed(2)} kHz` : `${Math.round(hz)} Hz`),
+  },
+  {
+    kind: 'filter.resonance',
+    category: 'Filter',
+    label: 'Filter Resonance',
+    shortLabel: 'Reso Q',
+    color: '#8b5cf6',
+    pointColor: '#a78bfa',
+    defaultPhysical: 0.707,
+    defaultLabel: '0.71 Q',
+    rangeLabel: '0.5–12.0 Q',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckFilter' in t &&
+      t.DeckFilter.deck === d &&
+      t.DeckFilter.param === 'ResonanceQ',
+    toNorm: (q) => Math.min(1, Math.max(0, (q - 0.5) / 11.5)),
+    fromNorm: (n) => 0.5 + Math.min(1, Math.max(0, n)) * 11.5,
+    formatDsl: (q) => q.toFixed(2),
+    formatDisplay: (q) => `${q.toFixed(2)} Q`,
+  },
+  {
+    kind: 'filter.mix',
+    category: 'Filter',
+    label: 'Filter Mix',
+    shortLabel: 'Flt Mix',
+    color: '#6366f1',
+    pointColor: '#818cf8',
+    defaultPhysical: 1,
+    defaultLabel: '100%',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckFilter' in t &&
+      t.DeckFilter.deck === d &&
+      t.DeckFilter.param === 'Mix',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'color_filter',
+    category: 'Filter',
+    label: 'Color Filter (LPF/HPF)',
+    shortLabel: 'Color',
+    color: '#d946ef',
+    pointColor: '#e879f9',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Bypass)',
+    rangeLabel: '-100%..+100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'color_filter',
+    toNorm: (v) => Math.min(1, Math.max(0, (v + 1) * 0.5)),
+    fromNorm: (n) => Math.min(1, Math.max(-1, n * 2 - 1)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => {
+      const pct = Math.round(v * 100);
+      return pct === 0 ? '0%' : pct < 0 ? `LPF ${Math.abs(pct)}%` : `HPF ${pct}%`;
+    },
+  },
+  {
+    kind: 'gate.mix',
+    category: 'FX & Sends',
+    label: 'Tempo Gate',
+    shortLabel: 'Gate',
+    color: '#eab308',
+    pointColor: '#facc15',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Off)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'gate',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'crush.mix',
+    category: 'FX & Sends',
+    label: 'Bitcrusher',
+    shortLabel: 'Crush',
+    color: '#84cc16',
+    pointColor: '#a3e635',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Off)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'crush',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'drive.mix',
+    category: 'FX & Sends',
+    label: 'Drive / Saturator',
+    shortLabel: 'Drive',
+    color: '#f97316',
+    pointColor: '#fb923c',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Off)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'drive',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'flanger.mix',
+    category: 'FX & Sends',
+    label: 'Flanger',
+    shortLabel: 'Flanger',
+    color: '#22c55e',
+    pointColor: '#4ade80',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Off)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'flanger',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'roll.active',
+    category: 'FX & Sends',
+    label: 'Beat Roll',
+    shortLabel: 'Roll',
+    color: '#fb7185',
+    pointColor: '#fda4af',
+    defaultPhysical: 0,
+    defaultLabel: 'Off (0)',
+    rangeLabel: 'Off / On',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'roll',
+    toNorm: (v) => (v >= 0.5 ? 1 : 0),
+    fromNorm: (n) => (n >= 0.5 ? 1 : 0),
+    formatDsl: (v) => (v >= 0.5 ? '1' : '0'),
+    formatDisplay: (v) => (v >= 0.5 ? 'ON' : 'OFF'),
+  },
+  {
+    kind: 'send.echo',
+    category: 'FX & Sends',
+    label: 'Echo Send',
+    shortLabel: 'Echo',
+    color: '#ec4899',
+    pointColor: '#f472b6',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Dry)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckSend' in t &&
+      t.DeckSend.deck === d &&
+      t.DeckSend.bus === 'echo',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'echo.time',
+    category: 'FX & Sends',
+    label: 'Echo Time (Beats)',
+    shortLabel: 'Echo Time',
+    color: '#60a5fa',
+    pointColor: '#93c5fd',
+    defaultPhysical: 0.75,
+    defaultLabel: '3/4b (0.75b)',
+    rangeLabel: '1/16b – 2.0b',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'echo' &&
+      t.DeckInsertFx.param === 'time',
+    toNorm: (beats) => {
+      const clamped = Math.min(2.0, Math.max(0.0625, beats));
+      return Math.log(clamped / 0.0625) / Math.log(2.0 / 0.0625);
+    },
+    fromNorm: (n) => 0.0625 * Math.pow(2.0 / 0.0625, Math.min(1, Math.max(0, n))),
+    formatDsl: (b) => `${Number(b.toFixed(4))}`,
+    formatDisplay: (b) => {
+      const divs: [number, string][] = [
+        [0.0625, '1/16b'],
+        [0.125, '1/8b'],
+        [0.25, '1/4b'],
+        [0.5, '1/2b'],
+        [0.75, '3/4b'],
+        [1.0, '1b'],
+        [1.5, '1.5b'],
+        [2.0, '2b'],
+      ];
+      for (const [val, lbl] of divs) {
+        if (Math.abs(b - val) < 0.015) return lbl;
+      }
+      return `${b.toFixed(2)}b`;
+    },
+  },
+  {
+    kind: 'send.reverb',
+    category: 'FX & Sends',
+    label: 'Reverb Send',
+    shortLabel: 'Reverb',
+    color: '#f43f5e',
+    pointColor: '#fda4af',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Dry)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckSend' in t &&
+      t.DeckSend.deck === d &&
+      t.DeckSend.bus === 'reverb',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+];
+
+export function formatTimecode(sec: number): string {
+  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const mins = Math.floor(safe / 60);
+  const rem = safe - mins * 60;
+  const wholeSecs = Math.floor(rem);
+  const centis = Math.floor((rem - wholeSecs) * 100 + 1e-6);
+  return `${String(mins).padStart(2, '0')}:${String(wholeSecs).padStart(2, '0')}.${String(Math.min(99, centis)).padStart(2, '0')}`;
+}
+
+export function formatBarBeat(beat: number): string {
+  const safe = Math.max(0, Number.isFinite(beat) ? beat : 0);
+  const bar = Math.floor(safe / 4) + 1;
+  const beatInBar = (safe % 4) + 1;
+  const beatStr = Number.isInteger(Math.round(beatInBar * 100) / 100)
+    ? String(Math.floor(beatInBar))
+    : beatInBar.toFixed(1);
+  return `Bar ${bar}.${beatStr}`;
+}

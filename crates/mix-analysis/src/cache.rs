@@ -24,9 +24,11 @@ impl AnalysisCache {
         if cache_file.exists() {
             if let Ok(bytes) = std::fs::read(&cache_file) {
                 if let Ok(mut cached) = serde_json::from_slice::<AnalyzedTrack>(&bytes) {
-                    cached.asset.id = id;
-                    cached.asset.path = path.to_path_buf();
-                    return Ok(cached);
+                    if cached.peaks.has_bands && cached.peaks.samples_per_bucket <= 256 {
+                        cached.asset.id = id;
+                        cached.asset.path = path.to_path_buf();
+                        return Ok(cached);
+                    }
                 }
             }
         }
@@ -36,6 +38,23 @@ impl AnalysisCache {
             let _ = std::fs::write(&cache_file, json);
         }
         Ok(analyzed)
+    }
+
+    /// Removes all cached `.json` track analysis entries from disk, returning the count removed.
+    pub fn clear(&self) -> Result<usize, MixError> {
+        let mut removed = 0usize;
+        if !self.dir.exists() {
+            return Ok(0);
+        }
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json") {
+                std::fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 }
 

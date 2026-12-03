@@ -89,6 +89,19 @@ fn flac_round_trip_streaming_and_analysis() {
         .expect("cache hit");
     assert_eq!(cached.asset.id, "kick2");
     assert_eq!(cached.asset.beatgrid.bpm, analyzed.asset.beatgrid.bpm);
+    let orig_beats = analyzed.asset.beatgrid.custom_beats_sec.as_ref().unwrap();
+    let cached_beats = cached.asset.beatgrid.custom_beats_sec.as_ref().unwrap();
+    assert_eq!(cached_beats.len(), orig_beats.len());
+    assert!(
+        cached_beats
+            .iter()
+            .zip(orig_beats.iter())
+            .all(|(a, b)| (a - b).abs() < 1e-12)
+    );
+
+    let cleared = cache.clear().expect("clear cache");
+    assert_eq!(cleared, 1);
+    assert_eq!(cache.clear().expect("clear empty cache"), 0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

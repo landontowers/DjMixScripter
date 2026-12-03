@@ -1,0 +1,647 @@
+<script lang="ts">
+  import { open, save } from '@tauri-apps/plugin-dialog';
+  import { formatBarBeat, formatTimecode } from '../lib/manipSpecs';
+  import { projectStore } from '../stores/project.svelte';
+  import { uiStore } from '../stores/ui.svelte';
+
+  let exportName = $state('mix_export');
+  let exportScope = $state<'full' | 'range'>('full');
+  let includeCue = $state(true);
+
+  let settingsBtnEl = $state<HTMLButtonElement | null>(null);
+  let settingsPopEl = $state<HTMLDivElement | null>(null);
+  let exportBtnEl = $state<HTMLButtonElement | null>(null);
+  let exportPopEl = $state<HTMLDivElement | null>(null);
+
+  function projectBasename(): string {
+    const p = projectStore.snapshot?.script_path;
+    if (!p) return 'No .mix open';
+    const parts = p.split(/[\\/]/);
+    return parts[parts.length - 1] || p;
+  }
+
+  function tempoRampArrow(): string {
+    const snap = projectStore.snapshot;
+    if (!snap) return '';
+    const tempoTrack = snap.compiled.automations.find((a) => a.target === 'MasterTempoBpm');
+    if (!tempoTrack || tempoTrack.keyframes.length < 2) return '';
+    const b = projectStore.cursorBeat;
+    for (let i = 0; i < tempoTrack.keyframes.length - 1; i++) {
+      const k0 = tempoTrack.keyframes[i];
+      const k1 = tempoTrack.keyframes[i + 1];
+      if (b >= k0.time.beat && b <= k1.time.beat) {
+        if (k1.value > k0.value + 0.05) return ' \u2197';
+        if (k1.value < k0.value - 0.05) return ' \u2198';
+      }
+    }
+    return '';
+  }
+
+  function positionFallbackPopover(trigger: HTMLElement | null, pop: HTMLElement | null) {
+    if (!trigger || !pop) return;
+    if (typeof CSS !== 'undefined' && CSS.supports('position-area', 'block-end')) return;
+    const t = trigger.getBoundingClientRect();
+    const p = pop.getBoundingClientRect();
+    const w = p.width || 276;
+    const h = p.height || 180;
+    const below = t.bottom + 4 + h <= window.innerHeight;
+    pop.style.top = `${below ? t.bottom + 4 : Math.max(4, t.top - h - 4)}px`;
+    pop.style.left = `${Math.max(8, Math.min(t.right - w, window.innerWidth - w - 8))}px`;
+  }
+
+  export function toggleExportPopover() {
+    if (!exportPopEl) return;
+    if (typeof exportPopEl.togglePopover === 'function') {
+      exportPopEl.togglePopover();
+    }
+  }
+
+  async function handleNew() {
+    const selected = await save({
+      filters: [{ name: 'Mix Script', extensions: ['mix'] }],
+      defaultPath: 'new_set.mix',
+    });
+    if (typeof selected === 'string') {
+      await projectStore.newProject(selected);
+    }
+  }
+
+  async function handleOpen() {
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: 'Mix Script', extensions: ['mix'] }],
+    });
+    if (typeof selected === 'string') {
+      await projectStore.openProject(selected);
+    }
+  }
+
+  async function handleStartExport() {
+    const sliceOnly = exportScope === 'range' && projectStore.hasValidInOut;
+    await projectStore.exportBundle(exportName, sliceOnly, includeCue);
+    if (!projectStore.error && exportPopEl && typeof exportPopEl.hidePopover === 'function') {
+      exportPopEl.hidePopover();
+    }
+  }
+</script>
+
+<header class="topbar" role="toolbar" aria-label="Mix transport and project actions">
+  <!-- Left Cluster: Project & Undo/Redo -->
+  <div class="cluster" role="group" aria-label="Project and history">
+    <button type="button" class="ui-btn" title="New .mix project (Ctrl+N)" onclick={handleNew}>
+      New
+    </button>
+    <button type="button" class="ui-btn" title="Open .mix project (Ctrl+O)" onclick={handleOpen}>
+      Open
+    </button>
+    <span
+      class="project-pill tabular"
+      title={projectStore.snapshot?.script_path ?? 'Create or open a .mix script'}
+    >
+      {projectBasename()}
+    </span>
+    <span class="sep" role="separator" aria-orientation="vertical"></span>
+    <button
+      type="button"
+      class="ui-btn icon-sq"
+      aria-label="Undo"
+      aria-disabled={projectStore.undoStack.length === 0}
+      title={`Undo (${projectStore.undoStack.length}) — Ctrl+Z`}
+      onclick={() => {
+        if (projectStore.undoStack.length > 0) void projectStore.undo();
+      }}
+    >
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+        <path d="M4 6h6a3.5 3.5 0 1 1 0 7H6" stroke-linecap="round" />
+        <path d="M6.5 3.5L4 6l2.5 2.5" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </button>
+    <button
+      type="button"
+      class="ui-btn icon-sq"
+      aria-label="Redo"
+      aria-disabled={projectStore.redoStack.length === 0}
+      title={`Redo (${projectStore.redoStack.length}) — Ctrl+Shift+Z`}
+      onclick={() => {
+        if (projectStore.redoStack.length > 0) void projectStore.redo();
+      }}
+    >
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+        <path d="M12 6H6a3.5 3.5 0 1 0 0 7h4" stroke-linecap="round" />
+        <path d="M9.5 3.5L12 6 9.5 8.5" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </button>
+  </div>
+
+  <!-- Center Cluster: 6-Button SVG Transport + Master LCD -->
+  <div class="cluster" role="group" aria-label="Playback transport">
+    <button
+      type="button"
+      class="ui-btn icon-sq"
+      aria-label="Skip to mix start"
+      aria-disabled={!projectStore.snapshot}
+      title="Skip to Mix Start (Home)"
+      onclick={() => {
+        if (projectStore.snapshot) void projectStore.skipToMixStart();
+      }}
+    >
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path d="M2 3h2v10H2V3zm3.5 5L14 3v10L5.5 8z" />
+      </svg>
+    </button>
+    <button
+      type="button"
+      class="ui-btn icon-sq"
+      aria-label="Skip to previous song boundary"
+      aria-disabled={!projectStore.snapshot}
+      title="Skip Back — Song Start / Previous ([)"
+      onclick={() => {
+        if (projectStore.snapshot) void projectStore.skipPrevSong();
+      }}
+    >
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path d="M1 8l7-5v10L1 8zm7 0l7-5v10L8 8z" />
+      </svg>
+    </button>
+
+    <button
+      type="button"
+      class="ui-btn primary play-fixed"
+      aria-disabled={!projectStore.snapshot}
+      title="Play / Pause (Space)"
+      onclick={() => {
+        if (projectStore.snapshot) void projectStore.togglePlayPause();
+      }}
+    >
+      {#if projectStore.isPlaying}
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <rect x="3" y="2.5" width="3.6" height="11" rx="0.8" />
+          <rect x="9.4" y="2.5" width="3.6" height="11" rx="0.8" />
+        </svg>
+        Pause
+      {:else if projectStore.isPaused}
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <path d="M4 2.5l10 5.5-10 5.5V2.5z" />
+        </svg>
+        Resume
+      {:else}
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <path d="M4 2.5l10 5.5-10 5.5V2.5z" />
+        </svg>
+        Play
+      {/if}
+    </button>
+
+    <button
+      type="button"
+      class="ui-btn icon-sq"
+      aria-label="Stop playback"
+      aria-disabled={!projectStore.isPlaying && !projectStore.isPaused}
+      title="Stop Playback (Shift+Space)"
+      onclick={() => {
+        if (projectStore.isPlaying || projectStore.isPaused) void projectStore.stop();
+      }}
+    >
+      <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <rect x="3" y="3" width="10" height="10" rx="1" />
+      </svg>
+    </button>
+
+    <button
+      type="button"
+      class="ui-btn icon-sq"
+      aria-label="Skip to next song boundary"
+      aria-disabled={!projectStore.snapshot}
+      title="Skip Forward — Song End / Next (])"
+      onclick={() => {
+        if (projectStore.snapshot) void projectStore.skipNextSong();
+      }}
+    >
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path d="M15 8L8 13V3l7 5zM8 8L1 13V3l7 5z" />
+      </svg>
+    </button>
+    <button
+      type="button"
+      class="ui-btn icon-sq"
+      aria-label="Skip to mix end"
+      aria-disabled={!projectStore.snapshot}
+      title="Skip to Mix End (End)"
+      onclick={() => {
+        if (projectStore.snapshot) void projectStore.skipToMixEnd();
+      }}
+    >
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path d="M12 3h2v10h-2V3zM2 13V3l8.5 5L2 13z" />
+      </svg>
+    </button>
+
+    <div class="lcd tabular" aria-label="Playback position and current tempo">
+      <span class="lcd-cell time" title={`${projectStore.cursorSec.toFixed(2)}s`}>
+        {formatTimecode(projectStore.cursorSec)}
+      </span>
+      <span class="lcd-cell bar" title={`Beat ${projectStore.cursorBeat.toFixed(2)}`}>
+        {formatBarBeat(projectStore.cursorBeat)}
+      </span>
+      <span class="lcd-cell bpm">
+        {projectStore.currentBpm.toFixed(1)} BPM{tempoRampArrow()}
+      </span>
+    </div>
+  </div>
+
+  <!-- Right Cluster: Session Toggles + Settings & Export Popovers -->
+  <div class="cluster" role="group" aria-label="Session toggles and export">
+    <button
+      type="button"
+      class="ui-btn"
+      aria-pressed={projectStore.clickTrack}
+      title="Toggle metronome click track"
+      onclick={() => projectStore.toggleClickTrack()}
+    >
+      Click
+    </button>
+    <button
+      type="button"
+      class="ui-btn"
+      aria-pressed={projectStore.loopRange}
+      title="Loop playback across In–Out range or full mix (L)"
+      onclick={() => (projectStore.loopRange = !projectStore.loopRange)}
+    >
+      Loop
+    </button>
+    <button
+      type="button"
+      class="ui-btn"
+      aria-pressed={uiStore.followPlayhead}
+      title="Follow playhead during playback (F — auto-off on manual scroll)"
+      onclick={() => (uiStore.followPlayhead = !uiStore.followPlayhead)}
+    >
+      Follow
+    </button>
+
+    <span class="sep" role="separator" aria-orientation="vertical"></span>
+
+    <button
+      bind:this={settingsBtnEl}
+      type="button"
+      class="ui-btn icon-sq settings-trigger"
+      aria-label="Project settings and analysis cache"
+      title="Project Settings & Cache"
+      {...({ popovertarget: 'djmix-settings-popover' } as Record<string, string>)}
+    >
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+        <circle cx="8" cy="8" r="2.3" />
+        <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" stroke-linecap="round" />
+      </svg>
+    </button>
+
+    <button
+      bind:this={exportBtnEl}
+      type="button"
+      class="ui-btn primary export-trigger"
+      aria-disabled={!projectStore.snapshot}
+      title="Render & Export Mix Bundle (Ctrl+E)"
+      {...({ popovertarget: 'djmix-export-popover' } as Record<string, string>)}
+    >
+      {projectStore.isExporting ? 'Exporting…' : 'Export…'}
+    </button>
+  </div>
+</header>
+
+<!-- Anchored Settings & Cache Popover -->
+<div
+  bind:this={settingsPopEl}
+  id="djmix-settings-popover"
+  class="anchored-popover settings-pop"
+  {...({ popover: 'auto' } as Record<string, string>)}
+  ontoggle={(e) => {
+    if ((e as ToggleEvent).newState === 'open') {
+      positionFallbackPopover(settingsBtnEl, settingsPopEl);
+    }
+  }}
+>
+  <div class="pop-header">
+    <span>Project &amp; Analysis Cache</span>
+  </div>
+  <div class="pop-row">
+    <span>Sample Rate</span>
+    <span class="badge tabular">
+      {projectStore.snapshot ? `${(projectStore.snapshot.compiled.sample_rate / 1000).toFixed(1)} kHz` : '—'}
+    </span>
+  </div>
+  <div class="pop-row">
+    <span>Target Loudness</span>
+    <span class="badge tabular">
+      {projectStore.snapshot ? `${projectStore.snapshot.compiled.target_lufs.toFixed(1)} LUFS` : '—'}
+    </span>
+  </div>
+  <div class="pop-row">
+    <span>True-Peak Ceiling</span>
+    <span class="badge tabular">
+      {projectStore.snapshot ? `${projectStore.snapshot.compiled.true_peak_ceiling_db.toFixed(1)} dBTP` : '—'}
+    </span>
+  </div>
+  {#if projectStore.hasValidInOut}
+    <button
+      type="button"
+      class="ui-btn full-w"
+      onclick={() => projectStore.clearInOutRange()}
+    >
+      Clear In–Out Range ({projectStore.inBeat!.toFixed(1)}b–{projectStore.outBeat!.toFixed(1)}b)
+    </button>
+  {/if}
+  <button
+    type="button"
+    class="ui-btn full-w"
+    title="Delete cached track beatmarkers, peaks, and metadata JSON files"
+    onclick={() => projectStore.clearCache()}
+  >
+    Clear Track Analysis Cache
+  </button>
+</div>
+
+<!-- Anchored Export Popover -->
+<div
+  bind:this={exportPopEl}
+  id="djmix-export-popover"
+  class="anchored-popover export-pop"
+  {...({ popover: 'auto' } as Record<string, string>)}
+  ontoggle={(e) => {
+    if ((e as ToggleEvent).newState === 'open') {
+      if (projectStore.hasValidInOut) {
+        exportScope = 'range';
+      } else {
+        exportScope = 'full';
+      }
+      positionFallbackPopover(exportBtnEl, exportPopEl);
+    }
+  }}
+>
+  <div class="pop-header">
+    <span>Render &amp; Export</span>
+    <span class="badge tabular">24-bit FLAC</span>
+  </div>
+  <label class="pop-row">
+    <span>Bundle</span>
+    <input
+      type="text"
+      class="ui-input export-input"
+      bind:value={exportName}
+      placeholder="export_folder"
+    />
+  </label>
+  <div class="seg-group" role="group" aria-label="Export scope">
+    <button
+      type="button"
+      class="seg-btn"
+      aria-pressed={exportScope === 'full'}
+      onclick={() => (exportScope = 'full')}
+    >
+      Full Mix
+    </button>
+    <button
+      type="button"
+      class="seg-btn"
+      aria-pressed={exportScope === 'range'}
+      disabled={!projectStore.hasValidInOut}
+      title={projectStore.hasValidInOut
+        ? `Export ${projectStore.inBeat!.toFixed(2)}b – ${projectStore.outBeat!.toFixed(2)}b`
+        : 'Press I and O (or Shift+Drag on the ruler) to mark an In–Out range'}
+      onclick={() => (exportScope = 'range')}
+    >
+      {projectStore.hasValidInOut
+        ? `In–Out (${projectStore.inBeat!.toFixed(1)}–${projectStore.outBeat!.toFixed(1)}b)`
+        : 'In–Out Range'}
+    </button>
+  </div>
+  <label class="check-line">
+    <input type="checkbox" bind:checked={includeCue} />
+    <span>Include .cue sheet + Tracklist (.json / .txt)</span>
+  </label>
+  <button
+    type="button"
+    class="ui-btn primary full-w"
+    disabled={!projectStore.snapshot || projectStore.isExporting}
+    onclick={handleStartExport}
+  >
+    {projectStore.isExporting ? 'Rendering 24-bit FLAC…' : 'Start Export'}
+  </button>
+</div>
+
+<style>
+  .topbar {
+    height: 40px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 0 10px;
+    background: var(--bg-chrome);
+    border-bottom: 1px solid var(--border-subtle);
+    user-select: none;
+  }
+
+  .cluster {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .sep {
+    width: 0;
+    height: 18px;
+    border-left: 1px solid var(--border-subtle);
+    margin: 0 3px;
+  }
+
+  .icon-sq {
+    padding: 0;
+    width: 28px;
+  }
+
+  .play-fixed {
+    min-inline-size: 84px;
+  }
+
+  .project-pill {
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--text-secondary);
+    padding: 4px 8px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+  }
+
+  .lcd {
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    margin-left: 4px;
+    overflow: hidden;
+  }
+
+  .lcd-cell {
+    height: 100%;
+    padding: 0 8px;
+    display: inline-flex;
+    align-items: center;
+    border-right: 1px solid var(--border-subtle);
+    font-size: 12px;
+  }
+
+  .lcd-cell:last-child {
+    border-right: none;
+  }
+
+  .lcd-cell.time {
+    min-inline-size: 74px;
+    justify-content: flex-end;
+  }
+
+  .lcd-cell.bar {
+    min-inline-size: 76px;
+    color: var(--text-secondary);
+  }
+
+  .lcd-cell.bpm {
+    min-inline-size: 92px;
+    color: var(--accent-bright);
+    font-weight: 600;
+  }
+
+  .settings-trigger {
+    anchor-name: --settings-btn;
+  }
+
+  .export-trigger {
+    anchor-name: --export-btn;
+  }
+
+  .anchored-popover {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    padding: 10px 12px;
+  }
+
+  .anchored-popover:popover-open {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .settings-pop {
+    width: 248px;
+    position-anchor: --settings-btn;
+  }
+
+  .export-pop {
+    width: 288px;
+    position-anchor: --export-btn;
+  }
+
+  @supports (position-area: block-end) {
+    .anchored-popover {
+      inset: auto;
+      margin: 4px 0 0 0;
+      position-area: block-end span-inline-start;
+      position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    }
+  }
+
+  @supports not (position-area: block-end) {
+    .anchored-popover {
+      position: fixed;
+      inset: auto;
+      margin: 0;
+    }
+  }
+
+  .pop-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+  }
+
+  .pop-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--text-secondary);
+  }
+
+  .export-input {
+    width: 176px;
+  }
+
+  .badge {
+    font-size: 10px;
+    padding: 2px 6px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    border-radius: 3px;
+    color: var(--text-primary);
+  }
+
+  .seg-group {
+    display: flex;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .seg-btn {
+    flex: 1;
+    height: 23px;
+    padding: 0 6px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .seg-btn[aria-pressed='true'] {
+    background: var(--bg-control);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+
+  .seg-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .check-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .full-w {
+    width: 100%;
+  }
+</style>

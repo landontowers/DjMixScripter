@@ -34,10 +34,21 @@ pub struct DeckParams {
     pub color_filter: f64,
     pub pan: f64,
     pub gate_mix: f64,
+    pub gate_rate_beats: f64,
+    pub gate_duty: f64,
     pub crush_mix: f64,
+    pub crush_bits: f64,
+    pub crush_downsample: usize,
     pub drive_mix: f64,
+    pub drive_amount: f64,
     pub flanger_mix: f64,
+    pub flanger_rate_hz: f64,
+    pub flanger_feedback: f64,
     pub roll_active: bool,
+    pub roll_beats: f64,
+    pub echo_time_beats: Option<f64>,
+    pub echo_feedback: Option<f64>,
+    pub echo_damping: Option<f64>,
     pub crossfader_assign: CrossfaderAssign,
 }
 
@@ -56,10 +67,21 @@ impl Default for DeckParams {
             color_filter: 0.0,
             pan: 0.0,
             gate_mix: 0.0,
+            gate_rate_beats: 0.5,
+            gate_duty: 0.5,
             crush_mix: 0.0,
+            crush_bits: 6.0,
+            crush_downsample: 6,
             drive_mix: 0.0,
+            drive_amount: 4.5,
             flanger_mix: 0.0,
+            flanger_rate_hz: 0.35,
+            flanger_feedback: 0.45,
             roll_active: false,
+            roll_beats: 0.5,
+            echo_time_beats: None,
+            echo_feedback: None,
+            echo_damping: None,
             crossfader_assign: CrossfaderAssign::Thru,
         }
     }
@@ -106,7 +128,8 @@ impl DeckChannel {
     }
 
     pub fn process_in_place(&mut self, crossfader_gain: f64, bpm: f64) {
-        self.roll.set_params(self.params.roll_active, 0.5, bpm);
+        self.roll
+            .set_params(self.params.roll_active, self.params.roll_beats, bpm);
         self.roll.process(&mut self.work_block);
 
         self.eq
@@ -124,16 +147,29 @@ impl DeckChannel {
         self.color_filter.set_color(self.params.color_filter);
         self.color_filter.process(&mut self.work_block);
 
-        self.saturator.set_params(self.params.drive_mix, 4.5);
+        self.saturator
+            .set_params(self.params.drive_mix, self.params.drive_amount);
         self.saturator.process(&mut self.work_block);
 
-        self.crusher.set_params(self.params.crush_mix, 6.0, 6);
+        self.crusher.set_params(
+            self.params.crush_mix,
+            self.params.crush_bits,
+            self.params.crush_downsample,
+        );
         self.crusher.process(&mut self.work_block);
 
-        self.flanger.set_params(self.params.flanger_mix, 0.35, 0.45);
+        self.flanger.set_params(
+            self.params.flanger_mix,
+            self.params.flanger_rate_hz,
+            self.params.flanger_feedback,
+        );
         self.flanger.process(&mut self.work_block);
 
-        self.gate.set_params(self.params.gate_mix, 0.5, 0.5);
+        self.gate.set_params(
+            self.params.gate_mix,
+            self.params.gate_rate_beats,
+            self.params.gate_duty,
+        );
         self.gate.process(&mut self.work_block, bpm);
 
         self.panner.set_pan(self.params.pan);
@@ -214,9 +250,15 @@ pub struct AudioGraph {
     pub sample_rate: u32,
     pub block_size: usize,
     pub decks: HashMap<DeckId, DeckChannel>,
+    pub deck_echoes: HashMap<DeckId, FxBus>,
     pub fx_buses: HashMap<BusId, FxBus>,
     pub crossfader: f64, // -1.0 (Side A) .. 0.0 (Center) .. +1.0 (Side B)
     pub bpm: f64,
+    pub echo_beats: f64,
+    pub echo_feedback: f64,
+    pub echo_damping: f64,
+    pub reverb_size: f64,
+    pub reverb_damping: f64,
     pub master_block: StereoBlock,
     pub limiter: TruePeakLimiter,
 }
@@ -229,8 +271,13 @@ impl AudioGraph {
         ceiling_dbtp: f64,
     ) -> Result<Self, MixError> {
         let mut decks = HashMap::new();
+        let mut deck_echoes = HashMap::new();
         for id in deck_ids {
             decks.insert(id.clone(), DeckChannel::new(id.clone(), sample_rate, block_size));
+            deck_echoes.insert(
+                id.clone(),
+                FxBus::new_echo(format!("echo:{id}"), sample_rate, block_size),
+            );
         }
 
         let mut fx_buses = HashMap::new();
@@ -247,9 +294,15 @@ impl AudioGraph {
             sample_rate,
             block_size,
             decks,
+            deck_echoes,
             fx_buses,
             crossfader: 0.0,
             bpm: 124.0,
+            echo_beats: 0.75,
+            echo_feedback: 0.45,
+            echo_damping: 0.35,
+            reverb_size: 0.89,
+            reverb_damping: 0.24,
             master_block: StereoBlock::new(block_size),
             limiter: TruePeakLimiter::new(sample_rate, ceiling_dbtp),
         })
@@ -274,7 +327,11 @@ impl AudioGraph {
         let xf_b = self.crossfader_gain(CrossfaderAssign::SideB);
 
         let bpm = self.bpm;
-        for deck in self.decks.values_mut() {
+        let default_echo_beats = self.echo_beats;
+        let echo_fb = self.echo_feedback;
+        let echo_damp = self.echo_damping;
+
+        for (deck_id, deck) in &mut self.decks {
             let xf = match deck.params.crossfader_assign {
                 CrossfaderAssign::SideA => xf_a,
                 CrossfaderAssign::SideB => xf_b,
@@ -282,10 +339,25 @@ impl AudioGraph {
             };
             deck.process_in_place(xf, bpm);
 
-            // Accumulate post-fader sends into FX buses
+            let deck_echo_beats = deck.params.echo_time_beats.unwrap_or(default_echo_beats);
+            let deck_echo_fb = deck.params.echo_feedback.unwrap_or(echo_fb);
+            let deck_echo_damp = deck.params.echo_damping.unwrap_or(echo_damp);
+            if let Some(echo_bus) = self.deck_echoes.get_mut(deck_id) {
+                if let FxProcessor::Echo(delay) = &mut echo_bus.processor {
+                    delay.set_tempo_synced(bpm, deck_echo_beats, deck_echo_fb, deck_echo_damp);
+                }
+            }
+
+            // Accumulate post-fader sends into FX buses (echo is routed per-deck so each deck can have independent echo timing)
             for (bus_id, &send_level) in &deck.sends {
                 if send_level > 1e-6 {
-                    if let Some(bus) = self.fx_buses.get_mut(bus_id) {
+                    if bus_id == "echo" {
+                        if let Some(echo_bus) = self.deck_echoes.get_mut(deck_id) {
+                            echo_bus
+                                .accum_block
+                                .accumulate_scaled(&deck.work_block, send_level);
+                        }
+                    } else if let Some(bus) = self.fx_buses.get_mut(bus_id) {
                         bus.accum_block
                             .accumulate_scaled(&deck.work_block, send_level);
                     }
@@ -293,6 +365,16 @@ impl AudioGraph {
             }
 
             self.master_block.accumulate_scaled(&deck.work_block, 1.0);
+        }
+
+        if let Some(rev_bus) = self.fx_buses.get_mut("reverb") {
+            if let FxProcessor::Reverb(rev) = &mut rev_bus.processor {
+                rev.set_params(self.reverb_size, self.reverb_damping);
+            }
+        }
+
+        for echo_bus in self.deck_echoes.values_mut() {
+            echo_bus.process_into(&mut self.master_block);
         }
 
         for bus in self.fx_buses.values_mut() {

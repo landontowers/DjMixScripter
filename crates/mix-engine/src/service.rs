@@ -26,6 +26,7 @@ pub struct EngineService {
     script_path: Option<PathBuf>,
     script_text: String,
     compiled: Option<CompiledMix>,
+    live_mix: Arc<std::sync::RwLock<(u64, CompiledMix)>>,
 }
 
 impl EngineService {
@@ -37,7 +38,13 @@ impl EngineService {
             script_path: None,
             script_text: String::new(),
             compiled: None,
+            live_mix: Arc::new(std::sync::RwLock::new((0, CompiledMix::default()))),
         })
+    }
+
+    /// Clears all cached track analysis entries (beatmarkers, BPM, peaks, metadata).
+    pub fn clear_analysis_cache(&self) -> Result<usize, MixError> {
+        self.cache.clear()
     }
 
     pub fn load_script(&mut self, path: &Path) -> Result<ProjectSnapshot, MixError> {
@@ -129,7 +136,11 @@ impl EngineService {
         if self.decoded_tracks.len() < mix.tracks.len() {
             self.decoded_tracks = decode_mix_tracks(&mix)?;
         }
-        MixPlaybackEngine::new(mix, self.decoded_tracks.clone(), start_sec, end_sec, opts)
+        let rev = self.live_mix.read().map(|g| g.0).unwrap_or(0);
+        let engine =
+            MixPlaybackEngine::new(mix, self.decoded_tracks.clone(), start_sec, end_sec, opts)?
+                .with_live_mix(rev, Arc::clone(&self.live_mix));
+        Ok(engine)
     }
 
     pub fn render_slice_audio(
@@ -171,16 +182,22 @@ impl EngineService {
             let mut min_v = f32::MAX;
             let mut max_v = f32::MIN;
             let mut rms_sq = 0.0_f32;
+            let mut low_v = 0.0_f32;
+            let mut mh_v = 0.0_f32;
             for b in &slice[s0..s1] {
                 min_v = min_v.min(b.min);
                 max_v = max_v.max(b.max);
                 rms_sq += b.rms * b.rms;
+                low_v = low_v.max(b.low);
+                mh_v = mh_v.max(b.mid_high);
             }
             let count = (s1 - s0) as f32;
             out.push(PeakBucket {
                 min: min_v,
                 max: max_v,
                 rms: (rms_sq / count).sqrt(),
+                low: low_v,
+                mid_high: mh_v,
             });
         }
         Ok(out)
@@ -225,9 +242,20 @@ impl EngineService {
             }
         }
 
+        let prev_sr = self.compiled.as_ref().map(|c| c.sample_rate);
+        if prev_sr != Some(compiled.sample_rate) {
+            self.decoded_tracks.clear();
+        } else {
+            self.decoded_tracks
+                .retain(|id, _| compiled.tracks.contains_key(id));
+        }
+
         self.script_text = text.to_string();
-        self.decoded_tracks.clear();
         self.compiled = Some(compiled.clone());
+        if let Ok(mut guard) = self.live_mix.write() {
+            guard.0 = guard.0.wrapping_add(1);
+            guard.1 = compiled.clone();
+        }
 
         Ok(ProjectSnapshot {
             script_path: self.script_path.clone(),

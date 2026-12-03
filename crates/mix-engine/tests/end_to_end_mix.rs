@@ -115,6 +115,7 @@ timeline {
         block_size: 512,
         click_track: false,
         solo_deck: None,
+        muted_decks: Vec::new(),
     };
     svc.render_full(&out_flac, &opts, None).unwrap();
 

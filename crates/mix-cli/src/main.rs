@@ -119,6 +119,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 block_size: 512,
                 click_track,
                 solo_deck: solo,
+                muted_decks: Vec::new(),
             };
             match (from, to) {
                 (Some(s), Some(e)) => {
@@ -169,6 +170,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 block_size: 512,
                 click_track,
                 solo_deck: solo,
+                muted_decks: Vec::new(),
             };
             svc.play_range(from, to, &opts).map_err(|e| e.to_string())?;
         }

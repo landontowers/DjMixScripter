@@ -5,26 +5,110 @@ pub struct PeakBucket {
     pub min: f32,
     pub max: f32,
     pub rms: f32,
+    #[serde(default)]
+    pub low: f32,
+    #[serde(default)]
+    pub mid_high: f32,
 }
 
-/// Downsampled waveform peak representation for fast GUI rendering.
+/// Second-order Butterworth biquad (Direct Form II Transposed) for 250 Hz band-splitting.
+#[derive(Debug, Clone, Copy, Default)]
+struct Biquad2 {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad2 {
+    fn lowpass(freq_hz: f64, sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8_000) as f64;
+        let f = freq_hz.clamp(20.0, sr * 0.45);
+        let w0 = 2.0 * std::f64::consts::PI * f / sr;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / std::f64::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w0) * 0.5) / a0,
+            b1: (1.0 - cos_w0) / a0,
+            b2: ((1.0 - cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn highpass(freq_hz: f64, sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8_000) as f64;
+        let f = freq_hz.clamp(20.0, sr * 0.45);
+        let w0 = 2.0 * std::f64::consts::PI * f / sr;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / std::f64::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos_w0) * 0.5) / a0,
+            b1: -(1.0 + cos_w0) / a0,
+            b2: ((1.0 + cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// Downsampled waveform peak representation (including `< 250 Hz` Low and `>= 250 Hz` Mid/High bands).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WaveformPeaks {
     pub samples_per_bucket: usize,
+    #[serde(default)]
+    pub has_bands: bool,
     pub buckets: Vec<PeakBucket>,
 }
 
 impl WaveformPeaks {
     pub fn compute(left: &[f64], right: &[f64], samples_per_bucket: usize) -> Self {
+        Self::compute_bands(left, right, 48_000, samples_per_bucket)
+    }
+
+    pub fn compute_bands(
+        left: &[f64],
+        right: &[f64],
+        sample_rate: u32,
+        samples_per_bucket: usize,
+    ) -> Self {
         let step = samples_per_bucket.max(1);
         let len = left.len().min(right.len());
         let mut buckets = Vec::with_capacity(len.div_ceil(step));
+
+        // 24 dB/oct Linkwitz-Riley crossover at 250 Hz (matching IsolatorEq3 Low/Mid split)
+        const XOVER_HZ: f64 = 250.0;
+        let mut lp1 = Biquad2::lowpass(XOVER_HZ, sample_rate);
+        let mut lp2 = Biquad2::lowpass(XOVER_HZ, sample_rate);
+        let mut hp1 = Biquad2::highpass(XOVER_HZ, sample_rate);
+        let mut hp2 = Biquad2::highpass(XOVER_HZ, sample_rate);
 
         for start in (0..len).step_by(step) {
             let end = (start + step).min(len);
             let mut min_v = f32::MAX;
             let mut max_v = f32::MIN;
             let mut sum_sq = 0.0_f64;
+            let mut low_peak = 0.0_f32;
+            let mut mh_peak = 0.0_f32;
 
             for i in start..end {
                 let mono = 0.5 * (left[i] + right[i]);
@@ -32,6 +116,11 @@ impl WaveformPeaks {
                 min_v = min_v.min(m32);
                 max_v = max_v.max(m32);
                 sum_sq += mono * mono;
+
+                let low_s = lp2.tick(lp1.tick(mono)).abs() as f32;
+                let mh_s = hp2.tick(hp1.tick(mono)).abs() as f32;
+                low_peak = low_peak.max(low_s);
+                mh_peak = mh_peak.max(mh_s);
             }
 
             let count = (end - start) as f64;
@@ -40,11 +129,14 @@ impl WaveformPeaks {
                 min: min_v,
                 max: max_v,
                 rms,
+                low: low_peak,
+                mid_high: mh_peak,
             });
         }
 
         Self {
             samples_per_bucket: step,
+            has_bands: true,
             buckets,
         }
     }
@@ -63,8 +155,30 @@ mod tests {
         let r = [0.0, 0.5, -0.5, 1.0, 0.2];
         let peaks = WaveformPeaks::compute(&l, &r, 4);
         assert_eq!(peaks.buckets.len(), 2);
+        assert!(peaks.has_bands);
         assert!((peaks.buckets[0].min + 0.5).abs() < 1e-6);
         assert!((peaks.buckets[0].max - 1.0).abs() < 1e-6);
         assert!((peaks.buckets[1].rms - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn separates_low_and_mid_high_bands() {
+        let sr = 48_000;
+        let n = 4_800; // 100 ms
+        let sub_bass: Vec<f64> = (0..n)
+            .map(|i| (2.0 * std::f64::consts::PI * 60.0 * i as f64 / sr as f64).sin())
+            .collect();
+        let hi_tone: Vec<f64> = (0..n)
+            .map(|i| (2.0 * std::f64::consts::PI * 3_000.0 * i as f64 / sr as f64).sin())
+            .collect();
+
+        let low_peaks = WaveformPeaks::compute_bands(&sub_bass, &sub_bass, sr, 256);
+        let hi_peaks = WaveformPeaks::compute_bands(&hi_tone, &hi_tone, sr, 256);
+
+        let last_low = low_peaks.buckets.last().unwrap();
+        assert!(last_low.low > 0.8 && last_low.mid_high < 0.1);
+
+        let last_hi = hi_peaks.buckets.last().unwrap();
+        assert!(last_hi.mid_high > 0.8 && last_hi.low < 0.1);
     }
 }

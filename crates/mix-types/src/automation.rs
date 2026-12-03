@@ -91,7 +91,10 @@ impl AutomationTrack {
         if self.keyframes.is_empty() {
             return self.default_value;
         }
-        if sample <= self.keyframes[0].time.sample {
+        if sample < self.keyframes[0].time.sample {
+            return self.default_value;
+        }
+        if sample == self.keyframes[0].time.sample {
             return self.keyframes[0].value;
         }
         let last = &self.keyframes[self.keyframes.len() - 1];

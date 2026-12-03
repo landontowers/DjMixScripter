@@ -1,0 +1,242 @@
+<script lang="ts">
+  import { open } from '@tauri-apps/plugin-dialog';
+  import { projectStore } from '../stores/project.svelte';
+  import { uiStore } from '../stores/ui.svelte';
+
+  const decks = $derived(projectStore.snapshot?.compiled.decks ?? ['A', 'B']);
+
+  async function handleImportToDeck(deck: string) {
+    if (!projectStore.snapshot) return;
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: 'FLAC Audio', extensions: ['flac'] }],
+    });
+    if (typeof selected === 'string') {
+      const beat = projectStore.cursorBeat > 0 ? projectStore.cursorBeat : null;
+      await projectStore.addSongToDeck(selected, deck, beat);
+    }
+  }
+
+  async function handleRemoveLastDeck(deck: string) {
+    const snap = projectStore.snapshot;
+    if (!snap || decks.length <= 1) return;
+    const hasClips = snap.compiled.placements.some((p) => p.deck === deck);
+    if (hasClips) {
+      projectStore.statusMessage = `Move or delete clips on Deck ${deck} before removing deck`;
+      return;
+    }
+    await projectStore.setDeckCount(decks.length - 1);
+  }
+
+  function deckMeterLevel(deck: string): number {
+    const snap = projectStore.snapshot;
+    if (!snap || !projectStore.isPlaying) return 0;
+    if (projectStore.soloDeck !== null && projectStore.soloDeck !== deck) return 0;
+    if (projectStore.mutedDecks.includes(deck)) return 0;
+
+    const curBeat = projectStore.cursorBeat;
+    let level = 0;
+    for (const p of snap.compiled.placements) {
+      if (p.deck !== deck) continue;
+      if (curBeat < p.set_start_beat || curBeat > p.set_start_beat + p.duration_beats) continue;
+      const peaks = projectStore.peaksByTrack[p.track_id];
+      const asset = snap.compiled.tracks[p.track_id];
+      if (!peaks || peaks.length === 0 || !asset || asset.sample_rate <= 0) continue;
+
+      const totalBeats = ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60;
+      const downbeatBeats = (asset.beatgrid.first_downbeat_sec * asset.beatgrid.bpm) / 60;
+      const sourceBeat = downbeatBeats + p.track_cue_in_beat + (curBeat - p.set_start_beat);
+      const frac = Math.min(0.9999, Math.max(0, sourceBeat / Math.max(1, totalBeats)));
+      const idx = Math.floor(frac * peaks.length);
+      const bucket = peaks[idx];
+      if (bucket) {
+        level = Math.max(level, Math.min(1, bucket.rms * 2.6));
+      }
+    }
+    return level;
+  }
+</script>
+
+<div class="deck-headers" aria-label="Deck headers">
+  {#each decks as deck, idx}
+    {@const isSolo = projectStore.soloDeck === deck}
+    {@const isMuted = projectStore.mutedDecks.includes(deck)}
+    {@const meter = deckMeterLevel(deck)}
+    <div
+      class="deck-header"
+      class:dimmed={(projectStore.soloDeck !== null && !isSolo) || isMuted}
+      style:height={`${uiStore.laneHeight}px`}
+    >
+      <div class="title-row">
+        <span class="deck-name">Deck {deck}</span>
+        {#if decks.length > 1 && idx === decks.length - 1}
+          <button
+            type="button"
+            class="remove-btn"
+            aria-label={`Remove Deck ${deck}`}
+            title={`Remove Deck ${deck}`}
+            onclick={() => handleRemoveLastDeck(deck)}
+          >
+            &times;
+          </button>
+        {/if}
+      </div>
+
+      <div class="btn-row" role="group" aria-label={`Deck ${deck} controls`}>
+        <button
+          type="button"
+          class="mini-btn solo-btn tabular"
+          aria-pressed={isSolo}
+          title={`Solo Deck ${deck} (${idx + 1})`}
+          onclick={() => projectStore.toggleSoloDeck(deck)}
+        >
+          S
+        </button>
+        <button
+          type="button"
+          class="mini-btn mute-btn tabular"
+          aria-pressed={isMuted}
+          title={`Mute Deck ${deck}`}
+          onclick={() => projectStore.toggleMuteDeck(deck)}
+        >
+          M
+        </button>
+        <button
+          type="button"
+          class="mini-btn import-btn"
+          disabled={!projectStore.snapshot}
+          aria-label={`Import FLAC song onto Deck ${deck}`}
+          title={`Import FLAC song onto Deck ${deck}`}
+          onclick={() => handleImportToDeck(deck)}
+        >
+          +
+        </button>
+      </div>
+
+      <div class="meter" aria-hidden="true">
+        <div class="meter-fill" style:height={`${Math.round(meter * 100)}%`}></div>
+      </div>
+    </div>
+  {/each}
+</div>
+
+<style>
+  .deck-headers {
+    width: 104px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-panel);
+    border-right: 1px solid var(--border-subtle);
+    user-select: none;
+  }
+
+  .deck-header {
+    padding: 8px 11px 8px 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    position: relative;
+  }
+
+  .deck-header.dimmed .deck-name {
+    color: var(--text-muted);
+  }
+
+  .title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .deck-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .remove-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1;
+    padding: 0 3px;
+    cursor: pointer;
+    border-radius: 3px;
+  }
+
+  @media (hover: hover) {
+    .remove-btn:hover {
+      color: var(--accent-danger);
+      background: rgba(248, 113, 113, 0.12);
+    }
+  }
+
+  .btn-row {
+    display: flex;
+    gap: 4px;
+  }
+
+  .mini-btn {
+    min-inline-size: 25px;
+    min-block-size: 22px;
+    padding: 0 5px;
+    background: var(--bg-control);
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  @media (hover: hover) {
+    .mini-btn:hover:not(:disabled) {
+      background: var(--bg-control-hover);
+      color: var(--text-primary);
+    }
+  }
+
+  .mini-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .solo-btn[aria-pressed='true'] {
+    background: var(--accent-solo-bg);
+    border-color: #eab308;
+    color: var(--accent-solo-fg);
+  }
+
+  .mute-btn[aria-pressed='true'] {
+    background: var(--accent-mute-bg);
+    border-color: var(--accent-playhead);
+    color: var(--accent-mute-fg);
+  }
+
+  .import-btn {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--accent-bright);
+  }
+
+  .meter {
+    position: absolute;
+    right: 2px;
+    top: 6px;
+    bottom: 6px;
+    width: 4px;
+    background: var(--bg-canvas);
+    border-radius: 2px;
+    overflow: hidden;
+    display: flex;
+    align-items: flex-end;
+  }
+
+  .meter-fill {
+    width: 100%;
+    background: linear-gradient(to top, #10b981 0%, #34d399 75%, #f59e0b 96%);
+  }
+</style>

@@ -130,6 +130,47 @@ pub enum TempoMode {
     Manual,
 }
 
+fn default_echo_beats() -> f64 {
+    0.75
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FxDefaults {
+    pub gate_rate_beats: f64,
+    pub gate_duty: f64,
+    pub roll_beats: f64,
+    pub crush_bits: f64,
+    pub crush_downsample: f64,
+    pub drive_amount: f64,
+    pub flanger_rate_hz: f64,
+    pub flanger_feedback: f64,
+    pub echo_beats: f64,
+    pub echo_feedback: f64,
+    pub echo_damping: f64,
+    pub reverb_size: f64,
+    pub reverb_damping: f64,
+}
+
+impl Default for FxDefaults {
+    fn default() -> Self {
+        Self {
+            gate_rate_beats: 0.5,
+            gate_duty: 0.5,
+            roll_beats: 0.5,
+            crush_bits: 6.0,
+            crush_downsample: 6.0,
+            drive_amount: 4.5,
+            flanger_rate_hz: 0.35,
+            flanger_feedback: 0.45,
+            echo_beats: 0.75,
+            echo_feedback: 0.45,
+            echo_damping: 0.35,
+            reverb_size: 0.89,
+            reverb_damping: 0.24,
+        }
+    }
+}
+
 /// Flattened, sample-accurate Timeline IR consumed by `mix-engine`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledMix {
@@ -137,6 +178,10 @@ pub struct CompiledMix {
     pub target_lufs: f64,
     pub true_peak_ceiling_db: f64,
     pub tempo_mode: TempoMode,
+    #[serde(default = "default_echo_beats")]
+    pub default_echo_beats: f64,
+    #[serde(default)]
+    pub fx_defaults: FxDefaults,
     pub decks: Vec<DeckId>,
     pub fx_buses: Vec<BusId>,
     pub tracks: HashMap<TrackId, TrackAsset>,
@@ -153,6 +198,8 @@ impl Default for CompiledMix {
             target_lufs: -14.0,
             true_peak_ceiling_db: -1.0,
             tempo_mode: TempoMode::AutoCrossfade,
+            default_echo_beats: 0.75,
+            fx_defaults: FxDefaults::default(),
             decks: vec!["A".to_string(), "B".to_string()],
             fx_buses: vec!["echo".to_string(), "reverb".to_string()],
             tracks: HashMap::new(),
