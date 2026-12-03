@@ -100,12 +100,15 @@
     const skf = uiStore.selectedKeyframe;
     const spec = selectedKfSpec;
     if (!skf || !spec || !Number.isFinite(newBeat)) return;
-    const clamped = Math.max(0, newBeat);
     const valStr = spec.formatDsl(skf.value);
+    // A song's effects are timed on the song's own beat grid, from its first downbeat.
+    const song = projectStore.snapshot?.compiled.placements.find((p) => p.id === skf.origin.song);
+    const zero = song ? song.set_start_beat - song.track_cue_in_beat : 0;
+    const clamped = Math.max(Math.max(0, zero), newBeat);
     await projectStore.patchAst({
       kind: 'UpdateKeyframe',
       origin: skf.origin,
-      replacement: `${valStr} at ${clamped.toFixed(4)}b`,
+      replacement: `${valStr} at ${(clamped - zero).toFixed(4)}b`,
     });
     uiStore.selectedKeyframe = null;
   }
@@ -126,7 +129,14 @@
   }
 </script>
 
-<aside class="dock scroller" class:collapsed={uiStore.dockCollapsed} aria-label="Console Dock Inspector">
+<aside
+  id="console-dock"
+  class="dock scroller"
+  class:collapsed={uiStore.dockCollapsed}
+  class:resizing={uiStore.dockResizing}
+  style:width={uiStore.dockCollapsed ? undefined : `${uiStore.dockWidth}px`}
+  aria-label="Console Dock Inspector"
+>
   <div class="dock-header">
     {#if !uiStore.dockCollapsed}
       <span>Inspector</span>
@@ -425,7 +435,10 @@
             {/if}
           </div>
           {#if !activeSpec}
-            <p class="fx-empty">Select an effect below to edit its settings.</p>
+            <p class="fx-empty">
+              Select an effect below to edit its settings. Shift+drag across the lanes to clear
+              the effects inside a window.
+            </p>
           {:else if effectControls.length === 0}
             <p class="fx-empty">
               {activeSpec.label} has no extra settings — draw its curve on the timeline.
@@ -550,6 +563,7 @@
 <style>
   .dock {
     width: 240px;
+    max-width: 60vw;
     flex-shrink: 0;
     background: var(--bg-panel);
     border-right: 1px solid var(--border-subtle);
@@ -569,6 +583,10 @@
   .dock.collapsed {
     width: 36px;
     overflow: hidden;
+  }
+
+  .dock.resizing {
+    transition: none;
   }
 
   .dock-header {

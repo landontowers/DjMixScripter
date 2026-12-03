@@ -18,6 +18,14 @@ pub struct AstOrigin {
     pub byte_start: usize,
     pub byte_end: usize,
     pub template_call_id: Option<u64>,
+    /// The timeline statement that produced the node: the unit that is deleted or moved as a
+    /// whole. For a template's keyframes it is the statement in the template body, and the
+    /// editable unit is the call (`template_call_id`).
+    #[serde(default)]
+    pub stmt_id: u64,
+    /// The song placement whose `play` block owns the node, if any.
+    #[serde(default)]
+    pub song: Option<PlacementId>,
 }
 
 /// Time-stretching mode for a placed track.

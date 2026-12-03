@@ -16,9 +16,14 @@ pub enum AstPatch {
         origin: AstOrigin,
         replacement: String,
     },
-    /// Deletes the statement line owning this keyframe.
+    /// Deletes the statement owning this keyframe (a whole `ramp` for either of its points).
     DeleteKeyframe {
         origin: AstOrigin,
+    },
+    /// Deletes timeline statements by id, at any depth (song effects, `at` blocks, template
+    /// calls). `at` blocks left empty go too.
+    DeleteStatements {
+        ids: Vec<u64>,
     },
     /// Expands an `apply template(...)` call into explicit statements in place.
     UnrollTemplate {
@@ -28,12 +33,17 @@ pub enum AstPatch {
 
 /// Applies an `AstPatch` to the `.mix` source text, returning the updated script.
 pub fn apply_patch(src: &str, patch: &AstPatch) -> Result<String, DslError> {
-    if let AstPatch::UnrollTemplate { call_id } = patch {
-        return unroll_template_in_source(src, *call_id);
+    match patch {
+        AstPatch::UnrollTemplate { call_id } => return unroll_template_in_source(src, *call_id),
+        AstPatch::DeleteStatements { ids } => return crate::song_edit::delete_statements(src, ids),
+        AstPatch::DeleteKeyframe { origin } if origin.template_call_id.is_none() && origin.stmt_id != 0 => {
+            return crate::song_edit::delete_statements(src, &[origin.stmt_id]);
+        }
+        _ => {}
     }
 
     let (start, end, replacement) = match patch {
-        AstPatch::UnrollTemplate { .. } => unreachable!(),
+        AstPatch::UnrollTemplate { .. } | AstPatch::DeleteStatements { .. } => unreachable!(),
         AstPatch::ReplaceSpan {
             byte_start,
             byte_end,
@@ -317,21 +327,119 @@ timeline {
             .unwrap()
             .template_call_id
             .is_none());
+    }
 
-        // Also test unrolling the exact tech_house_test.mix template and then updating a keyframe
-        let real_src = include_str!("../../../examples/tech_house_test.mix");
-        let real_ast = parse_script(real_src).unwrap();
-        let real_mix = compile_script(&real_ast, &HashMap::new()).unwrap();
-        let real_call_id = real_mix
+    /// A self-contained, project-shaped script (comments, set block, tracks, preset,
+    /// multi-parameter template, nested `at` blocks) so the test never depends on local files.
+    const PROJECT_SCRIPT: &str = r#"
+# Two-deck tech house transition
+set {
+  sample_rate = 48000
+  target_lufs = -14.0
+  initial_bpm = 124.0
+}
+
+track t1 "music/track_one.flac" {
+  bpm = 124.0
+  downbeat = 0:00.412s
+}
+
+track t2 "music/track_two.flac" {
+  bpm = 124.0
+  downbeat = 0:01.105s
+}
+
+preset warm_hpf : filter {
+  mode = hpf
+  resonance = 0.9
+}
+
+template bass_swap(from_deck, to_deck, bars = 16, curve = s_curve) {
+  ramp deck[to_deck].fader   from 0%   at +0b            to 100% at +bars*2b   curve curve
+  ramp deck[from_deck].eq.low from 100% at +bars*2b-1b to 0%   at +bars*2b+1b curve linear
+  ramp deck[to_deck].eq.low   from 0%   at +bars*2b-1b to 100% at +bars*2b+1b curve linear
+  ramp deck[from_deck].fader from 100% at +bars*2b     to 0%   at +bars*4b   curve curve
+}
+
+timeline {
+  play t1 on deck A at bar 1.1 { duration = 128b }
+  play t2 on deck B at bar 17.1 { cue_in = 16b duration = 128b }
+
+  # The transition itself
+  at bar 17.1 {
+    apply bass_swap(from_deck = A, to_deck = B, bars = 8)
+    use preset warm_hpf on deck B
+    ramp deck[B].filter.cutoff from 800Hz at +0b to 20Hz at +16b curve log
+  }
+}
+"#;
+
+    /// `(target, [(sample, value)])` for every automation, sorted, ignoring AST origins.
+    fn automation_values(mix: &mix_types::CompiledMix) -> Vec<(String, Vec<(u64, i64)>)> {
+        let mut out: Vec<(String, Vec<(u64, i64)>)> = mix
+            .automations
+            .iter()
+            .map(|a| {
+                let kfs = a
+                    .keyframes
+                    .iter()
+                    .map(|k| (k.time.sample, (k.value * 1e9).round() as i64))
+                    .collect();
+                (format!("{:?}", a.target), kfs)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn unrolls_template_in_full_project_script_then_patches_unrolled_keyframe() {
+        let ast = parse_script(PROJECT_SCRIPT).unwrap();
+        let mix = compile_script(&ast, &HashMap::new()).unwrap();
+        let call_id = mix
             .automations
             .iter()
             .flat_map(|a| a.keyframes.iter())
             .find_map(|k| k.origin.as_ref().and_then(|o| o.template_call_id))
             .unwrap();
-        let real_unrolled = apply_patch(real_src, &AstPatch::UnrollTemplate { call_id: real_call_id }).unwrap();
-        let real_ast2 = parse_script(&real_unrolled).unwrap();
-        let real_mix2 = compile_script(&real_ast2, &HashMap::new()).unwrap();
-        assert!(!real_mix2.automations.is_empty());
+
+        let unrolled = apply_patch(PROJECT_SCRIPT, &AstPatch::UnrollTemplate { call_id }).unwrap();
+        assert!(!unrolled.contains("apply bass_swap"));
+        assert!(unrolled.contains("# The transition itself"));
+        assert!(unrolled.contains("use preset warm_hpf on deck B"));
+
+        // Unrolling must not change what the mix sounds like.
+        let unrolled_mix = compile_script(&parse_script(&unrolled).unwrap(), &HashMap::new()).unwrap();
+        assert_eq!(automation_values(&mix), automation_values(&unrolled_mix));
+        assert!(unrolled_mix
+            .automations
+            .iter()
+            .flat_map(|a| a.keyframes.iter())
+            .all(|k| k.origin.as_ref().is_none_or(|o| o.template_call_id.is_none())));
+
+        // Unrolled keyframes are now individually editable.
+        let fader_b = unrolled_mix
+            .automations
+            .iter()
+            .find(|a| a.target == ParamTarget::DeckFader { deck: "B".into() })
+            .unwrap();
+        let origin = fader_b.keyframes[1].origin.clone().unwrap();
+        let edited = apply_patch(
+            &unrolled,
+            &AstPatch::UpdateKeyframe {
+                origin,
+                replacement: "90% at +12b".into(),
+            },
+        )
+        .unwrap();
+        let edited_mix = compile_script(&parse_script(&edited).unwrap(), &HashMap::new()).unwrap();
+        let edited_fader_b = edited_mix
+            .automations
+            .iter()
+            .find(|a| a.target == ParamTarget::DeckFader { deck: "B".into() })
+            .unwrap();
+        assert!((edited_fader_b.keyframes[1].value - 0.90).abs() < 1e-9);
+        assert!((edited_fader_b.keyframes[1].time.beat - (64.0 + 12.0)).abs() < 1e-9);
     }
 
     #[test]
@@ -345,6 +453,8 @@ timeline {
                     byte_start: 0,
                     byte_end: 1,
                     template_call_id: Some(99),
+                    stmt_id: 1,
+                    song: None,
                 },
                 replacement: "x".into(),
             }

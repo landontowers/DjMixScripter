@@ -125,7 +125,7 @@ flowchart TD
     subgraph App["App Shell (100vw × 100vh, Studio Dark Mode)"]
         TopBar["Top Transport Bar (40px): Project + Undo/Redo | SVG Transport + Master LCD | Settings ⚙ + Export…"]
         subgraph Main["Main Workspace (flex: 1, min-height: 0)"]
-            Dock["Left Console Dock (240px / 36px collapsed): Selected Clip & Loop | Tempo Mode | Automation Matrix + Keyframe Inspector"]
+            Dock["Left Console Dock (240px default, drag-resizable 200–640px / 36px collapsed): Selected Clip & Loop | Tempo Mode | Automation Matrix + Keyframe Inspector"]
             subgraph Arrange["Arrangement View (flex: 1, min-width: 0)"]
                 TopStrips["Pinned Header Gutter (104px) + Sticky Bar/Beat Ruler (26px) + Master Tempo Curve Strip (22px)"]
                 Decks["Deck Rows (flex: 1): [104px Deck Header: Name, S, M, +Song, Meter] + [Full-Height Waveform & Curve Canvas]"]
@@ -196,9 +196,16 @@ flowchart TD
 
 ---
 
-### 5.2 Left Console Dock (`240px` Expanded / `36px` Collapsed)
+### 5.2 Left Console Dock (`240px` Default, Resizable / `36px` Collapsed)
 
-Collapsible via header `«` button (`B` shortcut). Ordered by frequency of inspection:
+Collapsible via header `«` button (`B` shortcut). Ordered by frequency of inspection.
+
+**Resizable edge:** a `7px` hit strip on the dock's right border (a `col-resize` separator that
+highlights in `--accent-bright` on hover or drag) resizes the dock between `200px` and `640px`,
+never more than `60%` of the window. Double-clicking it resets to `240px`. When it has keyboard
+focus, `←`/`→` step `16px` (`Shift` = `64px`) and `Home`/`End` jump to the limits. The width is
+saved in `localStorage` (`djmix.dockWidth`) and restored on launch. Width transitions are off
+while dragging so the edge tracks the pointer exactly.
 
 #### 1. Selected Song & Loop Region Card (Reserved `168px` min-height)
 - **Empty State:** Quiet dashed frame: *"Click any clip on the timeline to inspect BPM, key, split, or loop."* (Prevents vertical jumping of panels below.)
@@ -223,7 +230,8 @@ Collapsible via header `«` button (`B` shortcut). Ordered by frequency of inspe
   - **Active-Automation Indicator:** Parameters that already contain `>= 1` keyframes on any deck render a **solid glowing color dot** and subtle `#1e1e24` fill; unused parameters at neutral default render a **hollow ring dot** so the user immediately sees what is automated on the mix!
 - **Selected Parameter / Keyframe Footer (`tabular-nums`):**
   - Shows active parameter's neutral default (`Fader • Default: 100% (Unity)`).
-  - When a keyframe node is selected on the canvas, displays exact **`Beat`** (`32.2500b`), **`Value`** (`85%`), **`Curve`** (`Linear` / `S-Curve` / `Step`), and a `Delete Point` button for precision keyboard entry without mouse-slip!
+  - When a keyframe node is selected on the canvas, displays exact **`Beat`** (`32.2500b`), **`Value`** (`85%`), **`Curve`** (`Linear` / `S-Curve` / `Step`), and a `Delete Point` button for precision keyboard entry without mouse-slip! `Beat` is a mix beat; for a song's keyframe it is written back on the song's grid and cannot go before the song's beat 0.
+  - With no parameter selected, the hint reads *"Select an effect below to edit its settings. Shift+drag across the lanes to clear the effects inside a window."*
 
 ---
 
@@ -266,9 +274,12 @@ Waveform beatmarkers (`custom_beats_sec` from cached `stratum-dsp` analysis, lin
   - **1 Keyframe:** Dashed neutral line `< kf[0].beat` stepping to Point #1. Second click creates **Point #2**, forming the **first line/ramp**.
   - **2+ Keyframes:** Dashed neutral line `< kf[0].beat` ("no effect" before first point) → solid `2px` curve across keyframes → hold after last point.
   - **Node Gestures:** `Click` = Select node (white outer ring); `Drag` = Move `(beat, value)` with floating `85% @ 32.25b` tooltip; `Drag on segment` = Insert intermediate node; `Right-Click` / `Double-Click` / `Del` = Delete node; `Esc` = Cancel in-progress drag.
+- **Effects Belong to Songs:** Keyframes drawn on a lane join the song under them on that deck (or the nearest earlier one) and are stored in that song's `play` block. Dragging a clip shows its keyframes as faint ghosts at the drop position, and the keyframes travel with the clip when it moves in time or to another deck. Trims, splits and loops keep them on the same audio. A song's keyframe cannot be dragged before the song's beat 0.
+- **Range Clear (`Shift+Drag` on lanes):** Draws a translucent window across the decks it spans, labelled `Clear N effects`, with a rose (`#fb7185`) ring on every keyframe that would go. On release, effects lying **wholly** inside the window are deleted in one undoable edit; anything reaching past either edge stays (and so does anything sharing a script statement with it). `Esc` cancels. If nothing qualifies, the footer says *"No effects lie wholly inside …"* and nothing changes. With one parameter selected in the Dock only its lanes are cleared; with `All Curves`, every lane.
 
 #### 5. Bottom Overview Minimap & Logarithmic Zoom Bar (`32px`)
 - **Overview Minimap (`flex: 1`):** Draws mini colored bars for every clip across `0 .. totalBeats`, the red playhead line, amber `[In..Out]` region, and a bright-bordered viewport window (`viewStartBeat .. viewEndBeat`). Dragging the window pans freely past the playhead (auto-unchecking `Follow`); dragging its edges zooms horizontally.
+- **Wheel Panning:** Horizontal wheel input pans the decks from anywhere in the Arrangement View (lanes, deck headers, the minimap bar, or the empty space below the last deck) and unchecks `Follow`. Panning is 1:1 in pixels for trackpads and smooth wheels; a lone side-wheel notch moves at least `40px` so it never feels stuck (macOS reports a slow notch as about `4px`).
 - **Logarithmic Zoom Pod (`220px`):** `-` button, logarithmic slider (`visibleBeats = 1 * Math.pow(totalBeats, 1 - sliderNorm)`), `+` button, `Fit` button, and fixed `48px` readout (`32.0b`).
 
 ---
@@ -288,7 +299,9 @@ Waveform beatmarkers (`custom_beats_sec` from cached `stratum-dsp` analysis, lin
 | **Clip Body (Normal)** | Click = Select + Seek; Drag = Move | `Alt` = free | `move` | Moves clip across beats or between Deck lanes |
 | **Clip Body (`Loop Region`)** | Drag (or drag amber handles) | `Alt` = free | `col-resize` | Defines/refines `[startBeat..endBeat]` loop window |
 | **Minimap Lens** | Drag body = Pan; Drag edge = Zoom | Click outside = Jump | `grab` / `ew-resize` | Navigates entire mix; unchecks `Follow` |
-| **Canvas Wheel** | `Wheel` = Zoom at cursor | `Shift+Wheel` / `deltaX` = Pan | — | Zooms around mouse beat or pans independently |
+| **Canvas Wheel** | `Wheel` over lanes/ruler = Zoom at cursor | Side wheel / `Shift+Wheel` / `deltaX` = Pan from anywhere in the arrangement, incl. empty space below the decks, deck headers and minimap (`lib/wheel.ts`: 1:1 px, a lone notch moves ≥ 40 px) | — | Zooms around mouse beat or pans independently |
+| **Lanes Range Clear** | `Shift+Drag` across lanes = window | Release = clear effects lying wholly inside the window on the decks it spans (`Esc` cancels) | — | Effects reaching past either edge stay; preview rings what goes; undoable |
+| **Inspector Edge** | Drag = resize Console Dock (200–640 px, ≤ 60% of window) | Double-click = reset to 240 px; arrows when focused | `col-resize` | Width remembered across launches |
 
 ### 6.2 Keyboard Shortcuts
 
@@ -314,15 +327,19 @@ ui/src/
 │   └── tokens.css                 # Single dark-mode token sheet & tabular-nums utilities
 ├── stores/
 │   ├── project.svelte.ts          # ProjectSnapshot, transport, undo/redo, loopRegion, inOutRange
-│   └── ui.svelte.ts               # dockCollapsed, selectedKf, exportPopoverOpen, settingsOpen, hoverBeat, altHeld
+│   └── ui.svelte.ts               # dockCollapsed, dockWidth, selectedKf, viewport + panByWheel, popovers, hoverBeat, altHeld
+├── lib/
+│   ├── manipSpecs.ts              # The 17-parameter registry (§3.4): ranges, laws, defaults, DSL formats
+│   ├── wheel.ts                   # Wheel events → pan pixels (side wheel, trackpad, notch minimum)
+│   └── effectRange.ts             # Which effects a range clear removes
 ├── components/
 │   ├── TopTransportBar.svelte     # 40px header + anchored Settings & Export popovers
-│   ├── ConsoleDock.svelte         # 240px/36px left inspector (Clip/Loop card, Tempo Mode, Automation Matrix)
-│   ├── ArrangementView.svelte     # Coordinates 104px DeckHeaderColumn + Ruler + TempoStrip + TimelineCanvas
+│   ├── ConsoleDock.svelte         # Resizable (200–640px) / 36px left inspector (Clip/Loop card, Tempo Mode, Automation Matrix)
+│   ├── TimelineCanvas.svelte      # Arrangement: Ruler + TempoStrip + lanes, clip/keyframe gestures, range clear, wheel
 │   ├── DeckHeaderColumn.svelte    # Pinned 104px per-deck headers (Name, Solo, Mute, +Song, Remove, Meter)
 │   ├── MinimapNavBar.svelte       # 32px Overview Minimap lens + Logarithmic Zoom pod
 │   └── StatusFooter.svelte        # 24px action/error log + Hover Bar.Beat & live Snap readout
-└── App.svelte                     # Root layout grid, drag-and-drop FLAC listener, global shortcut router
+└── App.svelte                     # Root layout grid, dock resize edge, drag-and-drop FLAC listener, global shortcut router
 ```
 
 ### Implementation Sequence

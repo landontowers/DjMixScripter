@@ -16,6 +16,37 @@ struct EvalContext {
     vars: HashMap<String, Expr>,
     anchor_beat: f64,
     template_call_id: Option<NodeId>,
+    /// Set while compiling a song's own effects (inside its `play` block).
+    song: Option<SongScope>,
+}
+
+#[derive(Debug, Clone)]
+struct SongScope {
+    placement_id: u64,
+    deck: String,
+    /// Mix beat of the song's beat 0 (its first downbeat): `set_start_beat - cue_in`.
+    zero_beat: f64,
+}
+
+impl EvalContext {
+    fn origin(&self, stmt: &Spanned<TimelineStmt>, node_id: NodeId, start: usize, end: usize) -> AstOrigin {
+        AstOrigin {
+            node_id,
+            byte_start: start,
+            byte_end: end,
+            template_call_id: self.template_call_id,
+            stmt_id: stmt.id,
+            song: self.song.as_ref().map(|s| s.placement_id),
+        }
+    }
+}
+
+fn compile_error(span: Span, msg: impl Into<String>) -> DslError {
+    DslError::Compile {
+        start: span.start,
+        end: span.end,
+        msg: msg.into(),
+    }
 }
 
 /// Compiles a parsed `MixScript` into a `CompiledMix` Timeline IR.
@@ -193,6 +224,7 @@ pub fn compile_script(
         vars: HashMap::new(),
         anchor_beat: 0.0,
         template_call_id: None,
+        song: None,
     };
 
     let mut tempo_ramps: Vec<(f64, f64, f64, f64, TempoCurveKind)> = Vec::new();
@@ -322,6 +354,7 @@ fn collect_tempo_ramps(
                     vars: ctx.vars.clone(),
                     anchor_beat: b,
                     template_call_id: ctx.template_call_id,
+                    song: ctx.song.clone(),
                 };
                 let refs: Vec<&Spanned<TimelineStmt>> = at_blk.body.iter().collect();
                 collect_tempo_ramps(&refs, templates, &sub_ctx, initial_bpm, out)?;
@@ -423,6 +456,7 @@ fn compile_stmt(
                 vars: ctx.vars.clone(),
                 anchor_beat: b,
                 template_call_id: ctx.template_call_id,
+                song: ctx.song.clone(),
             };
             for s in &at_blk.body {
                 compile_stmt(
@@ -438,6 +472,9 @@ fn compile_stmt(
             }
         }
         TimelineStmt::Play(play) => {
+            if ctx.song.is_some() {
+                return Err(compile_error(stmt.span, "a song cannot be played inside another song's block"));
+            }
             if !mix.tracks.contains_key(&play.track_id) {
                 return Err(DslError::Compile {
                     start: stmt.span.start,
@@ -497,16 +534,36 @@ fn compile_stmt(
                 pitch_mode,
                 sync_mode,
                 gain_trim_db,
-                origin: Some(AstOrigin {
-                    node_id: stmt.id,
-                    byte_start: stmt.span.start,
-                    byte_end: stmt.span.end,
-                    template_call_id: ctx.template_call_id,
-                }),
+                origin: Some(ctx.origin(stmt, stmt.id, stmt.span.start, stmt.span.end)),
             });
+
+            let zero_beat = set_start_beat - cue_in_beat;
+            let song_ctx = EvalContext {
+                vars: ctx.vars.clone(),
+                anchor_beat: zero_beat,
+                template_call_id: ctx.template_call_id,
+                song: Some(SongScope {
+                    placement_id: id,
+                    deck: play.deck.clone(),
+                    zero_beat,
+                }),
+            };
+            for s in &play.effects {
+                compile_stmt(
+                    s,
+                    templates,
+                    presets,
+                    &song_ctx,
+                    default_pitch_mode,
+                    next_placement_id,
+                    mix,
+                    auto_map,
+                )?;
+            }
         }
         TimelineStmt::Ramp(ramp) => {
             if matches!(ramp.target, TargetExpr::Tempo) {
+                reject_global_target_in_song(&ramp.target, ctx, stmt.span)?;
                 let b0 = eval_time_beat(&ramp.from_at, ctx, &mix.tempo_map)?;
                 let b1 = eval_time_beat(&ramp.to_at, ctx, &mix.tempo_map)?;
                 let v0 = eval_number(&ramp.from_val, &ctx.vars)?;
@@ -519,23 +576,13 @@ fn compile_stmt(
                     time: TimelineTime::from_beat(b0, &mix.tempo_map, mix.sample_rate),
                     value: v0,
                     curve,
-                    origin: Some(AstOrigin {
-                        node_id: ramp.from_val.id,
-                        byte_start: ramp.from_val.span.start,
-                        byte_end: ramp.from_at.span.end,
-                        template_call_id: ctx.template_call_id,
-                    }),
+                    origin: Some(ctx.origin(stmt, ramp.from_val.id, ramp.from_val.span.start, ramp.from_at.span.end)),
                 });
                 track.keyframes.push(Keyframe {
                     time: TimelineTime::from_beat(b1, &mix.tempo_map, mix.sample_rate),
                     value: v1,
                     curve: CurveType::Linear,
-                    origin: Some(AstOrigin {
-                        node_id: ramp.to_val.id,
-                        byte_start: ramp.to_val.span.start,
-                        byte_end: ramp.to_at.span.end,
-                        template_call_id: ctx.template_call_id,
-                    }),
+                    origin: Some(ctx.origin(stmt, ramp.to_val.id, ramp.to_val.span.start, ramp.to_at.span.end)),
                 });
                 return Ok(());
             }
@@ -558,23 +605,13 @@ fn compile_stmt(
                 time: TimelineTime::from_beat(b0, &mix.tempo_map, mix.sample_rate),
                 value: v0,
                 curve,
-                origin: Some(AstOrigin {
-                    node_id: ramp.from_val.id,
-                    byte_start: ramp.from_val.span.start,
-                    byte_end: ramp.from_at.span.end,
-                    template_call_id: ctx.template_call_id,
-                }),
+                origin: Some(ctx.origin(stmt, ramp.from_val.id, ramp.from_val.span.start, ramp.from_at.span.end)),
             });
             track.keyframes.push(Keyframe {
                 time: TimelineTime::from_beat(b1, &mix.tempo_map, mix.sample_rate),
                 value: v1,
                 curve: CurveType::Linear,
-                origin: Some(AstOrigin {
-                    node_id: ramp.to_val.id,
-                    byte_start: ramp.to_val.span.start,
-                    byte_end: ramp.to_at.span.end,
-                    template_call_id: ctx.template_call_id,
-                }),
+                origin: Some(ctx.origin(stmt, ramp.to_val.id, ramp.to_val.span.start, ramp.to_at.span.end)),
             });
         }
         TimelineStmt::SetParam(sp) => {
@@ -601,12 +638,7 @@ fn compile_stmt(
                 } else {
                     CurveType::Linear
                 },
-                origin: Some(AstOrigin {
-                    node_id: sp.value.id,
-                    byte_start: sp.value.span.start,
-                    byte_end: span_end,
-                    template_call_id: ctx.template_call_id,
-                }),
+                origin: Some(ctx.origin(stmt, sp.value.id, sp.value.span.start, span_end)),
             });
         }
         TimelineStmt::UsePreset(up) => {
@@ -619,22 +651,35 @@ fn compile_stmt(
                 Some(t) => eval_time_beat(t, ctx, &mix.tempo_map)?,
                 None => ctx.anchor_beat,
             };
+            let deck = match (&up.deck, &ctx.song) {
+                (Some(d), None) => d.clone(),
+                (None, Some(song)) => song.deck.clone(),
+                (Some(_), Some(_)) => {
+                    return Err(compile_error(
+                        stmt.span,
+                        "inside a song, presets apply to the song's own deck: drop `on deck`",
+                    ));
+                }
+                (None, None) => {
+                    return Err(compile_error(stmt.span, "`use preset` needs `on deck X` outside a song"));
+                }
+            };
             if preset.kind == "filter" {
                 for prop in &preset.props {
                     let target = match prop.key.as_str() {
                         "mode" => ParamTarget::DeckFilterMode {
-                            deck: up.deck.clone(),
+                            deck: deck.clone(),
                         },
                         "cutoff" => ParamTarget::DeckFilter {
-                            deck: up.deck.clone(),
+                            deck: deck.clone(),
                             param: FilterParam::CutoffHz,
                         },
                         "resonance" => ParamTarget::DeckFilter {
-                            deck: up.deck.clone(),
+                            deck: deck.clone(),
                             param: FilterParam::ResonanceQ,
                         },
                         "mix" => ParamTarget::DeckFilter {
-                            deck: up.deck.clone(),
+                            deck: deck.clone(),
                             param: FilterParam::Mix,
                         },
                         other => {
@@ -653,17 +698,18 @@ fn compile_stmt(
                         time: TimelineTime::from_beat(b, &mix.tempo_map, mix.sample_rate),
                         value: val,
                         curve: CurveType::Step,
-                        origin: Some(AstOrigin {
-                            node_id: stmt.id,
-                            byte_start: stmt.span.start,
-                            byte_end: stmt.span.end,
-                            template_call_id: ctx.template_call_id,
-                        }),
+                        origin: Some(ctx.origin(stmt, stmt.id, stmt.span.start, stmt.span.end)),
                     });
                 }
             }
         }
         TimelineStmt::ApplyTemplate(app) => {
+            if ctx.song.is_some() {
+                return Err(compile_error(
+                    stmt.span,
+                    "templates name their decks, so they cannot go inside a song: apply them outside",
+                ));
+            }
             let tpl = templates
                 .get(&app.template_name)
                 .ok_or_else(|| DslError::Compile {
@@ -750,7 +796,28 @@ fn bind_template_args(
         vars,
         anchor_beat: parent_ctx.anchor_beat,
         template_call_id: Some(call_id),
+        song: parent_ctx.song.clone(),
     })
+}
+
+/// Song effects act on the song's own deck, so they cannot name a deck, a bus, the
+/// crossfader or the mix tempo.
+fn reject_global_target_in_song(t: &TargetExpr, ctx: &EvalContext, span: Span) -> Result<(), DslError> {
+    if ctx.song.is_none() {
+        return Ok(());
+    }
+    let msg = match t {
+        TargetExpr::SongField { .. } => return Ok(()),
+        TargetExpr::DeckField { path, .. } => format!(
+            "inside a song, effects apply to the song's own deck: write `{}` without `deck[..]`",
+            path.join(".")
+        ),
+        TargetExpr::Tempo => "tempo belongs to the whole mix: set it outside songs".to_string(),
+        TargetExpr::Crossfader | TargetExpr::BusField { .. } => {
+            "the crossfader and buses belong to the whole mix: automate them outside songs".to_string()
+        }
+    };
+    Err(compile_error(span, msg))
 }
 
 fn resolve_target(
@@ -758,9 +825,20 @@ fn resolve_target(
     ctx: &EvalContext,
     span: Span,
 ) -> Result<ParamTarget, DslError> {
+    reject_global_target_in_song(t, ctx, span)?;
     match t {
         TargetExpr::Tempo => Ok(ParamTarget::MasterTempoBpm),
         TargetExpr::Crossfader => Ok(ParamTarget::Crossfader),
+        TargetExpr::SongField { path } => match &ctx.song {
+            Some(song) => deck_param(song.deck.clone(), path, span),
+            None => Err(compile_error(
+                span,
+                format!(
+                    "`{0}` has no deck here: write `deck[A].{0}`, or put it inside a song's `play` block",
+                    path.join(".")
+                ),
+            )),
+        },
         TargetExpr::DeckField { deck, path } => {
             let deck_name = match deck {
                 ExprOrIdent::Ident(id) => match ctx.vars.get(id) {
@@ -768,95 +846,7 @@ fn resolve_target(
                     _ => id.clone(),
                 },
             };
-            let joined = path.join(".");
-            match joined.as_str() {
-                "fader" => Ok(ParamTarget::DeckFader { deck: deck_name }),
-                "gain" => Ok(ParamTarget::DeckGain { deck: deck_name }),
-                "eq.low" => Ok(ParamTarget::DeckEq {
-                    deck: deck_name,
-                    band: EqBand::Low,
-                }),
-                "eq.mid" => Ok(ParamTarget::DeckEq {
-                    deck: deck_name,
-                    band: EqBand::Mid,
-                }),
-                "eq.high" => Ok(ParamTarget::DeckEq {
-                    deck: deck_name,
-                    band: EqBand::High,
-                }),
-                "filter.cutoff" => Ok(ParamTarget::DeckFilter {
-                    deck: deck_name,
-                    param: FilterParam::CutoffHz,
-                }),
-                "filter.resonance" => Ok(ParamTarget::DeckFilter {
-                    deck: deck_name,
-                    param: FilterParam::ResonanceQ,
-                }),
-                "filter.mix" => Ok(ParamTarget::DeckFilter {
-                    deck: deck_name,
-                    param: FilterParam::Mix,
-                }),
-                "filter.mode" => Ok(ParamTarget::DeckFilterMode { deck: deck_name }),
-                s if s.starts_with("send.") => Ok(ParamTarget::DeckSend {
-                    deck: deck_name,
-                    bus: s.trim_start_matches("send.").to_string(),
-                }),
-                "color_filter" => Ok(ParamTarget::DeckInsertFx {
-                    deck: deck_name,
-                    fx_id: "color_filter".into(),
-                    param: "amount".into(),
-                }),
-                "pan" => Ok(ParamTarget::DeckInsertFx {
-                    deck: deck_name,
-                    fx_id: "pan".into(),
-                    param: "amount".into(),
-                }),
-                "gate.mix" => Ok(ParamTarget::DeckInsertFx {
-                    deck: deck_name,
-                    fx_id: "gate".into(),
-                    param: "mix".into(),
-                }),
-                "crush.mix" => Ok(ParamTarget::DeckInsertFx {
-                    deck: deck_name,
-                    fx_id: "crush".into(),
-                    param: "mix".into(),
-                }),
-                "drive.mix" => Ok(ParamTarget::DeckInsertFx {
-                    deck: deck_name,
-                    fx_id: "drive".into(),
-                    param: "mix".into(),
-                }),
-                "flanger.mix" => Ok(ParamTarget::DeckInsertFx {
-                    deck: deck_name,
-                    fx_id: "flanger".into(),
-                    param: "mix".into(),
-                }),
-                "roll.active" => Ok(ParamTarget::DeckInsertFx {
-                    deck: deck_name,
-                    fx_id: "roll".into(),
-                    param: "active".into(),
-                }),
-                "echo.time" => Ok(ParamTarget::DeckInsertFx {
-                    deck: deck_name,
-                    fx_id: "echo".into(),
-                    param: "time".into(),
-                }),
-                "echo.feedback" | "echo.damping" | "gate.rate" | "gate.duty" | "roll.beats"
-                | "crush.bits" | "crush.downsample" | "drive.amount" | "flanger.rate"
-                | "flanger.feedback" => {
-                    let (fx, param) = joined.split_once('.').unwrap_or((joined.as_str(), ""));
-                    Ok(ParamTarget::DeckInsertFx {
-                        deck: deck_name,
-                        fx_id: fx.to_string(),
-                        param: param.to_string(),
-                    })
-                }
-                _ => Err(DslError::Compile {
-                    start: span.start,
-                    end: span.end,
-                    msg: format!("unknown deck parameter '{joined}'"),
-                }),
-            }
+            deck_param(deck_name, path, span)
         }
         TargetExpr::BusField { bus, path } => {
             let bus_name = match bus {
@@ -870,15 +860,113 @@ fn resolve_target(
     }
 }
 
+fn deck_param(deck_name: String, path: &[String], span: Span) -> Result<ParamTarget, DslError> {
+    let joined = path.join(".");
+    match joined.as_str() {
+        "fader" => Ok(ParamTarget::DeckFader { deck: deck_name }),
+        "gain" => Ok(ParamTarget::DeckGain { deck: deck_name }),
+        "eq.low" => Ok(ParamTarget::DeckEq {
+            deck: deck_name,
+            band: EqBand::Low,
+        }),
+        "eq.mid" => Ok(ParamTarget::DeckEq {
+            deck: deck_name,
+            band: EqBand::Mid,
+        }),
+        "eq.high" => Ok(ParamTarget::DeckEq {
+            deck: deck_name,
+            band: EqBand::High,
+        }),
+        "filter.cutoff" => Ok(ParamTarget::DeckFilter {
+            deck: deck_name,
+            param: FilterParam::CutoffHz,
+        }),
+        "filter.resonance" => Ok(ParamTarget::DeckFilter {
+            deck: deck_name,
+            param: FilterParam::ResonanceQ,
+        }),
+        "filter.mix" => Ok(ParamTarget::DeckFilter {
+            deck: deck_name,
+            param: FilterParam::Mix,
+        }),
+        "filter.mode" => Ok(ParamTarget::DeckFilterMode { deck: deck_name }),
+        s if s.starts_with("send.") => Ok(ParamTarget::DeckSend {
+            deck: deck_name,
+            bus: s.trim_start_matches("send.").to_string(),
+        }),
+        "color_filter" => Ok(ParamTarget::DeckInsertFx {
+            deck: deck_name,
+            fx_id: "color_filter".into(),
+            param: "amount".into(),
+        }),
+        "pan" => Ok(ParamTarget::DeckInsertFx {
+            deck: deck_name,
+            fx_id: "pan".into(),
+            param: "amount".into(),
+        }),
+        "gate.mix" => Ok(ParamTarget::DeckInsertFx {
+            deck: deck_name,
+            fx_id: "gate".into(),
+            param: "mix".into(),
+        }),
+        "crush.mix" => Ok(ParamTarget::DeckInsertFx {
+            deck: deck_name,
+            fx_id: "crush".into(),
+            param: "mix".into(),
+        }),
+        "drive.mix" => Ok(ParamTarget::DeckInsertFx {
+            deck: deck_name,
+            fx_id: "drive".into(),
+            param: "mix".into(),
+        }),
+        "flanger.mix" => Ok(ParamTarget::DeckInsertFx {
+            deck: deck_name,
+            fx_id: "flanger".into(),
+            param: "mix".into(),
+        }),
+        "roll.active" => Ok(ParamTarget::DeckInsertFx {
+            deck: deck_name,
+            fx_id: "roll".into(),
+            param: "active".into(),
+        }),
+        "echo.time" => Ok(ParamTarget::DeckInsertFx {
+            deck: deck_name,
+            fx_id: "echo".into(),
+            param: "time".into(),
+        }),
+        "echo.feedback" | "echo.damping" | "gate.rate" | "gate.duty" | "roll.beats"
+        | "crush.bits" | "crush.downsample" | "drive.amount" | "flanger.rate"
+        | "flanger.feedback" => {
+            let (fx, param) = joined.split_once('.').unwrap_or((joined.as_str(), ""));
+            Ok(ParamTarget::DeckInsertFx {
+                deck: deck_name,
+                fx_id: fx.to_string(),
+                param: param.to_string(),
+            })
+        }
+        _ => Err(DslError::Compile {
+            start: span.start,
+            end: span.end,
+            msg: format!("unknown deck parameter '{joined}'"),
+        }),
+    }
+}
+
 fn eval_time_beat(
     te: &Spanned<TimeExpr>,
     ctx: &EvalContext,
     tempo_map: &TempoMap,
 ) -> Result<f64, DslError> {
+    // Inside a song, `bar X.Y` and `Nb` are on the song's own beat grid.
+    let zero = ctx.song.as_ref().map_or(0.0, |s| s.zero_beat);
     match &te.node {
-        TimeExpr::BarBeat(bar, beat) => Ok((bar - 1.0) * 4.0 + (beat - 1.0)),
+        TimeExpr::BarBeat(bar, beat) => Ok(zero + (bar - 1.0) * 4.0 + (beat - 1.0)),
         TimeExpr::RelativeBeats(expr) => Ok(ctx.anchor_beat + eval_number(expr, &ctx.vars)?),
-        TimeExpr::AbsoluteBeats(expr) => eval_number(expr, &ctx.vars),
+        TimeExpr::AbsoluteBeats(expr) => Ok(zero + eval_number(expr, &ctx.vars)?),
+        TimeExpr::Seconds(_) if ctx.song.is_some() => Err(compile_error(
+            te.span,
+            "inside a song, times are on the song's beat grid: use `Nb`, `bar X.Y` or `+Nb`",
+        )),
         TimeExpr::Seconds(sec) => Ok(tempo_map.seconds_to_beat(*sec)),
     }
 }

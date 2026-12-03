@@ -20,6 +20,8 @@
 | **DSP / FX (v1)** | Comprehensive DJ mixer & FX suite (isolator EQs, resonant filters, echo/delay, reverb, loops, etc.). **Stem separation** deferred to post-v1. |
 | **Decks** | Start with **2 decks** in v1, architected as an **N-deck / N-bus** graph for easy expansion. |
 | **Architecture** | **Separate backend & frontend**: decoupled Rust engine crate + **Tauri IPC** for GUI + **CLI** sharing the same core API. |
+| **Platforms** | **macOS and Linux**, both actively supported (development alternates between them). Projects use script-relative track paths, and audio preview adapts to whatever rate the output device runs at. |
+| **Effect Ownership** | Effects (EQ, filter, FX automation) belong to the **song** they are drawn on, not the deck: moving, trimming, splitting or looping a song carries its effects. |
 | **Debugging & Preview** | Export individual transitions *and* play/audition them directly in CLI/GUI. |
 | **Metadata** | Export tracklist metadata (timestamps, `.cue` sheet, etc.). |
 | **Future (v3)** | Live DJ mixing through the **same audio engine** (block-based real-time-capable architecture). |
@@ -55,6 +57,8 @@ We do **not** need to reimplement beat/downbeat detection from scratch. Strong o
 | **`aubio` / `essentia`** | C / C++ | Classic MIR toolkits (`aubiotrack`, `RhythmExtractor2013`). | Mature fallbacks if needed via FFI. |
 
 **Recommended Strategy:** Use **`beat-this-rs` / `stratum-dsp`** for automatic BPM, downbeat, and key analysis on track import, cache the analyzed grid, and always allow **manual DSL/GUI overrides** (plus optional Mixxx/Rekordbox import later).
+
+**Outcome so far:** `stratum-dsp` is integrated; `beat-this-rs` is not yet. On real dance tracks stratum-dsp's raw beats drift through beatless intros, so its first downbeat was often wrong. The analyzer now fits one constant grid to the beats the tracker got right, snaps it to a whole BPM, and finds beat 1 from the kick and bass energy (BACKEND_DESIGN §7.1). Octave errors (half or double tempo) are still unhandled and need a manual `bpm` override.
 
 ### 3.2 FLAC I/O & Streaming — *Pure Rust*
 - **Decode:** `symphonia` or `claxon` into `f32`/`f64` samples, chunked/streamed around the active timeline window so memory stays flat across long sets.

@@ -12,6 +12,9 @@ pub fn parse_script(src: &str) -> Result<MixScript, DslError> {
     p.parse_mix_script()
 }
 
+/// A `play` block: its properties, its effect statements, and the span of its braces.
+type PlayBlock = (Vec<Assign>, Vec<Spanned<TimelineStmt>>, Span);
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -27,6 +30,12 @@ impl Parser {
 
     fn peek(&self) -> &Token {
         self.tokens.get(self.pos).unwrap_or_else(|| self.tokens.last().unwrap())
+    }
+
+    fn peek_nth(&self, n: usize) -> &Token {
+        self.tokens
+            .get(self.pos + n)
+            .unwrap_or_else(|| self.tokens.last().unwrap())
     }
 
     fn bump(&mut self) -> Token {
@@ -190,6 +199,39 @@ impl Parser {
         Ok(item)
     }
 
+    /// `{ cue_in = 32b  duration = 128b  set send.echo = 50% at 150b ... }`: properties and the
+    /// song's own effect statements, in any order.
+    fn parse_play_block(&mut self) -> Result<PlayBlock, DslError> {
+        let open = self.expect_kind(&TokenKind::LBrace)?;
+        let mut props = Vec::new();
+        let mut effects = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let is_prop = matches!(self.peek().kind, TokenKind::Ident(_))
+                && matches!(self.peek_nth(1).kind, TokenKind::Eq);
+            if is_prop {
+                let (key, k_span) = self.expect_ident()?;
+                self.expect_kind(&TokenKind::Eq)?;
+                let value = self.parse_expr()?;
+                let span = Span {
+                    start: k_span.start,
+                    end: value.span.end,
+                };
+                props.push(Assign { key, value, span });
+            } else {
+                effects.push(self.parse_timeline_stmt()?);
+            }
+        }
+        let close = self.expect_kind(&TokenKind::RBrace)?;
+        Ok((
+            props,
+            effects,
+            Span {
+                start: open.start,
+                end: close.end,
+            },
+        ))
+    }
+
     fn parse_assign_block(&mut self) -> Result<(Vec<Assign>, usize), DslError> {
         self.expect_kind(&TokenKind::LBrace)?;
         let mut assigns = Vec::new();
@@ -214,22 +256,27 @@ impl Parser {
                 let (track_id, _) = self.expect_ident()?;
                 self.expect_keyword("on")?;
                 self.expect_keyword("deck")?;
-                let (deck, _) = self.expect_ident()?;
+                let (deck, deck_span) = self.expect_ident()?;
                 self.expect_keyword("at")?;
                 let at = self.parse_time_expr()?;
-                let (props, end) = if matches!(self.peek().kind, TokenKind::LBrace) {
-                    self.parse_assign_block()?
+                let (props, effects, block) = if matches!(self.peek().kind, TokenKind::LBrace) {
+                    let (props, effects, block) = self.parse_play_block()?;
+                    (props, effects, Some(block))
                 } else {
-                    (Vec::new(), at.span.end)
+                    (Vec::new(), Vec::new(), None)
                 };
+                let end = block.map_or(at.span.end, |b| b.end);
                 Ok(Spanned {
                     id: self.alloc_id(),
                     span: Span { start: start_span.start, end },
                     node: TimelineStmt::Play(PlayStmt {
                         track_id,
                         deck,
+                        deck_span,
                         at,
                         props,
+                        effects,
+                        block,
                     }),
                 })
             }
@@ -304,11 +351,17 @@ impl Parser {
             }
             "use" => {
                 self.expect_keyword("preset")?;
-                let (preset_name, _) = self.expect_ident()?;
-                self.expect_keyword("on")?;
-                self.expect_keyword("deck")?;
-                let (deck, deck_span) = self.expect_ident()?;
-                let mut end = deck_span.end;
+                let (preset_name, name_span) = self.expect_ident()?;
+                let mut end = name_span.end;
+                let deck = if self.peek_is_keyword("on") {
+                    self.bump();
+                    self.expect_keyword("deck")?;
+                    let (deck, deck_span) = self.expect_ident()?;
+                    end = deck_span.end;
+                    Some(deck)
+                } else {
+                    None
+                };
                 let at = if self.peek_is_keyword("at") {
                     self.bump();
                     let t = self.parse_time_expr()?;
@@ -369,7 +422,7 @@ impl Parser {
     }
 
     fn parse_target(&mut self) -> Result<TargetExpr, DslError> {
-        let (head, head_span) = self.expect_ident()?;
+        let (head, _) = self.expect_ident()?;
         match head.as_str() {
             "tempo" => Ok(TargetExpr::Tempo),
             "crossfader" => Ok(TargetExpr::Crossfader),
@@ -395,11 +448,15 @@ impl Parser {
                     })
                 }
             }
-            other => Err(DslError::Parse {
-                start: head_span.start,
-                end: head_span.end,
-                msg: format!("unknown automation target '{other}'"),
-            }),
+            _ => {
+                let mut path = vec![head];
+                while matches!(self.peek().kind, TokenKind::Dot) {
+                    self.bump();
+                    let (seg, _) = self.expect_ident()?;
+                    path.push(seg);
+                }
+                Ok(TargetExpr::SongField { path })
+            }
         }
     }
 
@@ -651,6 +708,9 @@ mod tests {
     #[test]
     fn reports_parse_errors_with_span() {
         assert!(parse_script("unknown_block { }").is_err());
-        assert!(parse_script("timeline { ramp bad_target from 0% at 0b to 100% at 4b }").is_err());
+        assert!(parse_script("timeline { ramp deck[A].fader 0% at 0b to 100% at 4b }").is_err());
+        // A bare target parses (it is a song effect's target); outside a song it fails to compile.
+        let bare = parse_script("timeline { ramp bad_target from 0% at 0b to 100% at 4b }").unwrap();
+        assert!(crate::compile_script(&bare, &Default::default()).is_err());
     }
 }

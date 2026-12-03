@@ -2,7 +2,7 @@
 
 > **Status:** Detailed Design (Post-Backend MVP)  
 > **Scope:** Tauri v2 desktop host (`mix-tauri`), Svelte 5 + TypeScript frontend (`ui/`), Canvas 2D waveform/automation timeline, bidirectional `.mix` DSL sync, and transition auditioning workflows.  
-> **Related:** [FEASIBILITY.md](file:///home/latowers/Documents/Repos/DjMixScripter/docs/FEASIBILITY.md) | [BACKEND_DESIGN.md](file:///home/latowers/Documents/Repos/DjMixScripter/docs/BACKEND_DESIGN.md)
+> **Related:** [FEASIBILITY.md](FEASIBILITY.md) | [BACKEND_DESIGN.md](BACKEND_DESIGN.md)
 
 ---
 
@@ -24,20 +24,21 @@ DjMixScripter/
 │   ├── ... (existing backend crates: mix-types, mix-dsp, mix-analysis, mix-dsl, mix-engine, mix-cli)
 │   └── mix-tauri/              # Tauri v2 host crate wrapping EngineService
 │       ├── Cargo.toml
-│       ├── tauri.conf.json
+│       ├── tauri.conf.json     # Embeds ../../ui/dist: build the UI before this crate
 │       └── src/
-│           ├── main.rs
-│           ├── commands.rs     # #[tauri::command] handlers
-│           ├── state.rs        # AppState (Mutex/RwLock<EngineService>, TransportHandle, FileWatcher)
-│           └── watcher.rs      # `notify` file watcher for external .mix edits
+│           └── main.rs         # AppState + every #[tauri::command] handler
 └── ui/                         # Svelte 5 + TypeScript + Vite frontend
     ├── package.json
     └── src/
-        ├── ipc/                # Typed wrappers over Tauri invoke() & Channel/listen()
-        ├── stores/             # Reactive project, transport, selection, and viewport stores
-        ├── canvas/             # High-DPI Canvas 2D renderers (ruler, waveforms, beatgrid, curves)
-        └── components/         # TransportBar, TimelinePanel, MixerStrip, ScriptEditor, ExportModal
+        ├── ipc/                # Typed wrappers over Tauri invoke() (client.ts, types.ts)
+        ├── stores/             # Reactive project (snapshot, undo/redo) and UI (viewport, dock) stores
+        ├── lib/                # Pure helpers: manipSpecs.ts (parameter registry), wheel.ts (wheel
+        │                       #   panning), effectRange.ts (range-clear selection)
+        └── components/         # TopTransportBar, ConsoleDock, DeckHeaderColumn, TimelineCanvas,
+                                #   MinimapNavBar, StatusFooter (see DESIGN_LANGUAGE.md §7)
 ```
+
+The planned `notify` watcher, CodeMirror pane and template popovers below are not built yet.
 
 ### Stack Rationale
 - **Tauri v2:** Native desktop window, direct Rust `EngineService` calls without HTTP/port/CORS boilerplate, and `tauri::ipc::Channel` for low-overhead 60 Hz playhead streaming.
@@ -54,7 +55,13 @@ DjMixScripter/
 | :--- | :--- | :--- | :--- |
 | `open_project` | `{ path: string }` | `ProjectSnapshotDto` | Loads `.mix`, analyzes/caches FLACs, compiles IR, starts file watcher. |
 | `update_script_text` | `{ text: string, save: boolean }` | `ProjectSnapshotDto` | Re-parses & compiles edited `.mix` text; optionally writes to disk. |
-| `apply_ast_patch` | `{ patch: AstPatchDto }` | `ProjectSnapshotDto` | Patches a keyframe/span/template arg in `.mix`, saves, and recompiles. |
+| `apply_ast_patch` | `{ patch: AstPatchDto }` | `ProjectSnapshotDto` | Patches a keyframe/span/template arg in `.mix` (`UpdateKeyframe`, `DeleteKeyframe`, `DeleteStatements`, `ReplaceSpan`, `UnrollTemplate`), compiles, and saves only if it compiled. |
+| `add_effect_keyframe` | `{ deck: string, beat: number, path: string, value: string }` | `ProjectSnapshotDto` | Adds a `set <path> = <value>` keyframe at mix `beat`. It joins the owning song on `deck`, timed on the song's grid (see BACKEND_DESIGN §5.4); with no song there it is a deck-wide statement; `tempo` is always mix-wide. |
+| `move_song_placement` | `{ placement_id, new_deck, new_start_beat }` | `ProjectSnapshotDto` | Moves a song in time and/or to another deck; its effects move with it. |
+| `trim_song_placement` | `{ placement_id, new_start_beat, new_cue_in_beat, new_duration_beats }` | `ProjectSnapshotDto` | Trims or re-expands a song; effects stay on the same audio. |
+| `split_song_placement` | `{ placement_id, split_beat }` | `ProjectSnapshotDto` | Splits a song in two; each effect goes to the part its first keyframe falls in. |
+| `loop_song_region` | `{ placement_id, loop_start_beat, loop_end_beat, loop_count }` | `ProjectSnapshotDto` | Repeats a region of a song; effects in the region stay on the first pass. |
+| `remove_song_placement` / `set_placement_pitch_mode` | `{ placement_id, … }` | `ProjectSnapshotDto` | Deletes a song with its effects / changes only its `pitch_mode`. |
 | `unroll_template` | `{ call_id: number }` | `ProjectSnapshotDto` | Expands `apply template(...)` into explicit `ramp` statements in `.mix`. |
 | `analyze_track` | `{ path: string }` | `TrackAsset` | Runs `AnalysisCache::load_or_analyze` for a newly dropped FLAC file. |
 | `get_waveform_peaks` | `{ track_id: string, start_sample: number, end_sample: number, buckets: number }` | `PeakBucket[]` | Returns downsampled min/max/RMS buckets for the visible viewport. |
@@ -65,6 +72,13 @@ DjMixScripter/
 | `set_debug_flags` | `{ click_track: boolean, solo_deck?: string }` | `void` | Updates live audition debug flags. |
 | `render_bundle` | `{ name: string, from_sec?: number, to_sec?: number, options: RenderOptionsDto, export_cue: boolean, export_json: boolean, export_txt: boolean }` | `{ job_id: string, export_dir: string }` | Renders full mix or slice into `exports/<name>/` (`.flac` + `.mix` + metadata). |
 | `cancel_job` | `{ job_id: string }` | `void` | Cancels an in-progress FLAC render job. |
+
+Also implemented: `new_project`, `open_last_project`, `set_deck_count`, `add_song_to_deck`
+(writes the track path relative to the script when it can), `set_track_bpm`, `set_tempo_mode`,
+`set_echo_time`, `set_fx_default`, `clear_analysis_cache`, `beat_to_seconds` and `get_cursor`
+(the UI polls the cursor instead of a Channel). Not built yet: `unroll_template` as its own
+command (it is reachable as an `apply_ast_patch`), `analyze_track`, `seek_playback`,
+`set_debug_flags` and `cancel_job`.
 
 ### 3.2 Events & Channels (Backend → Frontend)
 
@@ -93,6 +107,33 @@ Dragging a timecoded slider keyframe must feel instantaneous (60fps) without re-
 1. **Pointer Down:** UI snapshots the selected `Keyframe` (`AstOrigin`, `time`, `value`).
 2. **Pointer Move:** UI mutates a local **transient overlay** (`pendingKeyframeOverride`) so the canvas curve and live mixer knob move at 60fps.
 3. **Pointer Up (Commit):** UI formats the new DSL snippet (e.g., `"65% at +4b"` or `"800Hz at 03:12.500s"`), sends `apply_ast_patch`, clears the transient overlay once `ProjectSnapshotDto` returns, and reconciles all `AstOrigin` byte spans.
+   - A keyframe with `AstOrigin.song` set belongs to that song: the UI writes its time on the song's grid (`mix beat - (set_start_beat - cue_in)`) and does not let it be dragged before the song's beat 0. The Inspector's numeric `Beat` field does the same.
+   - Every GUI edit pushes the previous script text onto the undo stack, so it can be undone.
+
+### 4.1b Effects Belong to Songs
+Effects are tied to the song they were drawn on, not to the deck:
+- A new keyframe goes through `add_effect_keyframe`, which puts it in the owning song's `play`
+  block (BACKEND_DESIGN §5.4).
+- While a song is dragged, its keyframes are drawn as ghosts at the song's new place, and on
+  drop `move_song_placement` carries them along. Trims, splits and loops keep them on the same
+  audio; deleting a song deletes them.
+
+### 4.1c Range Clear
+`Shift+Drag` across the lanes draws a window over the decks it spans. On release, every effect
+lying **wholly** inside the window is deleted with one `DeleteStatements` patch (undoable);
+`Esc` cancels. The selection logic lives in `ui/src/lib/effectRange.ts`:
+- An **effect** is a run of keyframes on one lane, from where the value leaves its resting
+  (default) value to where it returns. A run that never returns holds to the end of the mix, so
+  it is only cleared when the window reaches the mix end.
+- An effect that starts before the window or ends after it is kept.
+- The script is edited a statement at a time (`set`, a whole `ramp`, a preset, a template call),
+  so a statement goes only when every keyframe it makes, on any lane, is inside a cleared effect.
+  Otherwise the effects it touches stay whole. This is resolved by repeatedly dropping such
+  effects until nothing changes.
+- With one parameter selected in the Inspector, only that parameter's lanes are cleared; with
+  `All`, every lane on the spanned decks.
+- While dragging, the keyframes that would go are ringed and the window is labelled
+  `Clear N effects`.
 
 ### 4.2 External Editor Sync (`notify` Watcher)
 - `mix-tauri` watches the active `.mix` file path.
@@ -123,6 +164,7 @@ Dragging a timecoded slider keyframe must feel instantaneous (60fps) without re-
   - Renders `WaveformPeaks` (min/max envelope + RMS core) aligned to the `TempoMap` (visually stretching/compressing when a track's BPM is matched).
   - Draws vertical **Beatgrid Lines** (brighter on Bar 1 downbeats, subtle on beats 2/3/4).
   - **Snapping:** Dragging placements or keyframes snaps to `1/4 beat`, `1 beat`, or `1 bar` by default; holding `Alt` disables snapping for millisecond precision.
+- **Wheel navigation:** Horizontal wheel input (a mouse side wheel, `Shift+Wheel`, a trackpad swipe) pans the timeline from anywhere in the arrangement: lanes, deck headers, the minimap, or the empty space below the decks. A vertical wheel zooms around the mouse beat over the lanes or ruler (or anywhere with `Ctrl`/`Cmd`). `ui/src/lib/wheel.ts` turns wheel events into pixels: 1:1 for smooth devices, but a lone notch moves at least 40 px, because macOS reports a slow side-wheel notch as about 4 px while WebKitGTK reports about 40.
 - **Drag-and-Drop Track Import:** Dropping a `.flac` file onto a deck lane triggers `analyze_track` and inserts a `track` + `play` block into the `.mix` script.
 
 ### 5.3 Timecoded Automation Lanes & Virtual Mixer Strip
@@ -158,7 +200,7 @@ Before/during **G1**, a few targeted additions to `mix-engine` and `mix-dsl` wil
 
 1. **G1 — Tauri Host, IPC & Bundle Export:**
    - Scaffold `crates/mix-tauri` + `ui/` (Svelte 5 + TypeScript), wire `open_project`, `render_bundle` (into `exports/<name>/`), and `Diagnostics`.
-   - *Verify:* Open `examples/tech_house_5song.mix` in the desktop window and export a bundle via GUI button.
+   - *Verify:* Open a `.mix` from the (local, git-ignored) `examples/` folder in the desktop window and export a bundle via GUI button.
 2. **G2 — Canvas Timeline, Waveforms & Non-Blocking Preview:**
    - Implement `PreviewTransport`, `get_waveform_peaks`, high-DPI `<canvas>` ruler/waveforms/beatgrid, zoom/pan, and `PlaybackCursor` playhead.
    - *Verify:* Smooth 60fps scrolling/zooming on 5-track mix; click-to-seek and loop-transition playback with solo/click-track toggles.

@@ -4,6 +4,7 @@
   import DeckHeaderColumn from './DeckHeaderColumn.svelte';
   import MinimapNavBar from './MinimapNavBar.svelte';
   import { MANIP_SPECS, type ManipSpec } from '../lib/manipSpecs';
+  import { selectEffectsInRange, targetDeck, type EffectSelection } from '../lib/effectRange';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import type { AutomationTrack, Keyframe, TrackPlacement } from '../ipc/types';
@@ -16,6 +17,7 @@
   let headerCanvasEl = $state<HTMLCanvasElement | null>(null);
   let lanesCanvasEl = $state<HTMLCanvasElement | null>(null);
   let scrollWrapEl = $state<HTMLDivElement | null>(null);
+  let lanesStageEl = $state<HTMLDivElement | null>(null);
 
   let hoverCursor = $state<'crosshair' | 'grab' | 'ns-resize' | 'move' | 'ew-resize' | 'col-resize'>(
     'crosshair',
@@ -42,6 +44,14 @@
     startX: number;
     startY: number;
     hasDragged: boolean;
+  } | null>(null);
+
+  // Shift+drag on the lanes: a window; effects lying wholly inside it are cleared on release.
+  let draggingClear = $state<{
+    anchorBeat: number;
+    beat: number;
+    anchorDeck: number;
+    deck: number;
   } | null>(null);
 
   let draggingTrim = $state<{
@@ -107,6 +117,49 @@
   function yToNorm(laneTop: number, laneH: number, y: number): number {
     const pad = 10;
     return Math.min(1, Math.max(0, (laneTop + laneH - pad - y) / Math.max(1, laneH - pad * 2)));
+  }
+
+  /** Mix beat of a song's beat 0 (its first downbeat): its effects are timed from here. */
+  function songZeroBeat(p: TrackPlacement): number {
+    return p.set_start_beat - p.track_cue_in_beat;
+  }
+
+  /** The song whose `play` block owns a keyframe, if any. */
+  function owningSong(kf: Keyframe): TrackPlacement | undefined {
+    const id = kf.origin?.song;
+    if (id === null || id === undefined) return undefined;
+    return projectStore.snapshot?.compiled.placements.find((p) => p.id === id);
+  }
+
+  /** The script's beat notation: `150b`, `150.5b`. */
+  function fmtBeats(beat: number): string {
+    return `${Math.max(0, beat).toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}b`;
+  }
+
+  /** What the range-clear window currently covers. */
+  function clearWindow() {
+    if (!draggingClear) return null;
+    return {
+      lo: Math.min(draggingClear.anchorBeat, draggingClear.beat),
+      hi: Math.max(draggingClear.anchorBeat, draggingClear.beat),
+      firstDeck: Math.min(draggingClear.anchorDeck, draggingClear.deck),
+      lastDeck: Math.max(draggingClear.anchorDeck, draggingClear.deck),
+    };
+  }
+
+  /** The effects the range-clear window would remove (only those wholly inside it). */
+  function clearSelection(): EffectSelection | null {
+    const snap = projectStore.snapshot;
+    const win = clearWindow();
+    if (!snap || !win) return null;
+    const decks = snap.compiled.decks.slice(win.firstDeck, win.lastDeck + 1);
+    // With one parameter shown, only its lanes are cleared; with all shown, every effect lane.
+    const specs = visibleSpecs();
+    const include =
+      projectStore.activeManipulation === 'all'
+        ? () => true
+        : (t: AutomationTrack) => specs.some((s) => s.matches(t.target, targetDeck(t.target) ?? ''));
+    return selectEffectsInRange(snap.compiled, win.lo, win.hi, decks, include, uiStore.totalBeats());
   }
 
   function distToSegment(
@@ -307,6 +360,7 @@
 
     const dpr = window.devicePixelRatio || 1;
     const width = lanesCanvasEl.clientWidth;
+    uiStore.lanesWidthPx = width;
     const decks = projectStore.snapshot?.compiled.decks ?? ['A', 'B'];
     const laneH = uiStore.laneHeight;
     const height = decks.length * laneH;
@@ -328,6 +382,7 @@
     const pxPerBeat = width / visBeats;
     const viewStart = uiStore.viewStartBeat;
     const viewEnd = viewStart + visBeats;
+    const clearSel = clearSelection();
 
     // Alternating lane subtle background
     decks.forEach((_, idx) => {
@@ -697,6 +752,14 @@
               ctx.stroke();
               ctx.lineWidth = 1;
             }
+            if (clearSel?.keyframes.has(kf)) {
+              ctx.strokeStyle = '#fb7185';
+              ctx.lineWidth = 2;
+              ctx.beginPath();
+              ctx.arc(kx, ky, 8, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.lineWidth = 1;
+            }
 
             ctx.fillStyle = spec.pointColor;
             ctx.beginPath();
@@ -729,6 +792,57 @@
           ctx.fillRect(0, y0, width, laneH - 1);
         }
       });
+    }
+
+    // A dragged song carries its own effects: ghost them at its new place.
+    if (draggingPlacement?.hasDragged && projectStore.snapshot) {
+      const p = draggingPlacement.placement;
+      const shift = draggingPlacement.beat - p.set_start_beat;
+      const row = Math.max(0, decks.indexOf(draggingPlacement.targetDeck));
+      for (const spec of specs) {
+        for (const track of projectStore.snapshot.compiled.automations) {
+          if (!spec.matches(track.target, p.deck)) continue;
+          for (const kf of track.keyframes) {
+            if (kf.origin?.song !== p.id) continue;
+            const gx = beatToX(kf.time.beat + shift, pxPerBeat);
+            if (gx < -10 || gx > width + 10) continue;
+            const gy = valToY(row * laneH, laneH, spec.toNorm(kf.value));
+            ctx.strokeStyle = spec.pointColor;
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(gx, gy, 4.5, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.lineWidth = 1;
+          }
+        }
+      }
+    }
+
+    // Range-clear window and what it will take
+    const win = clearWindow();
+    if (win) {
+      const wx0 = beatToX(win.lo, pxPerBeat);
+      const wx1 = beatToX(win.hi, pxPerBeat);
+      const wy0 = win.firstDeck * laneH;
+      const wy1 = (win.lastDeck + 1) * laneH;
+      ctx.fillStyle = 'rgba(251, 113, 133, 0.10)';
+      ctx.fillRect(wx0, wy0, wx1 - wx0, wy1 - wy0);
+      ctx.save();
+      ctx.strokeStyle = '#fb7185';
+      ctx.setLineDash([5, 4]);
+      ctx.strokeRect(wx0 + 0.5, wy0 + 0.5, Math.max(0, wx1 - wx0 - 1), wy1 - wy0 - 1);
+      ctx.restore();
+      const n = clearSel?.effects ?? 0;
+      const label = n === 0 ? 'No effects wholly inside' : `Clear ${n} effect${n === 1 ? '' : 's'}`;
+      ctx.font = '10px ui-monospace, monospace';
+      const tw = ctx.measureText(label).width + 10;
+      const lx = Math.max(4, Math.min(width - tw - 4, wx0 + 4));
+      ctx.fillStyle = '#1e1e24';
+      ctx.fillRect(lx, wy0 + 4, tw, 17);
+      ctx.strokeStyle = '#fb7185';
+      ctx.strokeRect(lx, wy0 + 4, tw, 17);
+      ctx.fillStyle = '#f4f4f5';
+      ctx.fillText(label, lx + 5, wy0 + 16);
     }
 
     // Floating value @ beat tooltip during active keyframe drag
@@ -792,6 +906,7 @@
       draggingPlacement = null;
       draggingTrim = null;
       draggingKf = null;
+      draggingClear = null;
     }
   });
 
@@ -816,6 +931,7 @@
     void draggingPlacement;
     void draggingTrim;
     void draggingLoop;
+    void draggingClear;
     drawAll();
   });
 
@@ -840,23 +956,34 @@
     return () => ro.disconnect();
   });
 
+  /**
+   * Wheel anywhere in the arrangement (lanes, the space below them, deck headers, ruler,
+   * overview bar): horizontal input (side wheel, Shift+wheel, trackpad swipe) pans the decks;
+   * Ctrl/Cmd+wheel zooms; a plain wheel zooms over the lanes and ruler and is otherwise left
+   * alone, so it still scrolls the deck list.
+   */
   function handleWheel(e: WheelEvent) {
-    const target = lanesCanvasEl ?? headerCanvasEl;
-    if (!target) return;
-    e.preventDefault();
-    const rect = target.getBoundingClientRect();
-    const pxPerBeat = rect.width / uiStore.visibleBeats;
-    const cursorBeatAtMouse = xToBeat(e.clientX - rect.left, pxPerBeat);
+    const lanes = lanesCanvasEl ?? headerCanvasEl;
+    if (!lanes) return;
+    const rect = lanes.getBoundingClientRect();
+    uiStore.lanesWidthPx = rect.width;
+    const modZoom = e.ctrlKey || e.metaKey;
+    const horizontal = e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY);
 
-    if (e.ctrlKey || e.metaKey || (!e.shiftKey && Math.abs(e.deltaY) >= Math.abs(e.deltaX))) {
-      const factor = e.deltaY > 0 ? 1.18 : 0.85;
-      uiStore.zoomBy(factor, cursorBeatAtMouse);
-    } else {
-      uiStore.followPlayhead = false;
-      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-      uiStore.viewStartBeat += (delta / Math.max(1, rect.width)) * uiStore.visibleBeats * 0.5;
-      uiStore.clampViewport();
+    if (horizontal && !modZoom) {
+      e.preventDefault();
+      uiStore.panByWheel(e);
+      return;
     }
+    const target = e.target as Node | null;
+    const overTimeline =
+      target !== null && (target === headerCanvasEl || (lanesStageEl?.contains(target) ?? false));
+    if (!modZoom && !overTimeline) return;
+    e.preventDefault();
+    if (e.deltaY === 0) return;
+    const pxPerBeat = rect.width / uiStore.visibleBeats;
+    const x = Math.min(rect.width, Math.max(0, e.clientX - rect.left));
+    uiStore.zoomBy(e.deltaY > 0 ? 1.18 : 0.85, xToBeat(x, pxPerBeat));
   }
 
   // Ruler & Master Tempo Strip Pointer Handlers
@@ -929,6 +1056,13 @@
     const specs = visibleSpecs();
     const laneH = uiStore.laneHeight;
 
+    if (e.shiftKey) {
+      const deck = Math.max(0, Math.min(decks.length - 1, Math.floor(y / laneH)));
+      const beat = Math.max(0, Math.min(maxBeats, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
+      draggingClear = { anchorBeat: beat, beat, anchorDeck: deck, deck };
+      return;
+    }
+
     for (let idx = 0; idx < decks.length; idx++) {
       const deckId = decks[idx];
       const y0 = idx * laneH;
@@ -957,7 +1091,11 @@
               if (!track || !track.keyframes[i]) return;
             }
             const activeKf = track.keyframes[i];
-            const minBeat = i > 0 ? track.keyframes[i - 1].time.beat + 0.05 : 0;
+            const song = owningSong(activeKf);
+            const minBeat = Math.max(
+              i > 0 ? track.keyframes[i - 1].time.beat + 0.05 : 0,
+              song ? songZeroBeat(song) : 0,
+            );
             const maxBeat =
               i + 1 < track.keyframes.length ? track.keyframes[i + 1].time.beat - 0.05 : maxBeats;
 
@@ -1169,6 +1307,16 @@
     const laneH = uiStore.laneHeight;
     uiStore.hoverBeat = Math.max(0, xToBeat(x, pxPerBeat));
 
+    if (draggingClear) {
+      const decks = projectStore.snapshot.compiled.decks;
+      draggingClear = {
+        ...draggingClear,
+        beat: Math.max(0, Math.min(uiStore.totalBeats(), uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey))),
+        deck: Math.max(0, Math.min(decks.length - 1, Math.floor(y / laneH))),
+      };
+      return;
+    }
+
     if (draggingLoop) {
       const p = draggingLoop.placement;
       const pEnd = p.set_start_beat + p.duration_beats;
@@ -1314,6 +1462,24 @@
       lanesCanvasEl.releasePointerCapture(e.pointerId);
     }
 
+    if (draggingClear) {
+      const win = clearWindow();
+      const sel = clearSelection();
+      draggingClear = null;
+      if (!win || win.hi - win.lo < 1e-6) return;
+      const range = `${win.lo.toFixed(2)}b – ${win.hi.toFixed(2)}b`;
+      if (!sel || sel.ids.length === 0) {
+        projectStore.statusMessage = `No effects lie wholly inside ${range}`;
+        return;
+      }
+      uiStore.selectedKeyframe = null;
+      await projectStore.clearEffects(
+        sel.ids,
+        `Cleared ${sel.effects} effect${sel.effects === 1 ? '' : 's'} inside ${range}`,
+      );
+      return;
+    }
+
     if (draggingLoop) {
       const committed = draggingLoop;
       draggingLoop = null;
@@ -1383,28 +1549,25 @@
         };
       } else {
         uiStore.selectedKeyframe = null;
+        // A song's effects are timed on the song's own beat grid.
+        const song = owningSong(committed.kf);
+        const time = song
+          ? fmtBeats(committed.beat - songZeroBeat(song))
+          : `${committed.beat.toFixed(4)}b`;
         await projectStore.patchAst({
           kind: 'UpdateKeyframe',
           origin: committed.kf.origin,
-          replacement: `${valStr} at ${committed.beat.toFixed(4)}b`,
+          replacement: `${valStr} at ${time}`,
         });
       }
     } else if (committed.mode === 'line' && projectStore.snapshot) {
-      const text = projectStore.snapshot.script_text;
-      const lastBrace = text.lastIndexOf('}');
-      if (lastBrace !== -1) {
-        const target =
-          committed.spec.kind === 'tempo'
-            ? 'tempo'
-            : `deck[${committed.deckId}].${committed.spec.kind}`;
-        const stmt = `  set ${target} = ${valStr} at ${committed.beat.toFixed(4)}b\n`;
-        await projectStore.patchAst({
-          kind: 'ReplaceSpan',
-          byte_start: lastBrace,
-          byte_end: lastBrace,
-          replacement: stmt,
-        });
-      }
+      // Joins the song under it on this deck (tempo is mix-wide).
+      await projectStore.addEffectKeyframe(
+        committed.deckId,
+        committed.beat,
+        committed.spec.kind,
+        valStr,
+      );
     }
   }
 
@@ -1468,7 +1631,7 @@
   }
 </script>
 
-<div class="arrangement">
+<div class="arrangement" onwheel={handleWheel}>
   <!-- Pinned 48px Header Strip: 104px Gutter + Sticky Ruler (26px) + Master Tempo Strip (22px) -->
   <div class="header-strip">
     <div class="gutter-stack tabular">
@@ -1490,14 +1653,13 @@
       onpointerup={handleHeaderPointerUp}
       onpointerleave={() => (uiStore.hoverBeat = null)}
       ondblclick={() => projectStore.clearInOutRange()}
-      onwheel={handleWheel}
     ></canvas>
   </div>
 
   <!-- Multi-Deck Scroll Area: Pinned 104px Deck Headers + Full-Height Waveform Canvas -->
   <div bind:this={scrollWrapEl} class="decks-scroll scroller">
     <DeckHeaderColumn />
-    <div class="lanes-stage">
+    <div bind:this={lanesStageEl} class="lanes-stage">
       <canvas
         bind:this={lanesCanvasEl}
         class="lanes-canvas"
@@ -1508,7 +1670,6 @@
         onpointerleave={() => (uiStore.hoverBeat = null)}
         oncontextmenu={deleteKeyframeAtPointer}
         ondblclick={deleteKeyframeAtPointer}
-        onwheel={handleWheel}
       ></canvas>
 
       {#if !projectStore.snapshot}

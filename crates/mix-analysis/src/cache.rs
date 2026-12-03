@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use mix_types::{MixError, TrackId};
 
-use crate::analyzer::{AnalyzedTrack, analyze_flac_track};
+use crate::analyzer::{ANALYSIS_VERSION, AnalyzedTrack, analyze_flac_track};
 
 /// Content-addressed JSON cache for `AnalyzedTrack` results using BLAKE3.
 pub struct AnalysisCache {
@@ -24,7 +24,7 @@ impl AnalysisCache {
         if cache_file.exists() {
             if let Ok(bytes) = std::fs::read(&cache_file) {
                 if let Ok(mut cached) = serde_json::from_slice::<AnalyzedTrack>(&bytes) {
-                    if cached.peaks.has_bands && cached.peaks.samples_per_bucket <= 256 {
+                    if cached.analysis_version == ANALYSIS_VERSION {
                         cached.asset.id = id;
                         cached.asset.path = path.to_path_buf();
                         return Ok(cached);

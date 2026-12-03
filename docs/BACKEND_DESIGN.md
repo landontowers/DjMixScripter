@@ -2,7 +2,7 @@
 
 > **Status:** Proposed Design (Backend MVP Focus)  
 > **Scope:** Rust backend engine, custom DSL + bidirectional AST, DSP pipeline, FLAC I/O, beatgrid analysis, CLI, and transport-agnostic API for the future GUI.  
-> **Related:** [FEASIBILITY.md](file:///home/latowers/Documents/Repos/DjMixScripter/docs/FEASIBILITY.md) | [GUI_DESIGN.md](file:///home/latowers/Documents/Repos/DjMixScripter/docs/GUI_DESIGN.md)
+> **Related:** [FEASIBILITY.md](FEASIBILITY.md) | [GUI_DESIGN.md](GUI_DESIGN.md)
 
 ---
 
@@ -27,12 +27,19 @@ DjMixScripter/
 │   ├── mix-dsp/                # AudioGraph, 64-bit DSP nodes, RubberBand FFI, Rubato, LUFS, Limiter
 │   ├── mix-dsl/                # Lexer, span-preserving AST, template expander, IR compiler, AST patcher
 │   ├── mix-engine/             # TempoMap, streaming track loader, render/preview/export, EngineService
-│   └── mix-cli/                # CLI binary (`djmix render|preview|analyze|check|export-meta`)
+│   ├── mix-cli/                # CLI binary (`djmix render|preview|analyze|check|export-meta`)
+│   └── mix-tauri/              # Desktop app host (see GUI_DESIGN.md)
+├── ui/                         # Svelte 5 frontend for mix-tauri
 └── docs/
     ├── FEASIBILITY.md
     ├── BACKEND_DESIGN.md
-    └── GUI_DESIGN.md
+    ├── GUI_DESIGN.md
+    └── DESIGN_LANGUAGE.md
 ```
+
+The workspace builds and tests on **macOS and Linux** alike; neither is a second-class target.
+Tests synthesize their own audio and scripts, so they need nothing from the git-ignored
+`examples/`, `songs/` or `exports/` folders.
 
 **Dependency Direction:**
 `mix-cli` → `mix-engine` → { `mix-dsl`, `mix-dsp`, `mix-analysis`, `mix-types` }  
@@ -42,7 +49,19 @@ DjMixScripter/
 
 ## 3. Core Data Model & Timeline IR (`mix-types`)
 
-The **Timeline IR** (`CompiledMix`) is the flattened, sample-accurate representation consumed by `mix-engine`. Every IR node retains an optional `AstOrigin` (`node_id`, `SourceSpan`, `template_call_id`) so GUI interactions can trace back to the exact DSL source.
+The **Timeline IR** (`CompiledMix`) is the flattened, sample-accurate representation consumed by `mix-engine`. Every IR node retains an optional `AstOrigin` so GUI interactions can trace back to the exact DSL source:
+
+```rust
+pub struct AstOrigin {
+    pub node_id: u64,                   // The AST node (e.g. one keyframe of a `ramp`)
+    pub byte_start: usize,              // Its span in the `.mix` text
+    pub byte_end: usize,
+    pub template_call_id: Option<u64>,  // Set when it came from `apply template(...)`
+    pub stmt_id: u64,                   // The timeline statement that produced it: the unit
+                                        // that is deleted or moved as a whole
+    pub song: Option<PlacementId>,      // The song whose `play` block owns it, if any
+}
+```
 
 ### 3.1 Key Structures
 
@@ -197,11 +216,18 @@ timeline {
     duration = 64b
   }
 
-  # Place Track 2 on Deck B starting at Bar 49.1
+  # Place Track 2 on Deck B starting at Bar 49.1. Statements inside the block are the song's
+  # own effects: they move with the song (in time or to another deck) and keep through trims,
+  # splits and loops. They target the song's deck implicitly (`eq.low`, never `deck[B].eq.low`)
+  # and are timed on the song's own beat grid (counted from the track's first downbeat, like
+  # `cue_in`), so `at 96b` here is the song's beat 96 wherever the song is placed.
   play t2 on deck B at bar 49.1 {
     cue_in = bar 9.1
     duration = 72b
     pitch_mode = key_lock
+    set send.echo = 40% at 92b
+    ramp send.echo from 40% at 96b to 0% at 100b curve linear
+    use preset warm_hpf at 64b
   }
 
   # Apply transition template at Bar 49.1
@@ -218,20 +244,70 @@ timeline {
 }
 ```
 
+**Song effects vs. mix-wide statements.** An effect drawn on a song is part of how that song is
+played, so it belongs in the song's `play` block. Statements outside any song (in `timeline` or
+an `at` block) are for things that belong to the whole mix: tempo, the crossfader, bus
+parameters and templates. Deck-wide statements (`deck[B].…` at mix times) still compile, but
+nothing keeps them with a song; the GUI only writes one when there is no song on that deck.
+
+Inside a `play` block, a line whose first token is followed by `=` is a property (`cue_in`,
+`duration`, ...); anything else is a timeline statement. Song statements may use `set`, `ramp`
+and `use preset <name> at <time>` (the deck is implied). The compiler rejects, with a message
+pointing at the statement, wall-clock times, `deck[..]`, tempo, crossfader and bus targets,
+`apply`, and a nested `play`.
+
+**Track paths** are resolved relative to the script's folder. When the app writes a path
+(`add_song_to_deck`), `mix_engine::path_for_script` makes it relative whenever the script and
+the song share a folder below the filesystem root, so a project opens unchanged under
+`/home/<user>` on Linux and `/Users/<user>` on macOS. Paths with nothing in common (another
+volume) stay absolute.
+
 ### 5.2 Musical Time Resolution
 Supported time literals:
 - **Absolute musical:** `bar 32` or `bar 32.1` (1-indexed bar and beat, fractional beats like `32.25` supported).
 - **Relative musical:** `+16b` or `-2b` (resolved relative to the enclosing `at <time>` block).
+- **Inside a song's `play` block:** times are on the song's own beat grid. Its beat 0 is the
+  track's first downbeat, the same scale as `cue_in`, so on the mix timeline it sits at
+  `zero_beat = set_start_beat - cue_in`. `bar X.Y` and `Nb` count from `zero_beat`; `+Nb` counts
+  from `zero_beat` or from an enclosing `at` inside the block. Wall-clock times are rejected
+  there, because a song's effects have to follow the song when it moves.
 - **Wall-clock fallback:** `03:10.000s` or `190.5s` (converted to beats via `TempoMap` or kept as exact sample time for non-beatmatched events).
 
 ### 5.3 Bidirectional AST Patching
 - **Parser:** Built with `rowan` (lossless Concrete Syntax Tree—the same tech used by `rust-analyzer`) or `winnow` with byte-span tracking.
 - **Zero-Loss Edits:** Every `Keyframe`, `TrackPlacement`, and `TemplateCall` in the Timeline IR stores its `AstNodeId` / `ByteSpan`.
-- **Supported GUI → DSL Mutations:**
-  1. `UpdateKeyframe { node_id, new_time, new_value, new_curve }` → rewrites only that keyframe's tokens in the CST.
-  2. `InsertKeyframe` / `DeleteKeyframe` → inserts/removes a `ramp` point inside the owning `at` or `deck` block.
-  3. `UpdateTemplateArg { call_id, arg_name, new_val }` → updates the parameter passed to `apply bass_swap(...)`.
-  4. `UnrollTemplate { call_id }` → replaces `apply bass_swap(...)` in the `.mix` file with its expanded `ramp` statements so the user can hand-edit individual curves.
+- **Supported GUI → DSL Mutations** (`mix_dsl::AstPatch`):
+  1. `UpdateKeyframe { origin, replacement }` → rewrites only that keyframe's `value at time` tokens. For a song's keyframe the GUI writes the time on the song's grid.
+  2. `DeleteKeyframe { origin }` → deletes the statement that made the keyframe (a whole `ramp` for either of its points).
+  3. `DeleteStatements { ids }` → deletes timeline statements by `stmt_id` (or template-call id) at any depth, including song effects; `at` blocks left empty go too. Used by the GUI's range clear.
+  4. `ReplaceSpan { byte_start, byte_end, replacement }` → replaces an arbitrary span, e.g. a template argument.
+  5. `UnrollTemplate { call_id }` → replaces `apply bass_swap(...)` in the `.mix` file with its expanded `ramp` statements so the user can hand-edit individual curves.
+
+### 5.4 Song Edits Keep Their Effects (`mix_dsl::song_edit`)
+Song operations from the GUI rewrite the script through `song_edit`. Each one parses the script
+once, computes all of its edits against that parse and applies them together:
+
+- **Move** (`move_song`): rewrites only the `play` header (deck and start). The song's effects
+  come along because they live in its block. Old-style `deck[X]` effects on the song's current
+  deck that lie wholly inside the song are adopted into its block, rewritten onto its grid.
+- **Trim** (`set_song_bounds`): changes `at`, `cue_in` and `duration` and keeps every other
+  property and every effect. Effects stay on the song's grid, so they stay on the same audio.
+- **Split / Loop** (`split_song`): the first part keeps the original `play` statement and
+  each later part becomes a new one. Each effect goes to the part in which its first keyframe
+  falls. For a loop, effects inside the looped region go with the first pass, and effects
+  after it go with the part after the loop (or the last loop copy when there is none).
+- **Pitch mode and other properties** (`set_song_props`): rewrite only the named properties.
+- **Remove**: deletes the `play` statement, its effects with it.
+- **New keyframe** (`add_effect_keyframe`): a GUI keyframe joins the song on that deck that
+  covers the beat, or else the nearest song whose beat 0 is at or before it, and is timed on
+  that song's grid. With no such song it becomes a deck-wide timeline statement. Tempo is
+  always mix-wide.
+
+Songs placed by a template must be unrolled before they can be edited this way.
+
+**Compile before save.** `EngineService::commit_script_text` compiles the edited text first
+and writes the `.mix` file only if it compiles, so a failed edit never leaves a broken script on
+disk. `apply_ast_patch` and every song edit go through it.
 
 ---
 
@@ -272,11 +348,17 @@ Internal processing runs in fixed blocks (default `512` frames, `48_000 Hz`, ste
 
 ### 7.1 Track Analysis & Caching (`mix-analysis`)
 - **Analyzers:**
-  - `beat-this-rs` (ONNX) for high-accuracy beat & downbeat ("bar 1") timestamps.
-  - `stratum-dsp` for BPM cross-check, Chroma/Camelot key detection, and drift diagnostics.
+  - `beat-this-rs` (ONNX) for high-accuracy beat & downbeat ("bar 1") timestamps *(planned; not yet integrated)*.
+  - `stratum-dsp` for beat tracking, BPM, and Chroma/Camelot key detection.
   - `ebur128` for integrated LUFS and true-peak measurement.
-  - Peak-pyramid generator (multi-resolution min/max/RMS buckets for fast GUI waveform rendering).
-- **Cache:** Stored per file hash (BLAKE3 of path + size + mtime or audio header) in `~/.cache/djmixscripter/` as fast binary/JSON so re-opening a project is instant.
+  - Banded waveform peaks (low band below 250 Hz and mid/high above it, 256 samples per bucket) for fast GUI waveform rendering.
+- **Beatgrid refinement (`beatgrid.rs`):** a beat tracker is reliable where there are drums and unreliable elsewhere: it drifts through beatless intros and breakdowns, and can come out of a breakdown locked to the off-beat. The renderer plays every track on one constant grid (`first_downbeat + n * 60/bpm`), so the analyzer does not use stratum-dsp's first beat or BPM directly:
+  1. `fit_constant_grid` searches tempos within ±1.5% of the median inter-beat interval for the grid the most detected beats lie on (within 12 ms), ignoring the rest.
+  2. `snap_to_integer_bpm` rounds to a whole BPM when that moves no on-grid beat by more than 3 ms; produced dance music is almost always a whole BPM.
+  3. `downbeat_phase_from_audio` picks which beat of the bar is beat 1 by voting on rises in low-band (kick and bass) energy from one beat to the next, since drops, bass entries and returns from breakdowns land on beat 1. If that vote is too close to call, the tracker's own downbeats decide.
+  4. If no grid fits reliably (no steady tempo), the tracker's own BPM, first downbeat and per-beat list (`custom_beats_sec`) are kept.
+  - Still unhandled: octave errors (a track read at half or double its tempo). Correct them with `bpm` and `downbeat` overrides on the `track` block.
+- **Cache:** One JSON file per track in `~/.cache/djmixscripter/` on both platforms, keyed by a BLAKE3 hash of the file's length and its first and last 64 KiB, so re-opening a project is instant. Each entry records the `ANALYSIS_VERSION` that produced it. Bump that constant whenever analysis output changes, and stale entries are recomputed on next load. *Clear Analysis Cache* in the GUI deletes all entries.
 
 ### 7.2 Streaming FLAC Reader & Writer (`mix-engine`)
 - **Reader:** `symphonia` decodes only tracks active within `[cursor - 2s, cursor + 10s]` on a dedicated worker thread, keeping memory bounded (< 150 MB even for 3-hour sets).
@@ -285,6 +367,8 @@ Internal processing runs in fixed blocks (default `512` frames, `48_000 Hz`, ste
 ### 7.3 Debugging, Previewing & Metadata Export
 - **Transition / Range Export:** `render_range(start, end, output_path)` renders any time window or named transition (with configurable pre-roll/post-roll, e.g., ±4 bars) to FLAC in seconds.
 - **Direct Playback:** `play_range(start, end)` streams `AudioGraph` directly to the OS audio device via `cpal` with live pause/seek/loop-transition support.
+  - The device is opened at the rate it is already running at, never the mix's rate. Asking for the mix's rate works on ALSA/PipeWire, which resample silently, but on CoreAudio it retunes the device for every app or fails outright (common with Bluetooth headphones).
+  - Instead the preview resamples the mix to the device rate itself. `RingFeeder` pushes each engine block through `mix_dsp::StreamResampler` (fixed-ratio, block-streaming sinc) into the playback ring. The playhead cursor still counts mix samples, so seek and loop maths are unchanged. `play_audio_blocking` (CLI preview) resamples the whole buffer with `resample_stereo`.
 - **Click-Track Verification Mode:** Optional `--click-track` flag mixes a subtle metronome click on beat 1/2/3/4 per deck so users can verify beatgrids by ear in seconds.
 - **Metadata Export:**
   - `.cue` sheet (standard `FILE "..." FLAC`, `TRACK 01 AUDIO`, `TITLE`, `PERFORMER`, `INDEX 01 MM:SS:FF`).
@@ -298,7 +382,7 @@ The backend exposes a clean async Rust API (`mix-engine::EngineService`) that `m
 
 | Category | Methods / Events |
 | :--- | :--- |
-| **Project & DSL** | `load_script(path)` → `ProjectSnapshot` (IR + diagnostics + AST map)<br>`update_script_text(text)` → re-parse & re-compile<br>`apply_ast_patch(patch)` → patches `.mix` file + returns updated IR |
+| **Project & DSL** | `load_script(path)` → `ProjectSnapshot` (IR + diagnostics + AST map)<br>`update_script_text(text)` → re-parse & re-compile<br>`apply_ast_patch(patch)` → patches `.mix` file + returns updated IR<br>`commit_script_text(text)` → compiles, then saves only if it compiled (used by every GUI edit)<br>`path_for_script(script_dir, target)` → how a script should refer to a song file |
 | **Analysis** | `analyze_track(path)` → `TrackAnalysis` (BPM, downbeat, key, LUFS)<br>`get_waveform_peaks(track_id, start, end, buckets)` |
 | **Preview / Transport** | `play_range(start, end, options)` / `pause()` / `seek(time)` / `stop()`<br>`set_solo_deck(deck_id)` / `toggle_click_track(bool)` |
 | **Rendering & Export** | `render_full(output_flac_path)`<br>`render_range(start, end, output_flac_path)`<br>`export_metadata(cue_path, json_path)` |

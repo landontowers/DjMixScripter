@@ -105,6 +105,11 @@ export const backendIpc = {
     return invoke('update_script_text', { text, save });
   },
 
+  /** Adds an effect keyframe into the song on `deck` at `beat` (or deck-wide if none). */
+  addEffectKeyframe(deck: string, beat: number, path: string, value: string): Promise<ProjectSnapshot> {
+    return invoke('add_effect_keyframe', { deck, beat, path, value });
+  },
+
   applyAstPatch(patch: AstPatchPayload): Promise<ProjectSnapshot> {
     return invoke('apply_ast_patch', { patch });
   },

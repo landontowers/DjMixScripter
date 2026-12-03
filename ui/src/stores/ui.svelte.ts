@@ -1,5 +1,19 @@
 import { projectStore, type ManipulationKind } from './project.svelte';
 import type { AstOrigin } from '../ipc/types';
+import { WheelPanner, wheelDeltaPx } from '../lib/wheel';
+
+/** Console Dock width limits (px); the window also caps it at 60% (CSS). */
+export const DOCK_MIN_WIDTH = 200;
+export const DOCK_MAX_WIDTH = 640;
+export const DOCK_DEFAULT_WIDTH = 240;
+const DOCK_WIDTH_KEY = 'djmix.dockWidth';
+
+function savedDockWidth(): number {
+  const saved = Number(globalThis.localStorage?.getItem(DOCK_WIDTH_KEY));
+  return Number.isFinite(saved) && saved > 0
+    ? Math.min(DOCK_MAX_WIDTH, Math.max(DOCK_MIN_WIDTH, saved))
+    : DOCK_DEFAULT_WIDTH;
+}
 
 export interface SelectedKeyframe {
   deckId: string;
@@ -14,11 +28,16 @@ class UiStore {
   visibleBeats = $state(64); // Default 16-bar window
   followPlayhead = $state(false);
   dockCollapsed = $state(false);
+  dockWidth = $state(savedDockWidth());
+  dockResizing = $state(false);
   laneHeight = $state(164);
   hoverBeat = $state<number | null>(null);
   altHeld = $state(false);
   selectedKeyframe = $state<SelectedKeyframe | null>(null);
   cancelDragToken = $state(0);
+  /** Width of the waveform lanes in CSS px, kept current by the timeline canvas. */
+  lanesWidthPx = 1000;
+  private wheelPanner = new WheelPanner();
 
   totalBeats(): number {
     const placements = projectStore.snapshot?.compiled.placements ?? [];
@@ -65,6 +84,19 @@ class UiStore {
     );
   }
 
+  /** Pans for horizontal wheel input: a side or tilt wheel, Shift+wheel, a trackpad swipe. */
+  panByWheel(e: WheelEvent) {
+    const width = Math.max(1, this.lanesWidthPx);
+    const horizontal = Math.abs(e.deltaX) > Math.abs(e.deltaY);
+    const along = wheelDeltaPx(horizontal ? e.deltaX : e.deltaY, e.deltaMode, width);
+    const across = wheelDeltaPx(horizontal ? e.deltaY : e.deltaX, e.deltaMode, width);
+    const px = this.wheelPanner.panPx(along, across, e.timeStamp);
+    if (px === 0) return;
+    this.followPlayhead = false;
+    this.viewStartBeat += (px / width) * this.visibleBeats;
+    this.clampViewport();
+  }
+
   zoomBy(factor: number, anchorBeat?: number) {
     const maxB = this.totalBeats();
     const oldVis = this.visibleBeats;
@@ -96,6 +128,12 @@ class UiStore {
   zoomToFit() {
     this.visibleBeats = this.totalBeats();
     this.viewStartBeat = 0;
+  }
+
+  /** Sets the Console Dock width, clamped; `persist` remembers it for next launch. */
+  setDockWidth(px: number, persist = false) {
+    this.dockWidth = Math.round(Math.min(DOCK_MAX_WIDTH, Math.max(DOCK_MIN_WIDTH, px)));
+    if (persist) globalThis.localStorage?.setItem(DOCK_WIDTH_KEY, String(this.dockWidth));
   }
 
   triggerCancelDrag() {

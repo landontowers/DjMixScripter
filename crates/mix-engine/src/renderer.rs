@@ -255,6 +255,10 @@ impl MixPlaybackEngine {
         self.mix.sample_rate
     }
 
+    pub fn block_size(&self) -> usize {
+        self.block_size
+    }
+
     pub fn total_samples(&self) -> usize {
         self.end_sample.saturating_sub(self.start_sample) as usize
     }

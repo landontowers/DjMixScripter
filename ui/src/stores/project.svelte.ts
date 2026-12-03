@@ -400,6 +400,28 @@ class ProjectStore {
     }
   }
 
+  /** Adds an effect keyframe; it joins the song under it on that deck. */
+  async addEffectKeyframe(deck: string, beat: number, path: string, value: string) {
+    if (!this.snapshot) return;
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.addEffectKeyframe(deck, beat, path, value);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      await this.applySnapshot(snap);
+      this.statusMessage = `Added ${path} keyframe @ ${beat.toFixed(2)}b`;
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  /** Deletes the script statements behind a range-clear selection. */
+  async clearEffects(ids: number[], summary: string) {
+    if (!this.snapshot || ids.length === 0) return;
+    await this.patchAst({ kind: 'DeleteStatements', ids });
+    if (!this.error) this.statusMessage = summary;
+  }
+
   async undo() {
     if (this.undoStack.length === 0 || !this.snapshot) return;
     const prev = this.undoStack[this.undoStack.length - 1];

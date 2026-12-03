@@ -12,4 +12,4 @@ pub use renderer::{
     MixPlaybackEngine, RenderOptions, RenderedAudio, decode_mix_tracks, render_mix_range,
     total_mix_beats,
 };
-pub use service::{EngineService, ProjectSnapshot};
+pub use service::{EngineService, ProjectSnapshot, path_for_script};

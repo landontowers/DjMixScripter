@@ -3,6 +3,10 @@ export interface AstOrigin {
   byte_start: number;
   byte_end: number;
   template_call_id: number | null;
+  /** The script statement that made this node (the unit that is edited or deleted). */
+  stmt_id: number;
+  /** The song placement whose `play` block owns this node: its effects follow the song. */
+  song: number | null;
 }
 
 export interface BeatGrid {
@@ -145,10 +149,11 @@ export interface RenderOptions {
 }
 
 export interface AstPatchPayload {
-  kind: 'ReplaceSpan' | 'UpdateKeyframe' | 'DeleteKeyframe' | 'UnrollTemplate';
+  kind: 'ReplaceSpan' | 'UpdateKeyframe' | 'DeleteKeyframe' | 'DeleteStatements' | 'UnrollTemplate';
   byte_start?: number;
   byte_end?: number;
   origin?: AstOrigin;
   call_id?: number;
+  ids?: number[];
   replacement?: string;
 }

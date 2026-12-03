@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mix_analysis::PeakBucket;
-use mix_dsl::AstPatch;
+use mix_dsl::song_edit::{self, SongPart};
+use mix_dsl::{AstPatch, DslError};
 use mix_engine::{EngineService, PreviewTransport, ProjectSnapshot, RenderOptions};
-use mix_types::AstOrigin;
+use mix_types::{AstOrigin, CompiledMix, TrackPlacement};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -51,6 +53,9 @@ enum AstPatchDto {
     DeleteKeyframe {
         origin: AstOrigin,
     },
+    DeleteStatements {
+        ids: Vec<u64>,
+    },
     UnrollTemplate {
         call_id: u64,
     },
@@ -76,6 +81,7 @@ impl From<AstPatchDto> for AstPatch {
                 replacement,
             },
             AstPatchDto::DeleteKeyframe { origin } => AstPatch::DeleteKeyframe { origin },
+            AstPatchDto::DeleteStatements { ids } => AstPatch::DeleteStatements { ids },
             AstPatchDto::UnrollTemplate { call_id } => AstPatch::UnrollTemplate { call_id },
         }
     }
@@ -339,7 +345,14 @@ async fn add_song_to_deck(
                 .fold(0.0_f64, f64::max)
         });
 
-        let escaped_path = flac_path.replace('\\', "\\\\").replace('"', "\\\"");
+        // Relative to the script where possible, so the project also opens on the other machine.
+        let script_path_text = match snap.script_path.as_deref().and_then(Path::parent) {
+            Some(dir) => mix_engine::path_for_script(dir, Path::new(&flac_path))
+                .to_string_lossy()
+                .into_owned(),
+            None => flac_path.clone(),
+        };
+        let escaped_path = script_path_text.replace('\\', "\\\\").replace('"', "\\\"");
         let track_decl = format!(
             "track {track_id} \"{escaped_path}\" {{\n  bpm = {bpm:.2}\n  downbeat = {downbeat:.3}s\n}}\n\n"
         );
@@ -373,6 +386,46 @@ async fn add_song_to_deck(
     .map_err(|e| e.to_string())?
 }
 
+/// Runs a script edit against the current script and compiled mix, then compiles and saves
+/// the result.
+fn edit_script(
+    state: &State<'_, AppState>,
+    edit: impl FnOnce(&str, &CompiledMix) -> Result<String, DslError>,
+) -> Result<ProjectSnapshot, String> {
+    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let snap = eng.snapshot().map_err(|e| e.to_string())?;
+    let updated = edit(&snap.script_text, &snap.compiled).map_err(|e| e.to_string())?;
+    eng.commit_script_text(&updated).map_err(|e| e.to_string())
+}
+
+fn find_placement(mix: &CompiledMix, placement_id: u64) -> Result<&TrackPlacement, DslError> {
+    mix.placements
+        .iter()
+        .find(|p| p.id == placement_id)
+        .ok_or_else(|| DslError::Patch(format!("placement {placement_id} not found")))
+}
+
+/// The id of the `play` statement behind a song placement.
+fn play_id(mix: &CompiledMix, placement_id: u64) -> Result<u64, DslError> {
+    match &find_placement(mix, placement_id)?.origin {
+        Some(o) if o.template_call_id.is_none() => Ok(o.stmt_id),
+        _ => Err(DslError::Patch(
+            "this song is played from a template: unroll the template first".into(),
+        )),
+    }
+}
+
+/// A song's effect statements that start in `[from, to)` (mix beats), in script order.
+fn effects_starting_in(starts: &HashMap<u64, f64>, from: f64, to: f64) -> Vec<u64> {
+    let mut ids: Vec<u64> = starts
+        .iter()
+        .filter(|(_, b)| from <= **b && **b < to)
+        .map(|(id, _)| *id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 #[tauri::command]
 fn move_song_placement(
     state: State<'_, AppState>,
@@ -380,113 +433,9 @@ fn move_song_placement(
     new_deck: String,
     new_start_beat: f64,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
-    let snap = eng.snapshot().map_err(|e| e.to_string())?;
-    let placement = snap
-        .compiled
-        .placements
-        .iter()
-        .find(|p| p.id == placement_id)
-        .ok_or_else(|| format!("placement {placement_id} not found"))?;
-    let origin = placement
-        .origin
-        .as_ref()
-        .ok_or_else(|| "placement has no AST origin".to_string())?;
-
-    let old_deck = placement.deck.clone();
-    let old_start = placement.set_start_beat;
-    let old_end = old_start + placement.duration_beats;
-    let delta_beat = new_start_beat.max(0.0) - old_start;
-
-    let text = &snap.script_text;
-    let stmt_slice = &text[origin.byte_start..origin.byte_end];
-    let brace_pos = stmt_slice.find('{').unwrap_or(stmt_slice.len());
-    let header = &stmt_slice[..brace_pos];
-    let on_pos = header
-        .find("on deck ")
-        .ok_or_else(|| "could not locate 'on deck' in play statement".to_string())?;
-
-    // Collect non-overlapping byte-span edits, applied in reverse byte order so spans stay valid
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    edits.push((
-        origin.byte_start + on_pos,
-        origin.byte_start + brace_pos,
-        format!("on deck {new_deck} at {:.4}b ", new_start_beat.max(0.0)),
-    ));
-
-    // Carry song-associated keyframes (fader, EQ, filters, FX, tempo) with the song
-    if delta_beat.abs() > 1e-6 || old_deck != new_deck {
-        for auto in &snap.compiled.automations {
-            let matches_deck = match &auto.target {
-                mix_types::ParamTarget::DeckGain { deck }
-                | mix_types::ParamTarget::DeckFader { deck }
-                | mix_types::ParamTarget::DeckEq { deck, .. }
-                | mix_types::ParamTarget::DeckFilter { deck, .. }
-                | mix_types::ParamTarget::DeckFilterMode { deck }
-                | mix_types::ParamTarget::DeckSend { deck, .. }
-                | mix_types::ParamTarget::DeckInsertFx { deck, .. } => deck == &old_deck,
-                mix_types::ParamTarget::MasterTempoBpm => true,
-                _ => false,
-            };
-            if !matches_deck {
-                continue;
-            }
-            for kf in &auto.keyframes {
-                if kf.time.beat < old_start - 0.01 || kf.time.beat > old_end + 0.01 {
-                    continue;
-                }
-                let Some(ko) = &kf.origin else { continue };
-                if ko.template_call_id.is_some() {
-                    continue;
-                }
-                if ko.byte_start >= ko.byte_end || ko.byte_end > text.len() {
-                    continue;
-                }
-                // Shift timestamp in the keyframe span if it has an explicit `at <beat>`
-                let raw_kf = &text[ko.byte_start..ko.byte_end];
-                if let Some(at_idx) = raw_kf.find(" at ") {
-                    let time_part = raw_kf[at_idx + 4..].trim();
-                    if !time_part.starts_with('+') && !time_part.starts_with('-') {
-                        let new_b = (kf.time.beat + delta_beat).max(0.0);
-                        let val_part = &raw_kf[..at_idx];
-                        edits.push((
-                            ko.byte_start,
-                            ko.byte_end,
-                            format!("{val_part} at {new_b:.3}b"),
-                        ));
-                    }
-                }
-                // If moved to a different deck, update `deck[old_deck]` on the same line
-                if old_deck != new_deck {
-                    let line_start = text[..ko.byte_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
-                    let line = &text[line_start..ko.byte_start];
-                    let needle = format!("deck[{old_deck}]");
-                    if let Some(rel) = line.find(&needle) {
-                        edits.push((
-                            line_start + rel,
-                            line_start + rel + needle.len(),
-                            format!("deck[{new_deck}]"),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    edits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    let mut updated = text.clone();
-    let mut last_start = usize::MAX;
-    for (s, e, rep) in edits {
-        if e <= last_start && s <= e && e <= updated.len() {
-            updated.replace_range(s..e, &rep);
-            last_start = s;
-        }
-    }
-
-    if let Some(p) = &snap.script_path {
-        std::fs::write(p, &updated).map_err(|e| e.to_string())?;
-    }
-    eng.update_script_text(&updated).map_err(|e| e.to_string())
+    edit_script(&state, |src, mix| {
+        song_edit::move_song(src, mix, placement_id, &new_deck, new_start_beat.max(0.0))
+    })
 }
 
 #[tauri::command]
@@ -610,45 +559,10 @@ fn remove_song_placement(
     state: State<'_, AppState>,
     placement_id: u64,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
-    let snap = eng.snapshot().map_err(|e| e.to_string())?;
-    let placement = snap
-        .compiled
-        .placements
-        .iter()
-        .find(|p| p.id == placement_id)
-        .ok_or_else(|| format!("placement {placement_id} not found"))?;
-    let origin = placement
-        .origin
-        .as_ref()
-        .ok_or_else(|| "placement has no AST origin".to_string())?;
-
-    let patch = AstPatch::DeleteKeyframe {
-        origin: mix_types::AstOrigin {
-            node_id: origin.node_id,
-            byte_start: origin.byte_start,
-            byte_end: origin.byte_end,
-            template_call_id: None,
-        },
-    };
-    let text = &snap.script_text;
-    let line_start = text[..origin.byte_start]
-        .rfind('\n')
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let line_end = text[origin.byte_end..]
-        .find('\n')
-        .map(|i| origin.byte_end + i + 1)
-        .unwrap_or(text.len());
-    let _ = patch;
-    let mut updated = String::with_capacity(text.len());
-    updated.push_str(&text[..line_start]);
-    updated.push_str(&text[line_end..]);
-
-    if let Some(p) = &snap.script_path {
-        std::fs::write(p, &updated).map_err(|e| e.to_string())?;
-    }
-    eng.update_script_text(&updated).map_err(|e| e.to_string())
+    // The song's own effects go with it.
+    edit_script(&state, |src, mix| {
+        song_edit::delete_statements(src, &[play_id(mix, placement_id)?])
+    })
 }
 
 #[tauri::command]
@@ -659,38 +573,15 @@ fn trim_song_placement(
     new_cue_in_beat: f64,
     new_duration_beats: f64,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
-    let snap = eng.snapshot().map_err(|e| e.to_string())?;
-    let placement = snap
-        .compiled
-        .placements
-        .iter()
-        .find(|p| p.id == placement_id)
-        .ok_or_else(|| format!("placement {placement_id} not found"))?;
-    let origin = placement
-        .origin
-        .as_ref()
-        .ok_or_else(|| "placement has no AST origin".to_string())?;
-
-    let deck = &placement.deck;
-    let track_id = &placement.track_id;
-    let pitch_str = match placement.pitch_mode {
-        mix_types::PitchMode::KeyLock => "key_lock",
-        mix_types::PitchMode::VinylWarp => "vinyl_warp",
-    };
-    let replacement = format!(
-        "play {track_id} on deck {deck} at {:.4}b {{\n    cue_in = {:.4}b\n    duration = {:.4}b\n    pitch_mode = {pitch_str}\n  }}",
-        new_start_beat.max(0.0),
-        new_cue_in_beat.max(0.0),
-        new_duration_beats.max(0.0625),
-    );
-
-    eng.apply_ast_patch(AstPatch::ReplaceSpan {
-        byte_start: origin.byte_start,
-        byte_end: origin.byte_end,
-        replacement,
+    edit_script(&state, |src, mix| {
+        song_edit::set_song_bounds(
+            src,
+            play_id(mix, placement_id)?,
+            new_start_beat.max(0.0),
+            new_cue_in_beat.max(0.0),
+            new_duration_beats,
+        )
     })
-    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -699,49 +590,33 @@ fn split_song_placement(
     placement_id: u64,
     split_beat: f64,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
-    let snap = eng.snapshot().map_err(|e| e.to_string())?;
-    let placement = snap
-        .compiled
-        .placements
-        .iter()
-        .find(|p| p.id == placement_id)
-        .ok_or_else(|| format!("placement {placement_id} not found"))?;
-    let origin = placement
-        .origin
-        .as_ref()
-        .ok_or_else(|| "placement has no AST origin".to_string())?;
-
-    let left_dur = split_beat - placement.set_start_beat;
-    let right_dur = (placement.set_start_beat + placement.duration_beats) - split_beat;
-    if left_dur < 0.0625 || right_dur < 0.0625 {
-        return Err("split point must be at least 0.0625 beats from both edges".into());
-    }
-
-    let deck = &placement.deck;
-    let track_id = &placement.track_id;
-    let pitch_str = match placement.pitch_mode {
-        mix_types::PitchMode::KeyLock => "key_lock",
-        mix_types::PitchMode::VinylWarp => "vinyl_warp",
-    };
-    let right_cue = placement.track_cue_in_beat + left_dur;
-
-    let replacement = format!(
-        "play {track_id} on deck {deck} at {:.4}b {{\n    cue_in = {:.4}b\n    duration = {:.4}b\n    pitch_mode = {pitch_str}\n  }}\n  play {track_id} on deck {deck} at {:.4}b {{\n    cue_in = {:.4}b\n    duration = {:.4}b\n    pitch_mode = {pitch_str}\n  }}",
-        placement.set_start_beat,
-        placement.track_cue_in_beat,
-        left_dur,
-        split_beat,
-        right_cue,
-        right_dur,
-    );
-
-    eng.apply_ast_patch(AstPatch::ReplaceSpan {
-        byte_start: origin.byte_start,
-        byte_end: origin.byte_end,
-        replacement,
+    edit_script(&state, |src, mix| {
+        let p = find_placement(mix, placement_id)?;
+        let left_dur = split_beat - p.set_start_beat;
+        let right_dur = (p.set_start_beat + p.duration_beats) - split_beat;
+        if left_dur < 0.0625 || right_dur < 0.0625 {
+            return Err(DslError::Patch(
+                "split point must be at least 0.0625 beats from both edges".into(),
+            ));
+        }
+        // Effects starting after the cut go with the right half.
+        let starts = song_edit::song_effect_starts(src, mix, placement_id)?;
+        let parts = [
+            SongPart {
+                start: p.set_start_beat,
+                cue_in: p.track_cue_in_beat,
+                duration: left_dur,
+                effects: Vec::new(),
+            },
+            SongPart {
+                start: split_beat,
+                cue_in: p.track_cue_in_beat + left_dur,
+                duration: right_dur,
+                effects: effects_starting_in(&starts, split_beat, f64::INFINITY),
+            },
+        ];
+        song_edit::split_song(src, play_id(mix, placement_id)?, &parts)
     })
-    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -752,68 +627,58 @@ fn loop_song_region(
     loop_end_beat: f64,
     loop_count: usize,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
-    let snap = eng.snapshot().map_err(|e| e.to_string())?;
-    let placement = snap
-        .compiled
-        .placements
-        .iter()
-        .find(|p| p.id == placement_id)
-        .ok_or_else(|| format!("placement {placement_id} not found"))?;
-    let origin = placement
-        .origin
-        .as_ref()
-        .ok_or_else(|| "placement has no AST origin".to_string())?;
+    edit_script(&state, |src, mix| {
+        let p = find_placement(mix, placement_id)?;
+        let p_start = p.set_start_beat;
+        let p_end = p.set_start_beat + p.duration_beats;
+        let a = loop_start_beat.max(p_start);
+        let b = loop_end_beat.min(p_end);
+        let loop_dur = b - a;
+        if loop_dur < 0.0625 {
+            return Err(DslError::Patch("loop region must be at least 0.0625 beats".into()));
+        }
+        let count = loop_count.clamp(2, 64);
+        let starts = song_edit::song_effect_starts(src, mix, placement_id)?;
 
-    let p_start = placement.set_start_beat;
-    let p_end = placement.set_start_beat + placement.duration_beats;
-    let a = loop_start_beat.max(p_start);
-    let b = loop_end_beat.min(p_end);
-    let loop_dur = b - a;
-    if loop_dur < 0.0625 {
-        return Err("loop region must be at least 0.0625 beats".into());
-    }
-    let count = loop_count.clamp(2, 64);
-
-    let deck = &placement.deck;
-    let track_id = &placement.track_id;
-    let pitch_str = match placement.pitch_mode {
-        mix_types::PitchMode::KeyLock => "key_lock",
-        mix_types::PitchMode::VinylWarp => "vinyl_warp",
-    };
-
-    let format_play = |start: f64, cue: f64, dur: f64| {
-        format!(
-            "play {track_id} on deck {deck} at {start:.4}b {{\n    cue_in = {cue:.4}b\n    duration = {dur:.4}b\n    pitch_mode = {pitch_str}\n  }}"
-        )
-    };
-
-    let mut parts: Vec<String> = Vec::new();
-    let before_dur = a - p_start;
-    if before_dur >= 0.0625 {
-        parts.push(format_play(p_start, placement.track_cue_in_beat, before_dur));
-    }
-
-    let loop_cue = placement.track_cue_in_beat + before_dur;
-    for k in 0..count {
-        let copy_start = a + (k as f64) * loop_dur;
-        parts.push(format_play(copy_start, loop_cue, loop_dur));
-    }
-
-    let after_dur = p_end - b;
-    if after_dur >= 0.0625 {
-        let after_start = a + (count as f64) * loop_dur;
-        let after_cue = placement.track_cue_in_beat + (b - p_start);
-        parts.push(format_play(after_start, after_cue, after_dur));
-    }
-
-    let replacement = parts.join("\n  ");
-    eng.apply_ast_patch(AstPatch::ReplaceSpan {
-        byte_start: origin.byte_start,
-        byte_end: origin.byte_end,
-        replacement,
+        let mut parts = Vec::new();
+        let before_dur = a - p_start;
+        if before_dur >= 0.0625 {
+            parts.push(SongPart {
+                start: p_start,
+                cue_in: p.track_cue_in_beat,
+                duration: before_dur,
+                effects: Vec::new(),
+            });
+        }
+        let first_pass = parts.len();
+        let loop_cue = p.track_cue_in_beat + before_dur;
+        for k in 0..count {
+            parts.push(SongPart {
+                start: a + (k as f64) * loop_dur,
+                cue_in: loop_cue,
+                duration: loop_dur,
+                effects: Vec::new(),
+            });
+        }
+        // Effects inside the looped region play once, on its first pass (the first part keeps
+        // whatever no part lists). Effects after it move later with the rest of the song.
+        if first_pass > 0 {
+            parts[first_pass].effects = effects_starting_in(&starts, a, b);
+        }
+        let later = effects_starting_in(&starts, b, f64::INFINITY);
+        let after_dur = p_end - b;
+        if after_dur >= 0.0625 {
+            parts.push(SongPart {
+                start: a + (count as f64) * loop_dur,
+                cue_in: p.track_cue_in_beat + (b - p_start),
+                duration: after_dur,
+                effects: later,
+            });
+        } else if let Some(last) = parts.last_mut() {
+            last.effects.extend(later);
+        }
+        song_edit::split_song(src, play_id(mix, placement_id)?, &parts)
     })
-    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -822,39 +687,29 @@ fn set_placement_pitch_mode(
     placement_id: u64,
     pitch_mode: String,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
-    let snap = eng.snapshot().map_err(|e| e.to_string())?;
-    let placement = snap
-        .compiled
-        .placements
-        .iter()
-        .find(|p| p.id == placement_id)
-        .ok_or_else(|| format!("placement {placement_id} not found"))?;
-    let origin = placement
-        .origin
-        .as_ref()
-        .ok_or_else(|| "placement has no AST origin".to_string())?;
-
     let pitch_str = if pitch_mode == "VinylWarp" || pitch_mode == "vinyl_warp" {
         "vinyl_warp"
     } else {
         "key_lock"
     };
-    let deck = &placement.deck;
-    let track_id = &placement.track_id;
-    let replacement = format!(
-        "play {track_id} on deck {deck} at {:.4}b {{\n    cue_in = {:.4}b\n    duration = {:.4}b\n    pitch_mode = {pitch_str}\n  }}",
-        placement.set_start_beat.max(0.0),
-        placement.track_cue_in_beat.max(0.0),
-        placement.duration_beats.max(0.0625),
-    );
-
-    eng.apply_ast_patch(AstPatch::ReplaceSpan {
-        byte_start: origin.byte_start,
-        byte_end: origin.byte_end,
-        replacement,
+    edit_script(&state, |src, mix| {
+        song_edit::set_song_props(src, play_id(mix, placement_id)?, &[("pitch_mode", pitch_str.to_string())])
     })
-    .map_err(|e| e.to_string())
+}
+
+/// Adds an effect keyframe at `beat` on `deck`, into the song there (see
+/// `song_edit::add_effect_keyframe`). `path` is a deck parameter (`eq.low`) or `tempo`.
+#[tauri::command]
+fn add_effect_keyframe(
+    state: State<'_, AppState>,
+    deck: String,
+    beat: f64,
+    path: String,
+    value: String,
+) -> Result<ProjectSnapshot, String> {
+    edit_script(&state, |src, mix| {
+        song_edit::add_effect_keyframe(src, mix, &deck, beat.max(0.0), &path, &value)
+    })
 }
 
 #[tauri::command]
@@ -1070,6 +925,7 @@ fn main() {
             split_song_placement,
             loop_song_region,
             set_placement_pitch_mode,
+            add_effect_keyframe,
             set_track_bpm,
             set_tempo_mode,
             clear_analysis_cache,

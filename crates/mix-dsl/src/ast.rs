@@ -71,8 +71,15 @@ pub enum TimelineStmt {
 pub struct PlayStmt {
     pub track_id: String,
     pub deck: String,
+    pub deck_span: Span,
     pub at: Spanned<TimeExpr>,
     pub props: Vec<Assign>,
+    /// The song's own effects: automation that belongs to this song, follows it when it moves,
+    /// and is timed on the song's beat grid (`Nb` / `bar X.Y` count from the track's first
+    /// downbeat, the same scale as `cue_in`). Targets name no deck (`eq.low`): the song's deck.
+    pub effects: Vec<Spanned<TimelineStmt>>,
+    /// The `{ ... }` block, if the statement has one.
+    pub block: Option<Span>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,7 +108,8 @@ pub struct SetParamStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsePresetStmt {
     pub preset_name: String,
-    pub deck: String,
+    /// `on deck X`; omitted inside a song, where the song's deck is used.
+    pub deck: Option<String>,
     pub at: Option<Spanned<TimeExpr>>,
 }
 
@@ -128,6 +136,10 @@ pub enum TargetExpr {
     },
     BusField {
         bus: ExprOrIdent,
+        path: Vec<String>,
+    },
+    /// A deck parameter without a deck (`eq.low`): inside a song, the song's deck.
+    SongField {
         path: Vec<String>,
     },
 }

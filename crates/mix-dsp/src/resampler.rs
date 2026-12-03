@@ -1,6 +1,7 @@
 use mix_types::MixError;
 use rubato::{
-    Resampler, SincFixedOut, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+    Resampler, SincFixedIn, SincFixedOut, SincInterpolationParameters, SincInterpolationType,
+    WindowFunction,
 };
 
 /// Vinyl-style variable-speed stereo resampler (pitch shifts proportionally with tempo).
@@ -74,6 +75,62 @@ impl VinylResampler {
 
     pub fn reset(&mut self) {
         self.inner.reset();
+    }
+}
+
+/// Fixed-ratio stereo sample-rate converter for a stream of blocks, e.g. from a mix's sample rate
+/// to the audio device's. Each call converts one block of up to `chunk_size` frames; a shorter
+/// final block is zero-padded.
+pub struct StreamResampler {
+    inner: SincFixedIn<f64>,
+    chunk_size: usize,
+    input: [Vec<f64>; 2],
+    output: [Vec<f64>; 2],
+}
+
+impl StreamResampler {
+    pub fn new(src_rate: u32, dst_rate: u32, chunk_size: usize) -> Result<Self, MixError> {
+        if src_rate == 0 || dst_rate == 0 || chunk_size == 0 {
+            return Err(MixError::DspInit(
+                "stream resampler needs non-zero rates and chunk size".into(),
+            ));
+        }
+        let params = SincInterpolationParameters {
+            sinc_len: 128,
+            f_cutoff: 0.95,
+            interpolation: SincInterpolationType::Cubic,
+            oversampling_factor: 128,
+            window: WindowFunction::BlackmanHarris2,
+        };
+        let inner = SincFixedIn::<f64>::new(
+            dst_rate as f64 / src_rate as f64,
+            1.0,
+            params,
+            chunk_size,
+            2,
+        )
+        .map_err(|e| MixError::DspInit(format!("rubato init failed: {e}")))?;
+        let out_max = inner.output_frames_max();
+        Ok(Self {
+            inner,
+            chunk_size,
+            input: [vec![0.0; chunk_size], vec![0.0; chunk_size]],
+            output: [vec![0.0; out_max], vec![0.0; out_max]],
+        })
+    }
+
+    /// Converts one block, returning the resampled `(left, right)` frames.
+    pub fn process(&mut self, left: &[f64], right: &[f64]) -> Result<(&[f64], &[f64]), MixError> {
+        let n = left.len().min(right.len()).min(self.chunk_size);
+        for (buf, src) in self.input.iter_mut().zip([left, right]) {
+            buf[..n].copy_from_slice(&src[..n]);
+            buf[n..].fill(0.0);
+        }
+        let (_, written) = self
+            .inner
+            .process_into_buffer(&self.input, &mut self.output, None)
+            .map_err(|e| MixError::DspProcess(format!("rubato process error: {e}")))?;
+        Ok((&self.output[0][..written], &self.output[1][..written]))
     }
 }
 
@@ -184,3 +241,40 @@ mod tests {
         assert!((peak - 0.5).abs() < 0.02, "expected ~0.5 peak, got {peak}");
     }
 }
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn stream_resampler_converts_rate_and_keeps_pitch() {
+        let (src, dst, chunk) = (44_100_u32, 48_000_u32, 512_usize);
+        let mut rs = StreamResampler::new(src, dst, chunk).unwrap();
+        let freq = 1_000.0;
+        let blocks = 200;
+        let mut out = Vec::new();
+        for b in 0..blocks {
+            let block: Vec<f64> = (0..chunk)
+                .map(|i| (2.0 * std::f64::consts::PI * freq * (b * chunk + i) as f64 / src as f64).sin())
+                .collect();
+            let (l, _) = rs.process(&block, &block).unwrap();
+            out.extend_from_slice(l);
+        }
+        let expected = (blocks * chunk) as f64 * dst as f64 / src as f64;
+        assert!((out.len() as f64 - expected).abs() <= chunk as f64, "{} frames", out.len());
+
+        // Count rising zero crossings over a steady 1 s stretch: should be ~1000 at the new rate.
+        let steady = &out[dst as usize / 4..dst as usize / 4 + dst as usize];
+        let crossings = steady.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert!((crossings as f64 - freq).abs() <= 2.0, "{crossings} crossings");
+    }
+
+    #[test]
+    fn stream_resampler_pads_short_final_block() {
+        let mut rs = StreamResampler::new(48_000, 44_100, 256).unwrap();
+        let (l, r) = rs.process(&[0.5; 100], &[0.5; 100]).unwrap();
+        assert_eq!(l.len(), r.len());
+        assert!(!l.is_empty() && l.len() <= 256);
+    }
+}
+

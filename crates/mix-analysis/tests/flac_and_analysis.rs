@@ -1,7 +1,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mix_analysis::{
-    AnalysisCache, StreamingFlacReader, decode_flac_stereo, encode_flac_24bit, read_flac_info,
+    ANALYSIS_VERSION, AnalysisCache, StreamingFlacReader, analyze_flac_track, decode_flac_stereo,
+    encode_flac_24bit, read_flac_info,
 };
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -76,11 +77,13 @@ fn flac_round_trip_streaming_and_analysis() {
     let analyzed = cache
         .load_or_analyze("kick".into(), &flac_path)
         .expect("analyze track");
-    assert!(
-        (analyzed.asset.beatgrid.bpm - 128.0).abs() < 2.0,
-        "expected ~128 BPM, got {}",
-        analyzed.asset.beatgrid.bpm
-    );
+    assert_eq!(analyzed.analysis_version, ANALYSIS_VERSION);
+    let grid = &analyzed.asset.beatgrid;
+    assert_eq!(grid.bpm, 128.0, "steady kicks should give an exact integer BPM");
+    assert!(grid.custom_beats_sec.is_none(), "constant grid needs no per-beat list");
+    // Kicks start at 0 s, so the first downbeat must sit on a kick.
+    let off = grid.first_downbeat_sec.rem_euclid(60.0 / 128.0);
+    assert!(off.min(60.0 / 128.0 - off) < 0.010, "downbeat {}", grid.first_downbeat_sec);
     assert!(!analyzed.peaks.buckets.is_empty());
 
     // Second call should hit cache cleanly
@@ -88,20 +91,79 @@ fn flac_round_trip_streaming_and_analysis() {
         .load_or_analyze("kick2".into(), &flac_path)
         .expect("cache hit");
     assert_eq!(cached.asset.id, "kick2");
-    assert_eq!(cached.asset.beatgrid.bpm, analyzed.asset.beatgrid.bpm);
-    let orig_beats = analyzed.asset.beatgrid.custom_beats_sec.as_ref().unwrap();
-    let cached_beats = cached.asset.beatgrid.custom_beats_sec.as_ref().unwrap();
-    assert_eq!(cached_beats.len(), orig_beats.len());
-    assert!(
-        cached_beats
-            .iter()
-            .zip(orig_beats.iter())
-            .all(|(a, b)| (a - b).abs() < 1e-12)
-    );
+    assert_eq!(cached.asset.beatgrid, analyzed.asset.beatgrid);
+
+    // A current-version entry is served as stored; one from an older analyzer is recomputed.
+    let cache_file = std::fs::read_dir(dir.join("cache"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "json"))
+        .unwrap();
+    let tamper = |version: u32| {
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cache_file).unwrap()).unwrap();
+        json["analysis_version"] = version.into();
+        json["asset"]["beatgrid"]["bpm"] = 999.0.into();
+        std::fs::write(&cache_file, serde_json::to_vec(&json).unwrap()).unwrap();
+    };
+    tamper(ANALYSIS_VERSION);
+    let served = cache.load_or_analyze("kick".into(), &flac_path).unwrap();
+    assert_eq!(served.asset.beatgrid.bpm, 999.0);
+    tamper(0);
+    let recomputed = cache.load_or_analyze("kick".into(), &flac_path).unwrap();
+    assert_eq!(recomputed.asset.beatgrid, analyzed.asset.beatgrid);
 
     let cleared = cache.clear().expect("clear cache");
     assert_eq!(cleared, 1);
     assert_eq!(cache.clear().expect("clear empty cache"), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A 140 BPM track shaped like dance music: an 8-bar beatless intro, a drop, a breakdown and
+/// a second drop, with bar 1 at 0.25 s. Beat trackers drift through the intro, so their own
+/// first downbeat is unreliable; the analyzer must land on the real bar grid.
+#[test]
+fn analyzer_finds_bar_grid_of_structured_track() {
+    let dir = temp_dir("structured");
+    let path = dir.join("structured_140.flac");
+    let sr = 44_100_u32;
+    let period = 60.0 / 140.0;
+    let bar1 = 0.25;
+    let drums_in_bar = |bar: i64| (8..16).contains(&bar) || (20..28).contains(&bar);
+    let total = ((bar1 + 28.0 * 4.0 * period + 1.0) * sr as f64) as usize;
+    let tau = 2.0 * std::f64::consts::PI;
+    let (mut left, mut right) = (vec![0.0_f64; total], vec![0.0_f64; total]);
+    for i in 0..total {
+        let t = i as f64 / sr as f64;
+        let pad = 0.06 * ((tau * 220.0 * t).sin() + (tau * 277.18 * t).sin() + (tau * 329.63 * t).sin());
+        let beat = ((t - bar1) / period).floor() as i64;
+        let in_beat = t - (bar1 + beat as f64 * period);
+        let drums = t >= bar1 && drums_in_bar(beat.div_euclid(4));
+        let (kick, bass, hat) = if drums {
+            let kick = 0.6 * (-in_beat / 0.04).exp() * (tau * 55.0 * in_beat).sin();
+            let bass = 0.25 * (tau * 41.2 * t).sin();
+            // Off-beat hat: a short high-frequency burst halfway through each beat.
+            let h = in_beat - 0.5 * period;
+            let hat = if (0.0..0.02).contains(&h) { 0.1 * (-h / 0.004).exp() * (tau * 7_000.0 * h).sin() } else { 0.0 };
+            (kick, bass, hat)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        left[i] = pad + kick + bass + hat;
+        right[i] = pad + kick + bass - hat;
+    }
+    encode_flac_24bit(&path, sr, &left, &right).expect("encode");
+
+    let analyzed = analyze_flac_track("structured".into(), &path).expect("analyze");
+    let grid = &analyzed.asset.beatgrid;
+    assert_eq!(grid.bpm, 140.0);
+    assert!(grid.custom_beats_sec.is_none());
+    assert!(
+        (grid.first_downbeat_sec - bar1).abs() < 0.010,
+        "first downbeat {:.4}s, expected {bar1}s",
+        grid.first_downbeat_sec
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

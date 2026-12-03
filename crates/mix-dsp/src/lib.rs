@@ -20,6 +20,6 @@ pub use insert_fx::{
 };
 pub use limiter::{TruePeakLimiter, db_to_lin};
 pub use loudness::measure_integrated_lufs;
-pub use resampler::{VinylResampler, resample_stereo};
+pub use resampler::{StreamResampler, VinylResampler, resample_stereo};
 pub use rubberband::RubberBandStretcher;
 pub use smoother::OnePoleSmoother;

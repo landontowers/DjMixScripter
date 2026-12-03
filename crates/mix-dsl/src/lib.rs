@@ -4,6 +4,7 @@ pub mod error;
 pub mod lexer;
 pub mod parser;
 pub mod patcher;
+pub mod song_edit;
 
 pub use compiler::compile_script;
 pub use error::DslError;

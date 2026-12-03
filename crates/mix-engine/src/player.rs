@@ -5,6 +5,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use mix_dsp::{StreamResampler, resample_stereo};
 use mix_types::MixError;
 
 use crate::renderer::{MixPlaybackEngine, RenderedAudio};
@@ -28,20 +29,14 @@ unsafe impl Send for PreviewTransport {}
 impl PreviewTransport {
     /// Starts instantaneous live-streaming playback directly from `MixPlaybackEngine`.
     pub fn start_live(mut engine: MixPlaybackEngine, loop_range: bool) -> Result<Self, MixError> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| MixError::DspInit("no default audio output device available".into()))?;
-
+        let (device, config) = open_default_output()?;
         let sample_rate = engine.sample_rate();
-        let supported = device
-            .default_output_config()
-            .map_err(|e| MixError::DspInit(format!("output config error: {e}")))?;
-
-        let mut config: cpal::StreamConfig = supported.into();
-        config.sample_rate = sample_rate;
+        let device_rate = config.sample_rate;
         let channels = config.channels as usize;
         let total_frames = engine.total_samples();
+        let mut feeder = RingFeeder::new(sample_rate, device_rate, engine.block_size())?;
+        // The ring and the callback run at the device rate; the cursor counts mix samples.
+        let mix_frames_per_device_frame = sample_rate as f64 / device_rate as f64;
 
         const RING_CAP: usize = 16_384; // ~370 ms buffer at 44.1 kHz
         let ring = Arc::new(Mutex::new(VecDeque::<(f32, f32)>::with_capacity(RING_CAP)));
@@ -57,9 +52,7 @@ impl PreviewTransport {
             let mut q = ring.lock().unwrap();
             for _ in 0..2 {
                 if let Ok(Some((l, r, _))) = engine.next_block() {
-                    for i in 0..l.len() {
-                        q.push_back((l[i] as f32, r[i] as f32));
-                    }
+                    feeder.push(&mut q, l, r)?;
                 } else {
                     finished.store(true, Ordering::Relaxed);
                     break;
@@ -85,8 +78,9 @@ impl PreviewTransport {
                     match engine.next_block() {
                         Ok(Some((l, r, _))) => {
                             let mut q = ring_prod.lock().unwrap();
-                            for i in 0..l.len() {
-                                q.push_back((l[i] as f32, r[i] as f32));
+                            if feeder.push(&mut q, l, r).is_err() {
+                                finished_prod.store(true, Ordering::Relaxed);
+                                break;
                             }
                         }
                         Ok(None) => {
@@ -111,6 +105,7 @@ impl PreviewTransport {
         let paused_cb = Arc::clone(&paused);
         let stopped_cb = Arc::clone(&stopped);
         let loop_cb = Arc::clone(&loop_flag);
+        let mut cursor_frac = 0.0_f64;
 
         let stream = device
             .build_output_stream(
@@ -132,11 +127,15 @@ impl PreviewTransport {
                         }
                     }
                     if advanced > 0 {
+                        let exact = advanced as f64 * mix_frames_per_device_frame + cursor_frac;
+                        let step = exact.floor();
+                        cursor_frac = exact - step;
+                        let step = step as usize;
                         let prev = cursor_cb.load(Ordering::Relaxed);
                         let next = if loop_cb.load(Ordering::Relaxed) && total_frames > 0 {
-                            (prev + advanced) % total_frames
+                            (prev + step) % total_frames
                         } else {
-                            (prev + advanced).min(total_frames)
+                            (prev + step).min(total_frames)
                         };
                         cursor_cb.store(next, Ordering::Relaxed);
                     }
@@ -203,6 +202,53 @@ impl Drop for PreviewTransport {
     }
 }
 
+/// Opens the default output device at the rate it is already running at.
+///
+/// Asking for the mix's own rate instead behaves differently per platform: ALSA/PipeWire
+/// resample silently, but CoreAudio retunes the device for every app on the system, or fails
+/// outright when the device can't run at that rate (common with Bluetooth headphones).
+/// Callers resample to the returned rate themselves.
+fn open_default_output() -> Result<(cpal::Device, cpal::StreamConfig), MixError> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or_else(|| MixError::DspInit("no default audio output device available".into()))?;
+    let config = device
+        .default_output_config()
+        .map_err(|e| MixError::DspInit(format!("output config error: {e}")))?
+        .into();
+    Ok((device, config))
+}
+
+/// Pushes engine blocks into the device-rate playback ring, resampling when the rates differ.
+struct RingFeeder {
+    resampler: Option<StreamResampler>,
+}
+
+impl RingFeeder {
+    fn new(mix_rate: u32, device_rate: u32, block_size: usize) -> Result<Self, MixError> {
+        let resampler = if mix_rate == device_rate {
+            None
+        } else {
+            Some(StreamResampler::new(mix_rate, device_rate, block_size)?)
+        };
+        Ok(Self { resampler })
+    }
+
+    fn push(
+        &mut self,
+        ring: &mut VecDeque<(f32, f32)>,
+        left: &[f64],
+        right: &[f64],
+    ) -> Result<(), MixError> {
+        let (left, right) = match &mut self.resampler {
+            Some(rs) => rs.process(left, right)?,
+            None => (left, right),
+        };
+        ring.extend(left.iter().zip(right).map(|(&l, &r)| (l as f32, r as f32)));
+        Ok(())
+    }
+}
+
 #[inline]
 fn write_frame(data: &mut [f32], frame: usize, channels: usize, l: f32, r: f32) {
     if channels == 1 {
@@ -218,24 +264,16 @@ fn write_frame(data: &mut [f32], frame: usize, channels: usize, l: f32, r: f32) 
 
 /// Streams `RenderedAudio` directly to the OS default audio output device via `cpal`.
 pub fn play_audio_blocking(audio: &RenderedAudio) -> Result<(), MixError> {
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| MixError::DspInit("no default audio output device available".into()))?;
-
-    let supported = device
-        .default_output_config()
-        .map_err(|e| MixError::DspInit(format!("output config error: {e}")))?;
-
-    let mut config: cpal::StreamConfig = supported.into();
-    config.sample_rate = audio.sample_rate;
+    let (device, config) = open_default_output()?;
     let channels = config.channels as usize;
-    let total_frames = audio.left.len();
+    let (left, right) =
+        resample_stereo(audio.sample_rate, config.sample_rate, &audio.left, &audio.right)?;
+    let total_frames = left.len();
     let cursor = Arc::new(AtomicUsize::new(0));
     let cursor_cb = Arc::clone(&cursor);
 
-    let left = Arc::new(audio.left.clone());
-    let right = Arc::new(audio.right.clone());
+    let left = Arc::new(left);
+    let right = Arc::new(right);
 
     let stream = device
         .build_output_stream(

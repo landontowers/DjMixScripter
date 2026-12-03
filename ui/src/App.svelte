@@ -3,13 +3,53 @@
   import { open, save } from '@tauri-apps/plugin-dialog';
   import { backendIpc } from './ipc/client';
   import { projectStore } from './stores/project.svelte';
-  import { uiStore } from './stores/ui.svelte';
+  import {
+    DOCK_DEFAULT_WIDTH,
+    DOCK_MAX_WIDTH,
+    DOCK_MIN_WIDTH,
+    uiStore,
+  } from './stores/ui.svelte';
   import TopTransportBar from './components/TopTransportBar.svelte';
   import ConsoleDock from './components/ConsoleDock.svelte';
   import TimelineCanvas from './components/TimelineCanvas.svelte';
   import StatusFooter from './components/StatusFooter.svelte';
 
   let topBarRef = $state<ReturnType<typeof TopTransportBar> | null>(null);
+
+  // Console Dock resize handle: drag, arrow keys, double-click to reset.
+  let dockDrag: { startX: number; startWidth: number } | null = null;
+
+  function handleDockResizeDown(e: PointerEvent) {
+    if (e.button !== 0) return;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dockDrag = { startX: e.clientX, startWidth: uiStore.dockWidth };
+    uiStore.dockResizing = true;
+  }
+
+  function handleDockResizeMove(e: PointerEvent) {
+    if (!dockDrag) return;
+    uiStore.setDockWidth(dockDrag.startWidth + e.clientX - dockDrag.startX);
+  }
+
+  function handleDockResizeUp(e: PointerEvent) {
+    const el = e.currentTarget as HTMLElement;
+    if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    if (!dockDrag) return;
+    dockDrag = null;
+    uiStore.dockResizing = false;
+    uiStore.setDockWidth(uiStore.dockWidth, true);
+  }
+
+  function handleDockResizeKey(e: KeyboardEvent) {
+    const step = e.shiftKey ? 64 : 16;
+    if (e.key === 'ArrowLeft') uiStore.setDockWidth(uiStore.dockWidth - step, true);
+    else if (e.key === 'ArrowRight') uiStore.setDockWidth(uiStore.dockWidth + step, true);
+    else if (e.key === 'Home') uiStore.setDockWidth(DOCK_MIN_WIDTH, true);
+    else if (e.key === 'End') uiStore.setDockWidth(DOCK_MAX_WIDTH, true);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  }
 
   async function handleNewShortcut() {
     const selected = await save({
@@ -202,6 +242,30 @@
   <TopTransportBar bind:this={topBarRef} />
   <div class="workspace">
     <ConsoleDock />
+    {#if !uiStore.dockCollapsed}
+      <!-- A focusable separator is the ARIA window-splitter pattern (an interactive widget);
+           Svelte's checker treats every separator as static. -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+      <div
+        class="dock-resizer"
+        class:active={uiStore.dockResizing}
+        role="separator"
+        aria-orientation="vertical"
+        aria-controls="console-dock"
+        aria-label="Resize Console Dock"
+        aria-valuemin={DOCK_MIN_WIDTH}
+        aria-valuemax={DOCK_MAX_WIDTH}
+        aria-valuenow={uiStore.dockWidth}
+        tabindex="0"
+        title="Drag to resize the Inspector; double-click to reset"
+        onpointerdown={handleDockResizeDown}
+        onpointermove={handleDockResizeMove}
+        onpointerup={handleDockResizeUp}
+        onpointercancel={handleDockResizeUp}
+        ondblclick={() => uiStore.setDockWidth(DOCK_DEFAULT_WIDTH, true)}
+        onkeydown={handleDockResizeKey}
+      ></div>
+    {/if}
     <TimelineCanvas />
   </div>
   <StatusFooter />
@@ -223,5 +287,40 @@
     min-width: 0;
     display: flex;
     overflow: hidden;
+  }
+
+  /* Sits over the dock's right border; a thin highlight shows on hover, focus and drag. */
+  .dock-resizer {
+    flex: 0 0 7px;
+    margin: 0 -4px 0 -3px;
+    position: relative;
+    z-index: 5;
+    cursor: col-resize;
+    touch-action: none;
+  }
+
+  .dock-resizer::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 2px;
+    width: 3px;
+    background: transparent;
+  }
+
+  .dock-resizer.active::after,
+  .dock-resizer:focus-visible::after {
+    background: var(--accent-bright);
+  }
+
+  .dock-resizer:focus-visible {
+    outline: none;
+  }
+
+  @media (hover: hover) {
+    .dock-resizer:hover::after {
+      background: var(--border-strong);
+    }
   }
 </style>

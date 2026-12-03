@@ -60,10 +60,16 @@ impl EngineService {
     pub fn apply_ast_patch(&mut self, patch: AstPatch) -> Result<ProjectSnapshot, MixError> {
         let updated = apply_patch(&self.script_text, &patch)
             .map_err(|e| MixError::DspProcess(e.to_string()))?;
+        self.commit_script_text(&updated)
+    }
+
+    /// Compiles edited script text and, if it compiles, saves it to the script file.
+    pub fn commit_script_text(&mut self, text: &str) -> Result<ProjectSnapshot, MixError> {
+        let snap = self.compile_text(text)?;
         if let Some(path) = &self.script_path {
-            std::fs::write(path, &updated)?;
+            std::fs::write(path, text)?;
         }
-        self.compile_text(&updated)
+        Ok(snap)
     }
 
     pub fn compiled(&self) -> Result<&CompiledMix, MixError> {
@@ -262,5 +268,89 @@ impl EngineService {
             script_text: self.script_text.clone(),
             compiled,
         })
+    }
+}
+
+/// How a `.mix` script in `script_dir` should refer to the file at `target`.
+///
+/// Relative to the script's folder when the two share a folder below the filesystem root, so a
+/// project keeps working when it lives under a different home directory on another machine
+/// (`/home/<user>/...` on Linux, `/Users/<user>/...` on macOS). Otherwise, or when either path
+/// is relative, `target` is returned unchanged. Scripts resolve relative paths against their own
+/// folder, so the result always points at the same file on this machine.
+pub fn path_for_script(script_dir: &Path, target: &Path) -> PathBuf {
+    use std::path::Component;
+    if !script_dir.is_absolute() || !target.is_absolute() {
+        return target.to_path_buf();
+    }
+    let base: Vec<Component> = script_dir.components().collect();
+    let tgt: Vec<Component> = target.components().collect();
+    let common = base.iter().zip(&tgt).take_while(|(a, b)| a == b).count();
+    let root_len = tgt
+        .iter()
+        .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        .count();
+    if common <= root_len {
+        return target.to_path_buf();
+    }
+    let mut rel = PathBuf::new();
+    for _ in common..base.len() {
+        rel.push("..");
+    }
+    for c in &tgt[common..] {
+        rel.push(c.as_os_str());
+    }
+    rel
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn songs_near_the_script_become_relative() {
+        let dir = Path::new("/home/dj/Repos/Mixer/examples");
+        assert_eq!(
+            path_for_script(dir, Path::new("/home/dj/Repos/Mixer/songs/a b.flac")),
+            PathBuf::from("../songs/a b.flac")
+        );
+        assert_eq!(
+            path_for_script(dir, Path::new("/home/dj/Music/x.flac")),
+            PathBuf::from("../../../Music/x.flac")
+        );
+        assert_eq!(
+            path_for_script(dir, Path::new("/home/dj/Repos/Mixer/examples/y.flac")),
+            PathBuf::from("y.flac")
+        );
+    }
+
+    #[test]
+    fn unrelated_or_relative_paths_are_kept() {
+        let dir = Path::new("/Users/dj/sets");
+        assert_eq!(
+            path_for_script(dir, Path::new("/Volumes/USB/z.flac")),
+            PathBuf::from("/Volumes/USB/z.flac")
+        );
+        assert_eq!(
+            path_for_script(Path::new("sets"), Path::new("/Users/dj/z.flac")),
+            PathBuf::from("/Users/dj/z.flac")
+        );
+    }
+
+    #[test]
+    fn relative_result_resolves_back_to_the_same_file() {
+        let dir = Path::new("/Users/dj/Repos/Mixer/examples");
+        let target = Path::new("/Users/dj/Music/Artist/t.flac");
+        let rel = path_for_script(dir, target);
+        let mut resolved = dir.to_path_buf();
+        for c in rel.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    resolved.pop();
+                }
+                other => resolved.push(other.as_os_str()),
+            }
+        }
+        assert_eq!(resolved, target);
     }
 }
