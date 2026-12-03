@@ -77,14 +77,22 @@
     }
 
     if (e.key === 'Escape') {
+      // Cancels the most specific thing first; with nothing else to cancel, it deselects the
+      // selected effect so clicks go back to selecting and moving songs.
+      let cancelled = uiStore.canvasDragActive;
       uiStore.triggerCancelDrag();
       if (projectStore.loopSelectMode || projectStore.loopRegion) {
         projectStore.loopSelectMode = false;
         projectStore.loopRegion = null;
+        cancelled = true;
       }
       if (uiStore.selectedKeyframe) {
         uiStore.selectedKeyframe = null;
+        cancelled = true;
       }
+      const t = e.target as HTMLElement | null;
+      const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+      if (!cancelled && !typing) projectStore.deselectEffect();
       return;
     }
 

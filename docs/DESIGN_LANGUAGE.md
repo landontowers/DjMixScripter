@@ -227,6 +227,7 @@ while dragging so the edge tracks the pointer exactly.
 - **Header Row:** `AUTOMATION` title + `All Curves (N)` pill (where `N` is the count of currently automated parameters).
 - **2-Column Categorized Pill Grid** (*Core*, *EQ*, *Filter*, *FX & Sends*):
   - Each pill shows its `7px` color dot + short name.
+  - **Selecting an effect is a drawing mode.** Clicking a pill selects that effect: its lanes come forward, empty-lane clicks place points and curve segments take new points. Clicking the selected pill again, the `×` beside its name in *Effect Controls*, `All Active`, or `Esc` deselects it. With no effect selected, every curve stays visible and existing keyframes can still be selected and dragged, but a click never adds a point: it selects, moves or trims songs, or seeks. The lane cursor says which mode is on: `crosshair` where a click would draw, the normal arrow where it would not.
   - **Active-Automation Indicator:** Parameters that already contain `>= 1` keyframes on any deck render a **solid glowing color dot** and subtle `#1e1e24` fill; unused parameters at neutral default render a **hollow ring dot** so the user immediately sees what is automated on the mix!
 - **Selected Parameter / Keyframe Footer (`tabular-nums`):**
   - Shows active parameter's neutral default (`Fader • Default: 100% (Unity)`).
@@ -270,9 +271,10 @@ Waveform beatmarkers (`custom_beats_sec` from cached `stratum-dsp` analysis, lin
 - **Full-Height Clips:** Drawn from `y0 + 4` to `y0 + laneHeight - 4`, aligned to `downbeatBeats + cueInBeats`. Semi-transparent top-left pill badge (`rgba(9, 9, 11, 0.72)`) keeps `track_id • 124.0 BPM` legible over loud waveforms.
 - **Trim Re-Expansion Ghost:** While dragging a clip's `8px` left/right trim handle, a faint dotted outline displays the recording's full un-cropped boundaries (`[startBeat - cueIn .. startBeat + maxRemaining]`), showing exactly how far a split/cut song can be expanded back out.
 - **Automation Curve State Machine (Safe Select & Neutral Default):**
-  - **0 Keyframes:** Faint dashed horizontal line at `default_value` ("no effect"). First click creates **Point #1**.
-  - **1 Keyframe:** Dashed neutral line `< kf[0].beat` stepping to Point #1. Second click creates **Point #2**, forming the **first line/ramp**.
-  - **2+ Keyframes:** Dashed neutral line `< kf[0].beat` ("no effect" before first point) → solid `2px` curve across keyframes → hold after last point.
+  - **Points are contained:** an effect lasts from its first point to its last. Before the first point and after the last, the parameter is at its neutral default, in the audio as on screen. So no line is drawn there, and nothing extends to the end of the song.
+  - **0 Keyframes:** With the effect selected, a faint dashed reference line at `default_value` shows "no effect". First click creates **Point #1**.
+  - **1 Keyframe:** Just the point: a lone point has no extent and no effect. Second click creates **Point #2**, forming the **first line/ramp**.
+  - **2+ Keyframes:** A solid `2px` line from the first point to the last, point to point. Each segment is drawn in its curve's shape (`Linear`, `S-Curve`, `Exp`, `Log`, `Step`), the same shape the audio follows, and segment hit-testing follows the drawn shape.
   - **Node Gestures:** `Click` = Select node (white outer ring); `Drag` = Move `(beat, value)` with floating `85% @ 32.25b` tooltip; `Drag on segment` = Insert intermediate node; `Right-Click` / `Double-Click` / `Del` = Delete node; `Esc` = Cancel in-progress drag.
 - **Effects Belong to Songs:** Keyframes drawn on a lane join the song under them on that deck (or the nearest earlier one) and are stored in that song's `play` block. Dragging a clip shows its keyframes as faint ghosts at the drop position, and the keyframes travel with the clip when it moves in time or to another deck. Trims, splits and loops keep them on the same audio. A song's keyframe cannot be dragged before the song's beat 0.
 - **Range Clear (`Shift+Drag` on lanes):** Draws a translucent window across the decks it spans, labelled `Clear N effects`, with a rose (`#fb7185`) ring on every keyframe that would go. On release, effects lying **wholly** inside the window are deleted in one undoable edit; anything reaching past either edge stays (and so does anything sharing a script statement with it). `Esc` cancels. If nothing qualifies, the footer says *"No effects lie wholly inside …"* and nothing changes. With one parameter selected in the Dock only its lanes are cleared; with `All Curves`, every lane.
@@ -293,8 +295,8 @@ Waveform beatmarkers (`custom_beats_sec` from cached `stratum-dsp` analysis, lin
 | **Ruler (`26px`)** | Click / Drag | `Alt` = free; `Shift+Drag` = set `[In..Out]` | `ew-resize` | Scrubs playhead or defines export/loop range |
 | **Master Tempo Strip (`22px`)** | Click | — | `pointer` | Switches active parameter to `tempo` |
 | **Keyframe Node (`< 12px`)** | Click = Select; Drag = Move | `Right-Click` / `Dbl-Click` = Delete; `Alt` = free | `grab` / `grabbing` | Selects/edits node without accidental deletion |
-| **Curve Segment (`< 9px`)** | Drag | `Alt` = free | `ns-resize` | Inserts & drags new intermediate keyframe |
-| **Empty Lane (`< 2` pts)** | Click | `Alt` = free | `crosshair` | Places Point #1, then Point #2 (first line) |
+| **Curve Segment (`< 9px`)** | Drag *(effect selected)* | `Alt` = free | `ns-resize` | Inserts & drags new intermediate keyframe; with no effect selected the click goes to the song beneath |
+| **Empty Lane (`< 2` pts)** | Click *(effect selected)* | `Alt` = free | `crosshair` | Places Point #1, then Point #2 (first line), even over a song |
 | **Clip Edge (`< 8px` L/R)** | Drag | `Alt` = free | `ew-resize` | Trims or re-expands clip with full-extent ghost |
 | **Clip Body (Normal)** | Click = Select + Seek; Drag = Move | `Alt` = free | `move` | Moves clip across beats or between Deck lanes |
 | **Clip Body (`Loop Region`)** | Drag (or drag amber handles) | `Alt` = free | `col-resize` | Defines/refines `[startBeat..endBeat]` loop window |
@@ -313,7 +315,7 @@ Waveform beatmarkers (`custom_beats_sec` from cached `stratum-dsp` analysis, lin
 | `[` / `]` | Prev / Next song boundary | `Delete` / `Backspace` | Delete selected keyframe or selected clip |
 | `1` – `4` / `0` | Solo Deck `A`–`D` / Clear Solo | `L` / `F` / `B` | Toggle Loop / Follow / Collapse Dock |
 | `Z` | Zoom to Fit (`0 .. totalBeats`) | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
-| `Ctrl+N` / `O` / `E` | New / Open / Export Popover | `Escape` | Cancel active drag, loop tool, or popover |
+| `Ctrl+N` / `O` / `E` | New / Open / Export Popover | `Escape` | Cancel active drag, loop tool or selected keyframe; with none of those, deselect the selected effect |
 
 ---
 

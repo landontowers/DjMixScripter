@@ -148,6 +148,22 @@ pub enum CurveType {
 }
 ```
 
+**Points are contained.** An effect lasts from its first keyframe to its last. Before the first
+and after the last, the parameter is at its neutral default (`AutomationTrack::default_value`),
+as if the effect were absent. A lone point therefore has no extent. This holds for every target
+the GUI draws as a lane (`ParamTarget::is_contained_effect`): fader, EQ, filter
+cutoff/resonance/mix, sends, pan, color filter, the FX mixes, beat roll and per-deck echo time.
+Everything else is a setting that holds its last value: filter type (`filter.mode`), FX
+sub-settings (rates, feedback, bits, ...), gain, crossfader, bus parameters and tempo.
+
+- **Filter:** the type holds, but the filter runs only while a cutoff curve is between its first
+  and last point. Otherwise the held type would go on filtering at the default cutoff after a
+  sweep ends.
+- **Fades:** a fade-out meant to stay out must end where the song ends: put its last point at
+  the song's end, or trim the song there. Otherwise the song comes back up after the last point.
+- **Presets:** a preset, like `set`, adds points at one time. Its `mode` holds; its other values
+  are points that need later points to last.
+
 ---
 
 ## 4. Tempo Map & Sample-Accurate Beatmatching
@@ -167,6 +183,11 @@ Supporting **smooth tempo ramps** (e.g., 124 BPM → 128 BPM over 16 bars) witho
     - $\text{source\_samples\_needed} = \text{source\_beats\_needed} \times \frac{60 \cdot f_s}{\text{BPM}_{\text{src}}}$
     - Instantaneous time-stretch ratio for the block: $\text{ratio} = \frac{N}{\text{source\_samples\_needed}}$.
   - Because `beat_to_sample` is exact and cumulative, **two tracks locked to the same `TempoMap` stay phase-aligned to within < 1 sample across arbitrary tempo ramps**.
+
+### 4.2 Tempo Modes & Keyframe Timing
+- **Manual** (`tempo_mode = manual`): the tempo is `initial_bpm` plus any scripted `ramp tempo`.
+- **Auto Crossfade** (default): with no scripted tempo ramps, the songs set the tempo: the first song's BPM, then an S-curve ramp from each song's BPM to the next one's across every overlap where they differ. `initial_bpm` is not used.
+- Each keyframe stores both a beat (what the GUI draws) and a sample (what the renderer follows), and markers store a start beat and seconds. All of them must come from the tempo map the mix actually plays. The songs' tempo is only known once the timeline has been compiled, so in Auto Crossfade mode the compiler compiles the timeline a second time against it whenever it differs from `initial_bpm`. Before this, a mix whose songs ran at a different BPM from `initial_bpm` played every effect off from where it was drawn, by more the later it was.
 
 ---
 

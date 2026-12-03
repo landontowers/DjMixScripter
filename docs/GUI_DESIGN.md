@@ -123,8 +123,7 @@ Effects are tied to the song they were drawn on, not to the deck:
 lying **wholly** inside the window is deleted with one `DeleteStatements` patch (undoable);
 `Esc` cancels. The selection logic lives in `ui/src/lib/effectRange.ts`:
 - An **effect** is a run of keyframes on one lane, from where the value leaves its resting
-  (default) value to where it returns. A run that never returns holds to the end of the mix, so
-  it is only cleared when the window reaches the mix end.
+  (default) value to where it returns, or to the lane's last point, where every effect ends.
 - An effect that starts before the window or ends after it is kept.
 - The script is edited a statement at a time (`set`, a whole `ramp`, a preset, a template call),
   so a statement goes only when every keyframe it makes, on any lane, is inside a cleared effect.
@@ -169,6 +168,7 @@ lying **wholly** inside the window is deleted with one `DeleteStatements` patch 
 
 ### 5.3 Timecoded Automation Lanes & Virtual Mixer Strip
 - **Expandable Automation Lanes:** Each deck can toggle lanes for `fader`, `eq.low/mid/high`, `filter.cutoff/resonance/mix`, `send.echo/reverb`, plus global `crossfader` and `tempo`.
+- **Effect selection is a mode:** picking a parameter in the Inspector lets lane clicks draw it. `Esc`, clicking the selected parameter again, or its `×` deselects it; with none selected, clicks select, move and trim songs and never add points (existing keyframes can still be selected and dragged). See DESIGN_LANGUAGE §5.2.
 - **Keyframe Interactions:**
   - **Double-click** on a lane → inserts a `ramp` point at `(snapped_beat, value)`.
   - **Drag** node → updates time/value with live numeric tooltip (`45% @ +12b`).

@@ -90,6 +90,11 @@
   });
 
   function selectManipulation(kind: ManipulationKind) {
+    // Clicking the selected effect again deselects it, back to plain clicks.
+    if (kind !== 'all' && kind === projectStore.activeManipulation) {
+      projectStore.deselectEffect();
+      return;
+    }
     projectStore.activeManipulation = kind;
     if (uiStore.selectedKeyframe && kind !== 'all' && uiStore.selectedKeyframe.specKind !== kind) {
       uiStore.selectedKeyframe = null;
@@ -432,12 +437,21 @@
             <span class="fx-box-title">Effect Controls</span>
             {#if activeSpec}
               <span class="fx-box-name" style:color={activeSpec.pointColor}>{activeSpec.shortLabel}</span>
+              <button
+                type="button"
+                class="fx-deselect"
+                title="Deselect effect (Esc): clicks select and move songs again"
+                aria-label={`Deselect ${activeSpec.label}`}
+                onclick={() => projectStore.deselectEffect()}
+              >
+                ×
+              </button>
             {/if}
           </div>
           {#if !activeSpec}
             <p class="fx-empty">
-              Select an effect below to edit its settings. Shift+drag across the lanes to clear
-              the effects inside a window.
+              Select an effect below to draw it and edit its settings; Esc or clicking it again
+              deselects it. Shift+drag across the lanes to clear the effects inside a window.
             </p>
           {:else if effectControls.length === 0}
             <p class="fx-empty">
@@ -494,7 +508,9 @@
                 class="param-pill"
                 class:has-pts={count > 0}
                 aria-pressed={projectStore.activeManipulation === spec.kind}
-                title={`${spec.label} (${spec.rangeLabel}, Default: ${spec.defaultLabel})`}
+                title={projectStore.activeManipulation === spec.kind
+                  ? `${spec.label}: click again (or Esc) to deselect`
+                  : `${spec.label} (${spec.rangeLabel}, Default: ${spec.defaultLabel})`}
                 onclick={() => selectManipulation(spec.kind)}
               >
                 <span class="param-left">
@@ -967,9 +983,33 @@
   }
 
   .fx-box-name {
+    margin-left: auto;
     text-transform: none;
     letter-spacing: 0;
     font-size: 11px;
+  }
+
+  /* Small enough not to change the header row's height. */
+  .fx-deselect {
+    margin-left: 6px;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    line-height: 1;
+    color: var(--text-muted);
+    background: transparent;
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    cursor: pointer;
+  }
+
+  .fx-deselect:hover {
+    color: var(--text-primary);
+    background: var(--bg-control-hover);
   }
 
   .fx-empty {

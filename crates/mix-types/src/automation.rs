@@ -86,7 +86,20 @@ impl AutomationTrack {
         }
     }
 
+    /// Whether `sample` lies between the first and last keyframe (inclusive): where an effect
+    /// is in force. Always false for a track with no keyframes.
+    pub fn spans_sample(&self, sample: u64) -> bool {
+        match (self.keyframes.first(), self.keyframes.last()) {
+            (Some(first), Some(last)) => first.time.sample <= sample && sample <= last.time.sample,
+            _ => false,
+        }
+    }
+
     /// Evaluates the curve at an exact sample index.
+    ///
+    /// Before the first keyframe the value is the default. After the last it is the default
+    /// again for an effect ([`ParamTarget::is_contained_effect`]: an effect lasts from its first
+    /// point to its last), and the last value for a setting, which holds.
     pub fn evaluate_at_sample(&self, sample: u64) -> f64 {
         if self.keyframes.is_empty() {
             return self.default_value;
@@ -98,6 +111,9 @@ impl AutomationTrack {
             return self.keyframes[0].value;
         }
         let last = &self.keyframes[self.keyframes.len() - 1];
+        if sample > last.time.sample && self.target.is_contained_effect() {
+            return self.default_value;
+        }
         if sample >= last.time.sample {
             return last.value;
         }
@@ -160,6 +176,58 @@ mod tests {
         assert!((track.evaluate_at_sample(48_000) - 1.0).abs() < 1e-9);
         assert!((track.evaluate_at_sample(72_000) - 0.5).abs() < 1e-9);
         assert!((track.evaluate_at_sample(96_000) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn effects_end_at_their_last_point_and_settings_hold() {
+        let tm = TempoMap::constant(120.0); // 24000 samples per beat at 48kHz
+        let points = |values: &[(f64, f64)]| -> Vec<Keyframe> {
+            values
+                .iter()
+                .map(|&(beat, value)| Keyframe {
+                    time: TimelineTime::from_beat(beat, &tm, 48_000),
+                    value,
+                    curve: CurveType::Linear,
+                    origin: None,
+                })
+                .collect()
+        };
+
+        // A fade-out to silence: no effect before it, and none after its last point either.
+        let mut fader = AutomationTrack::new(ParamTarget::DeckFader { deck: "A".into() }, 1.0);
+        fader.keyframes = points(&[(4.0, 1.0), (8.0, 0.0)]);
+        assert_eq!(fader.evaluate_at_sample(0), 1.0);
+        assert!((fader.evaluate_at_sample(144_000) - 0.5).abs() < 1e-9);
+        assert_eq!(fader.evaluate_at_sample(192_000), 0.0);
+        assert_eq!(fader.evaluate_at_sample(192_001), 1.0);
+        assert!(fader.spans_sample(96_000) && fader.spans_sample(192_000));
+        assert!(!fader.spans_sample(95_999) && !fader.spans_sample(192_001));
+
+        // A lone point has no extent.
+        let mut send = AutomationTrack::new(
+            ParamTarget::DeckSend { deck: "A".into(), bus: "echo".into() },
+            0.0,
+        );
+        send.keyframes = points(&[(2.0, 0.5)]);
+        assert_eq!(send.evaluate_at_sample(48_000), 0.5);
+        assert_eq!(send.evaluate_at_sample(48_001), 0.0);
+
+        // Settings hold their last value.
+        let mut mode = AutomationTrack::new(ParamTarget::DeckFilterMode { deck: "A".into() }, 0.0);
+        mode.keyframes = points(&[(2.0, 2.0)]);
+        assert_eq!(mode.evaluate_at_sample(1_000_000), 2.0);
+        let mut rate = AutomationTrack::new(
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "gate".into(), param: "rate".into() },
+            0.5,
+        );
+        rate.keyframes = points(&[(2.0, 0.25)]);
+        assert_eq!(rate.evaluate_at_sample(1_000_000), 0.25);
+        let mut gate = AutomationTrack::new(
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "gate".into(), param: "mix".into() },
+            0.0,
+        );
+        gate.keyframes = points(&[(2.0, 1.0), (3.0, 1.0)]);
+        assert_eq!(gate.evaluate_at_sample(1_000_000), 0.0);
     }
 
     #[test]

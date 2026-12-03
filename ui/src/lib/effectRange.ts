@@ -2,9 +2,9 @@
  * Which effects a range-clear removes.
  *
  * An effect is one run of keyframes on a parameter lane: from where the value leaves its
- * resting (default) value to where it comes back. A run that never comes back holds its last
- * value to the end of the mix. Only effects lying wholly inside the range are cleared; one
- * that starts before it or ends after it is left alone.
+ * resting (default) value to where it comes back, or to the lane's last point, where every
+ * effect ends (points are contained). Only effects lying wholly inside the range are cleared;
+ * one that starts before it or ends after it is left alone.
  *
  * The script is edited a statement at a time (a `set`, a whole `ramp`, a preset, a template
  * call), so a statement goes only when every keyframe it makes, on any lane or deck, belongs
@@ -24,7 +24,6 @@ export function targetDeck(t: ParamTarget): string | null {
 export interface EffectRun {
   keyframes: Keyframe[];
   start: number;
-  /** Infinity when the effect holds to the end of the mix. */
   end: number;
 }
 
@@ -43,14 +42,11 @@ export function effectRuns(track: AutomationTrack): EffectRun[] {
     current.push(kf);
   });
   if (current.length > 0) groups.push(current);
-  return groups.map((keyframes) => {
-    const last = keyframes[keyframes.length - 1];
-    return {
-      keyframes,
-      start: keyframes[0].time.beat,
-      end: atRest(last) ? last.time.beat : Number.POSITIVE_INFINITY,
-    };
-  });
+  return groups.map((keyframes) => ({
+    keyframes,
+    start: keyframes[0].time.beat,
+    end: keyframes[keyframes.length - 1].time.beat,
+  }));
 }
 
 /** The script statement (or template call) a keyframe comes from, or null if none. */
@@ -72,8 +68,7 @@ export interface EffectSelection {
 
 /**
  * The effects lying wholly inside `[fromBeat, toBeat]` on `decks`, among lanes that
- * `includeTrack` accepts. `mixEndBeat`: a range reaching it also takes effects that hold to
- * the end of the mix.
+ * `includeTrack` accepts.
  */
 export function selectEffectsInRange(
   mix: CompiledMix,
@@ -81,10 +76,8 @@ export function selectEffectsInRange(
   toBeat: number,
   decks: string[],
   includeTrack: (track: AutomationTrack) => boolean,
-  mixEndBeat: number,
 ): EffectSelection {
   const [lo, hi] = fromBeat <= toBeat ? [fromBeat, toBeat] : [toBeat, fromBeat];
-  const reachesEnd = hi >= mixEndBeat - EPS;
 
   const unitKeyframes = new Map<number, Keyframe[]>();
   for (const track of mix.automations) {
@@ -102,8 +95,7 @@ export function selectEffectsInRange(
     const deck = targetDeck(track.target);
     if (deck === null || !decks.includes(deck) || !includeTrack(track)) continue;
     for (const run of effectRuns(track)) {
-      const endsInside = run.end === Number.POSITIVE_INFINITY ? reachesEnd : run.end <= hi + EPS;
-      if (run.start >= lo - EPS && endsInside) runs.push(run);
+      if (run.start >= lo - EPS && run.end <= hi + EPS) runs.push(run);
     }
   }
 

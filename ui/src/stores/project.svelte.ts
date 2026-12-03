@@ -422,6 +422,18 @@ class ProjectStore {
     if (!this.error) this.statusMessage = summary;
   }
 
+  /**
+   * Deselects the effect picked in the Inspector, back to plain clicks: all curves stay
+   * visible, but clicking a lane selects, moves or trims songs instead of adding points.
+   * Returns false if no effect was selected.
+   */
+  deselectEffect(): boolean {
+    if (this.activeManipulation === 'all') return false;
+    this.activeManipulation = 'all';
+    this.statusMessage = 'Effect deselected: clicks select and move songs';
+    return true;
+  }
+
   async undo() {
     if (this.undoStack.length === 0 || !this.snapshot) return;
     const prev = this.undoStack[this.undoStack.length - 1];

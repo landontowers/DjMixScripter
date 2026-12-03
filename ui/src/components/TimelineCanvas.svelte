@@ -4,6 +4,7 @@
   import DeckHeaderColumn from './DeckHeaderColumn.svelte';
   import MinimapNavBar from './MinimapNavBar.svelte';
   import { MANIP_SPECS, type ManipSpec } from '../lib/manipSpecs';
+  import { curveShape } from '../lib/curves';
   import { selectEffectsInRange, targetDeck, type EffectSelection } from '../lib/effectRange';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
@@ -19,9 +20,9 @@
   let scrollWrapEl = $state<HTMLDivElement | null>(null);
   let lanesStageEl = $state<HTMLDivElement | null>(null);
 
-  let hoverCursor = $state<'crosshair' | 'grab' | 'ns-resize' | 'move' | 'ew-resize' | 'col-resize'>(
-    'crosshair',
-  );
+  let hoverCursor = $state<
+    'default' | 'crosshair' | 'grab' | 'ns-resize' | 'move' | 'ew-resize' | 'col-resize'
+  >('default');
 
   let draggingRuler = $state<
     | { mode: 'scrub' }
@@ -159,7 +160,7 @@
       projectStore.activeManipulation === 'all'
         ? () => true
         : (t: AutomationTrack) => specs.some((s) => s.matches(t.target, targetDeck(t.target) ?? ''));
-    return selectEffectsInRange(snap.compiled, win.lo, win.hi, decks, include, uiStore.totalBeats());
+    return selectEffectsInRange(snap.compiled, win.lo, win.hi, decks, include);
   }
 
   function distToSegment(
@@ -176,6 +177,42 @@
     if (lenSq === 0) return Math.hypot(px - x1, py - y1);
     const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
     return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  }
+
+  /** Distance from (px, py) to the lane segment from `k0` to `k1`, in the shape it is drawn. */
+  function distToCurve(
+    px: number,
+    py: number,
+    spec: ManipSpec,
+    y0: number,
+    laneH: number,
+    k0: Keyframe,
+    k1: Keyframe,
+    pxPerBeat: number,
+  ): number {
+    const xa = beatToX(k0.time.beat, pxPerBeat);
+    const xb = beatToX(k1.time.beat, pxPerBeat);
+    if (px < Math.min(xa, xb) - 12 || px > Math.max(xa, xb) + 12) return Infinity;
+    const yOf = (v: number) => valToY(y0, laneH, spec.toNorm(v));
+    if (k0.curve === 'Step') {
+      return Math.min(
+        distToSegment(px, py, xa, yOf(k0.value), xb, yOf(k0.value)),
+        distToSegment(px, py, xb, yOf(k0.value), xb, yOf(k1.value)),
+      );
+    }
+    const steps = Math.min(256, Math.max(1, Math.ceil(Math.abs(xb - xa) / 3)));
+    let best = Number.POSITIVE_INFINITY;
+    let lx = xa;
+    let ly = yOf(k0.value);
+    for (let k = 1; k <= steps; k++) {
+      const u = k / steps;
+      const nx = xa + (xb - xa) * u;
+      const ny = yOf(k0.value + (k1.value - k0.value) * curveShape(k0.curve, u));
+      best = Math.min(best, distToSegment(px, py, lx, ly, nx, ny));
+      lx = nx;
+      ly = ny;
+    }
+    return best;
   }
 
   function evalMixBpmAtBeat(beat: number): number {
@@ -682,49 +719,39 @@
           const track = snap.compiled.automations.find((a) => spec.matches(a.target, deckId));
           if (!track || track.keyframes.length === 0) continue;
 
-          // Pre-keyframe neutral "no-effect" dashed segment (< kf[0].beat)
-          const firstKf = track.keyframes[0];
-          const firstDragged = draggingKf?.mode === 'keyframe' && draggingKf.kf === firstKf;
-          const firstB = firstDragged ? draggingKf!.beat : firstKf.time.beat;
-          const firstNorm = firstDragged ? draggingKf!.norm : spec.toNorm(firstKf.value);
-          const firstX = beatToX(firstB, pxPerBeat);
-          const firstY = valToY(y0, laneH, firstNorm);
-          const defY = valToY(y0, laneH, spec.toNorm(track.default_value));
-
-          if (firstX > 0) {
-            ctx.save();
-            ctx.strokeStyle = spec.color;
-            ctx.globalAlpha = 0.4;
-            ctx.setLineDash([4, 4]);
-            ctx.beginPath();
-            ctx.moveTo(0, defY);
-            ctx.lineTo(Math.min(width, firstX), defY);
-            if (firstX <= width) {
-              ctx.lineTo(firstX, firstY);
-            }
-            ctx.stroke();
-            ctx.restore();
-          }
-
-          // Solid curve across keyframes + tail hold
+          // An effect runs from its first point to its last: no line before the first point
+          // or after the last, where the deck plays with no effect. Segments are drawn in the
+          // shape the audio follows (S-curve, exp, log, step), not as straight lines.
+          const pts = track.keyframes.map((kf) => {
+            const isDragged = draggingKf?.mode === 'keyframe' && draggingKf.kf === kf;
+            return {
+              curve: kf.curve,
+              beat: isDragged ? draggingKf!.beat : kf.time.beat,
+              value: isDragged ? spec.fromNorm(draggingKf!.norm) : kf.value,
+            };
+          });
+          const yOf = (value: number) => valToY(y0, laneH, spec.toNorm(value));
           ctx.strokeStyle = spec.color;
           ctx.lineWidth = 2;
           ctx.beginPath();
-          let lastX = firstX;
-          let lastY = firstY;
-          track.keyframes.forEach((kf, kIdx) => {
-            const isDragged = draggingKf?.mode === 'keyframe' && draggingKf.kf === kf;
-            const b = isDragged ? draggingKf!.beat : kf.time.beat;
-            const norm = isDragged ? draggingKf!.norm : spec.toNorm(kf.value);
-            const kx = beatToX(b, pxPerBeat);
-            const ky = valToY(y0, laneH, norm);
-            lastX = kx;
-            lastY = ky;
-            if (kIdx === 0) ctx.moveTo(kx, ky);
-            else ctx.lineTo(kx, ky);
-          });
-          if (lastX < width) {
-            ctx.lineTo(width, lastY);
+          for (let i = 0; i + 1 < pts.length; i++) {
+            const a = pts[i];
+            const b = pts[i + 1];
+            const xa = beatToX(a.beat, pxPerBeat);
+            const xb = beatToX(b.beat, pxPerBeat);
+            if (Math.max(xa, xb) < 0 || Math.min(xa, xb) > width) continue;
+            ctx.moveTo(xa, yOf(a.value));
+            if (a.curve === 'Step') {
+              ctx.lineTo(xb, yOf(a.value));
+              ctx.lineTo(xb, yOf(b.value));
+              continue;
+            }
+            const steps = Math.min(256, Math.max(1, Math.ceil(Math.abs(xb - xa) / 3)));
+            for (let k = 1; k <= steps; k++) {
+              const u = k / steps;
+              const v = a.value + (b.value - a.value) * curveShape(a.curve, u);
+              ctx.lineTo(xa + (xb - xa) * u, yOf(v));
+            }
           }
           ctx.stroke();
           ctx.lineWidth = 1;
@@ -908,6 +935,18 @@
       draggingKf = null;
       draggingClear = null;
     }
+  });
+
+  // Lets Escape cancel a drag first, before it deselects anything.
+  $effect(() => {
+    uiStore.canvasDragActive = !!(
+      draggingRuler ||
+      draggingLoop ||
+      draggingPlacement ||
+      draggingTrim ||
+      draggingKf ||
+      draggingClear
+    );
   });
 
   // Reactive redraw
@@ -1119,8 +1158,10 @@
         }
       }
 
-      // 2. Hit-test curve segments to insert an intermediate keyframe
-      for (const spec of specs) {
+      // 2. Hit-test curve segments to insert an intermediate keyframe. Only with an effect
+      // selected: with none, a click on a song whose curves cross it selects the song.
+      const effectSelected = projectStore.activeManipulation !== 'all';
+      for (const spec of effectSelected ? specs : []) {
         const track = projectStore.snapshot.compiled.automations.find((a) =>
           spec.matches(a.target, deckId),
         );
@@ -1129,12 +1170,8 @@
         for (let i = 0; i < track.keyframes.length - 1; i++) {
           const k0 = track.keyframes[i];
           const k1 = track.keyframes[i + 1];
-          const x0 = beatToX(k0.time.beat, pxPerBeat);
-          const y_0 = valToY(y0, laneH, spec.toNorm(k0.value));
-          const x1 = beatToX(k1.time.beat, pxPerBeat);
-          const y_1 = valToY(y0, laneH, spec.toNorm(k1.value));
 
-          if (distToSegment(x, y, x0, y_0, x1, y_1) < 9) {
+          if (distToCurve(x, y, spec, y0, laneH, k0, k1, pxPerBeat) < 9) {
             const minBeat = k0.time.beat + 0.05;
             const maxBeat = k1.time.beat - 0.05;
             const beat = Math.max(minBeat, Math.min(maxBeat, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
@@ -1158,7 +1195,7 @@
       }
 
       // 3. Create 1st or 2nd point on empty lane when a specific effect is selected
-      if (projectStore.activeManipulation !== 'all') {
+      if (effectSelected) {
         const spec = specs[0];
         const existing = spec
           ? projectStore.snapshot.compiled.automations.find((a) => spec.matches(a.target, deckId))
@@ -1382,7 +1419,10 @@
     }
 
     if (!draggingKf) {
-      let nextCursor: typeof hoverCursor = 'crosshair';
+      // A crosshair means a click draws; with no effect selected a click only selects or seeks.
+      const effectSelected = projectStore.activeManipulation !== 'all';
+      const base: typeof hoverCursor = effectSelected ? 'crosshair' : 'default';
+      let nextCursor: typeof hoverCursor = base;
       const decks = projectStore.snapshot.compiled.decks;
       const specs = visibleSpecs();
       for (let idx = 0; idx < decks.length; idx++) {
@@ -1400,28 +1440,32 @@
               break;
             }
           }
-          if (nextCursor !== 'crosshair') break;
-          for (let i = 0; i < track.keyframes.length - 1; i++) {
+          if (nextCursor !== base) break;
+          for (let i = 0; effectSelected && i < track.keyframes.length - 1; i++) {
             const k0 = track.keyframes[i];
             const k1 = track.keyframes[i + 1];
-            if (
-              distToSegment(
-                x,
-                y,
-                beatToX(k0.time.beat, pxPerBeat),
-                valToY(y0, laneH, spec.toNorm(k0.value)),
-                beatToX(k1.time.beat, pxPerBeat),
-                valToY(y0, laneH, spec.toNorm(k1.value)),
-              ) < 9
-            ) {
+            if (distToCurve(x, y, spec, y0, laneH, k0, k1, pxPerBeat) < 9) {
               nextCursor = 'ns-resize';
               break;
             }
           }
-          if (nextCursor !== 'crosshair') break;
+          if (nextCursor !== base) break;
         }
 
-        if (nextCursor === 'crosshair' && y >= y0 + CLIP_PAD_Y && y <= y0 + laneH - CLIP_PAD_Y) {
+        // A selected effect with fewer than 2 points on this lane draws even over a song.
+        const drawsHere =
+          effectSelected &&
+          !projectStore.loopSelectMode &&
+          specs.length > 0 &&
+          (projectStore.snapshot.compiled.automations.find((a) => specs[0].matches(a.target, decks[idx]))
+            ?.keyframes.length ?? 0) < 2;
+
+        if (
+          nextCursor === base &&
+          !drawsHere &&
+          y >= y0 + CLIP_PAD_Y &&
+          y <= y0 + laneH - CLIP_PAD_Y
+        ) {
           const placements = projectStore.snapshot.compiled.placements.filter(
             (p) => p.deck === decks[idx],
           );

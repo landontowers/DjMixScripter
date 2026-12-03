@@ -547,6 +547,22 @@ fn apply_automations(mix: &CompiledMix, sample: u64, graph: &mut AudioGraph) {
             ParamTarget::MasterTempoBpm => {}
         }
     }
+
+    // The filter type is a setting that holds, but the filter is an effect: it runs only while
+    // a cutoff curve is between its first and last point. Otherwise, once a sweep ended, the
+    // held type would go on filtering at the default cutoff.
+    for (deck, ch) in graph.decks.iter_mut() {
+        if ch.params.filter_mode == FilterMode::Bypass {
+            continue;
+        }
+        let sweeping = mix.automations.iter().any(|a| {
+            matches!(&a.target, ParamTarget::DeckFilter { deck: d, param: FilterParam::CutoffHz } if d == deck)
+                && a.spans_sample(sample)
+        });
+        if !sweeping {
+            ch.params.filter_mode = FilterMode::Bypass;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -582,5 +598,40 @@ mod tests {
             origin: None,
         });
         assert_eq!(total_mix_beats(&mix), 64.0);
+    }
+    /// Points are contained: after an effect's last point the deck is back to no effect, and
+    /// the filter (whose type is a setting) runs only while its cutoff curve is in force.
+    #[test]
+    fn effects_stop_at_their_last_point_and_the_filter_with_its_cutoff() {
+        use mix_types::{AutomationTrack, CurveType, Keyframe, TimelineTime};
+        let mut mix = CompiledMix::default(); // 124 BPM, 48 kHz
+        let sr = mix.sample_rate;
+        let tm = mix.tempo_map.clone();
+        let at = |beat: f64| TimelineTime::from_beat(beat, &tm, sr);
+        let kf = |beat: f64, value: f64| Keyframe { time: at(beat), value, curve: CurveType::Linear, origin: None };
+        let deck = || "A".to_string();
+
+        let mut mode = AutomationTrack::new(ParamTarget::DeckFilterMode { deck: deck() }, 0.0);
+        mode.keyframes = vec![kf(0.0, FilterMode::HighPass as u8 as f64)];
+        let mut cutoff = AutomationTrack::new(
+            ParamTarget::DeckFilter { deck: deck(), param: FilterParam::CutoffHz },
+            1_000.0,
+        );
+        cutoff.keyframes = vec![kf(4.0, 20.0), kf(8.0, 2_000.0)];
+        let mut fader = AutomationTrack::new(ParamTarget::DeckFader { deck: deck() }, 1.0);
+        fader.keyframes = vec![kf(4.0, 1.0), kf(8.0, 0.0)];
+        mix.automations = vec![mode, cutoff, fader];
+
+        let mut graph = AudioGraph::new(sr, 512, &mix.decks, mix.true_peak_ceiling_db).unwrap();
+        let state = |graph: &mut AudioGraph, beat: f64| {
+            apply_automations(&mix, at(beat).sample, graph);
+            let p = &graph.decks["A"].params;
+            // Beat times round to whole samples, so compare the fader to 4 decimals.
+            (p.filter_mode, (p.fader * 1e4).round() / 1e4)
+        };
+        assert_eq!(state(&mut graph, 2.0), (FilterMode::Bypass, 1.0));
+        assert_eq!(state(&mut graph, 6.0), (FilterMode::HighPass, 0.5));
+        assert_eq!(state(&mut graph, 8.0), (FilterMode::HighPass, 0.0));
+        assert_eq!(state(&mut graph, 8.5), (FilterMode::Bypass, 1.0));
     }
 }

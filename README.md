@@ -89,6 +89,9 @@ timeline {
 }
 ```
 
+An effect lasts from its first point to its last; outside them the parameter is back to
+normal. A fade-out that should stay out therefore ends where the song ends.
+
 Tempo, crossfader and bus automation and transition templates belong to the whole mix and go
 outside songs. See [the DSL section](docs/BACKEND_DESIGN.md#5-custom-dsl--bidirectional-sync-mix-dsl)
 for the full syntax.
@@ -96,7 +99,8 @@ for the full syntax.
 ## Desktop app at a glance
 
 - Drag a clip to move it (in time or to another deck); its effects come along.
-- Click a lane to add keyframes; they join the song under them.
+- Pick an effect in the Inspector, then click a lane to add keyframes; they join the song under
+  them. `Esc` (or clicking the effect again) deselects it, so clicks select and move songs.
 - `Shift+Drag` across the lanes clears the effects lying wholly inside the window.
 - Side wheel, `Shift+Wheel` or a trackpad swipe pans from anywhere in the arrangement; the
   wheel zooms over the lanes.

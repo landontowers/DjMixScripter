@@ -85,6 +85,34 @@ pub enum ParamTarget {
     MasterTempoBpm,
 }
 
+impl ParamTarget {
+    /// Whether automation of this target is an effect contained between its first and last
+    /// keyframe: outside them the parameter is at its default, as if the effect were absent.
+    /// These are the parameters the GUI draws as lanes of points. Everything else (filter
+    /// type, FX rates and other sub-settings, gain, crossfader, buses, tempo) is a setting
+    /// that holds its last value.
+    pub fn is_contained_effect(&self) -> bool {
+        match self {
+            ParamTarget::DeckFader { .. }
+            | ParamTarget::DeckEq { .. }
+            | ParamTarget::DeckFilter { .. }
+            | ParamTarget::DeckSend { .. } => true,
+            ParamTarget::DeckInsertFx { fx_id, param, .. } => matches!(
+                (fx_id.as_str(), param.as_str()),
+                ("color_filter" | "pan", "amount")
+                    | ("gate" | "crush" | "drive" | "flanger", "mix")
+                    | ("roll", "active")
+                    | ("echo", "time")
+            ),
+            ParamTarget::DeckGain { .. }
+            | ParamTarget::DeckFilterMode { .. }
+            | ParamTarget::Crossfader
+            | ParamTarget::BusParam { .. }
+            | ParamTarget::MasterTempoBpm => false,
+        }
+    }
+}
+
 /// Musical beatgrid and harmonic metadata for a source audio track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BeatGrid {

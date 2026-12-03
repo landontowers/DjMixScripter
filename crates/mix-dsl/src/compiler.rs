@@ -242,68 +242,46 @@ pub fn compile_script(
         msg: e.to_string(),
     })?;
 
-    // Pass 2: Compile placements, automations, presets, and markers
-    let mut auto_map: HashMap<ParamTarget, AutomationTrack> = HashMap::new();
-    let mut next_placement_id = 1_u64;
-
-    for stmt in timeline_stmts {
-        compile_stmt(
-            stmt,
-            &templates,
-            &presets,
-            &base_ctx,
-            default_pitch_mode,
-            &mut next_placement_id,
-            &mut mix,
-            &mut auto_map,
-        )?;
-    }
-
-    // In AutoCrossfade mode, if no explicit tempo ramps were scripted, automatically crossfade
-    // tempos across overlapping song placements (Song 1 BPM -> Song 2 BPM).
-    if mix.tempo_mode == TempoMode::AutoCrossfade && tempo_ramps.is_empty() && !mix.placements.is_empty() {
-        let mut ordered = mix.placements.clone();
-        ordered.sort_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat));
-        let first_bpm = mix
-            .tracks
-            .get(&ordered[0].track_id)
-            .map(|t| t.beatgrid.bpm)
-            .unwrap_or(initial_bpm);
-
-        let mut auto_ramps = Vec::new();
-        for i in 0..ordered.len().saturating_sub(1) {
-            let p1 = &ordered[i];
-            let p2 = &ordered[i + 1];
-            let p1_end = p1.set_start_beat + p1.duration_beats;
-            let p2_end = p2.set_start_beat + p2.duration_beats;
-            let overlap_start = p2.set_start_beat;
-            let overlap_end = p1_end.min(p2_end);
-            if overlap_end > overlap_start + 0.25 {
-                let bpm1 = mix
-                    .tracks
-                    .get(&p1.track_id)
-                    .map(|t| t.beatgrid.bpm)
-                    .unwrap_or(first_bpm);
-                let bpm2 = mix
-                    .tracks
-                    .get(&p2.track_id)
-                    .map(|t| t.beatgrid.bpm)
-                    .unwrap_or(bpm1);
-                if (bpm1 - bpm2).abs() > 0.01 {
-                    auto_ramps.push((
-                        overlap_start,
-                        overlap_end,
-                        bpm1,
-                        bpm2,
-                        TempoCurveKind::SCurve,
-                    ));
-                }
-            }
+    // Pass 2: Compile placements, automations, presets, and markers. Every keyframe and marker
+    // resolves its beat to a sample against `mix.tempo_map`; the audio follows the sample and
+    // the GUI draws the beat, so the two must come from the tempo map the mix actually plays.
+    let compile_pass = |mix: &mut CompiledMix| -> Result<HashMap<ParamTarget, AutomationTrack>, DslError> {
+        mix.placements.clear();
+        mix.markers.clear();
+        let mut auto_map = HashMap::new();
+        let mut next_placement_id = 1_u64;
+        for stmt in &timeline_stmts {
+            compile_stmt(
+                stmt,
+                &templates,
+                &presets,
+                &base_ctx,
+                default_pitch_mode,
+                &mut next_placement_id,
+                mix,
+                &mut auto_map,
+            )?;
         }
+        Ok(auto_map)
+    };
+    let mut auto_map = compile_pass(&mut mix)?;
 
-        if !auto_ramps.is_empty() {
-            if let Ok(tm) = build_tempo_map(first_bpm, &auto_ramps) {
-                mix.tempo_map = tm;
+    // In AutoCrossfade mode, if no explicit tempo ramps were scripted, the songs set the tempo:
+    // the first song's BPM, crossfading to the next song's across each overlap. That tempo is
+    // only known once the songs are placed, so the timeline is compiled again against it.
+    if mix.tempo_mode == TempoMode::AutoCrossfade && tempo_ramps.is_empty() && !mix.placements.is_empty() {
+        let (first_bpm, auto_ramps) = auto_crossfade_ramps(&mix, initial_bpm);
+        let song_tempo = if auto_ramps.is_empty() {
+            Some(TempoMap::constant(first_bpm))
+        } else {
+            build_tempo_map(first_bpm, &auto_ramps).ok()
+        };
+        if let Some(song_tempo) = song_tempo {
+            if song_tempo != mix.tempo_map {
+                mix.tempo_map = song_tempo;
+                auto_map = compile_pass(&mut mix)?;
+            }
+            if !auto_ramps.is_empty() {
                 let tempo_track = auto_map
                     .entry(ParamTarget::MasterTempoBpm)
                     .or_insert_with(|| AutomationTrack::new(ParamTarget::MasterTempoBpm, first_bpm));
@@ -322,8 +300,6 @@ pub fn compile_script(
                     });
                 }
             }
-        } else {
-            mix.tempo_map = TempoMap::constant(first_bpm);
         }
     }
 
@@ -336,6 +312,39 @@ pub fn compile_script(
     }
 
     Ok(mix)
+}
+
+/// `(start_beat, end_beat, start_bpm, end_bpm, curve)`.
+type TempoRamp = (f64, f64, f64, f64, TempoCurveKind);
+
+/// The tempo the songs set in AutoCrossfade mode: the first song's BPM, then an S-curve ramp
+/// from each song's BPM to the next one's across every overlap where the two differ.
+fn auto_crossfade_ramps(
+    mix: &CompiledMix,
+    initial_bpm: f64,
+) -> (f64, Vec<TempoRamp>) {
+    let mut ordered = mix.placements.clone();
+    ordered.sort_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat));
+    let bpm_of = |id: &str, fallback: f64| mix.tracks.get(id).map(|t| t.beatgrid.bpm).unwrap_or(fallback);
+    let first_bpm = ordered
+        .first()
+        .map(|p| bpm_of(&p.track_id, initial_bpm))
+        .unwrap_or(initial_bpm);
+
+    let mut ramps = Vec::new();
+    for pair in ordered.windows(2) {
+        let (p1, p2) = (&pair[0], &pair[1]);
+        let overlap_start = p2.set_start_beat;
+        let overlap_end = (p1.set_start_beat + p1.duration_beats).min(p2.set_start_beat + p2.duration_beats);
+        if overlap_end > overlap_start + 0.25 {
+            let bpm1 = bpm_of(&p1.track_id, first_bpm);
+            let bpm2 = bpm_of(&p2.track_id, bpm1);
+            if (bpm1 - bpm2).abs() > 0.01 {
+                ramps.push((overlap_start, overlap_end, bpm1, bpm2, TempoCurveKind::SCurve));
+            }
+        }
+    }
+    (first_bpm, ramps)
 }
 
 fn collect_tempo_ramps(
@@ -691,9 +700,12 @@ fn compile_stmt(
                         }
                     };
                     let val = eval_param_value(&target, &prop.value, &ctx.vars)?;
+                    // The track's default is the parameter's own "no effect" value, not the
+                    // preset's: outside its points an effect is absent.
+                    let default = default_param_value(&target, &mix.fx_defaults);
                     let track = auto_map
                         .entry(target.clone())
-                        .or_insert_with(|| AutomationTrack::new(target, val));
+                        .or_insert_with(|| AutomationTrack::new(target, default));
                     track.keyframes.push(Keyframe {
                         time: TimelineTime::from_beat(b, &mix.tempo_map, mix.sample_rate),
                         value: val,
@@ -1272,5 +1284,66 @@ mod tests {
         let manual_mix = compile_script(&parse_script(manual_src).unwrap(), &HashMap::new()).unwrap();
         assert_eq!(manual_mix.tempo_mode, TempoMode::Manual);
         assert!((manual_mix.tempo_map.bpm_at_beat(24.0) - 126.0).abs() < 1e-6);
+    }
+
+    /// The audio follows a keyframe's sample and the GUI draws its beat; when the songs set a
+    /// tempo other than `initial_bpm`, both must come from the songs' tempo, or effects play
+    /// later (or earlier) than drawn, more so the later they are.
+    #[test]
+    fn effects_and_markers_are_timed_on_the_tempo_the_songs_set() {
+        let sr = 44_100;
+        let check = |src: &str| {
+            let mix = compile_script(&parse_script(src).unwrap(), &HashMap::new()).unwrap();
+            assert!(!mix.automations.is_empty());
+            for track in &mix.automations {
+                for kf in &track.keyframes {
+                    let expected = mix.tempo_map.beat_to_sample(kf.time.beat, sr).round() as u64;
+                    assert_eq!(kf.time.sample, expected, "{:?} at beat {}", track.target, kf.time.beat);
+                }
+            }
+            for m in &mix.markers {
+                assert!((m.start_sec - mix.tempo_map.beat_to_seconds(m.start_beat)).abs() < 1e-9);
+            }
+            mix
+        };
+
+        // One tempo throughout: 140 BPM from the songs, not the 128 BPM `initial_bpm`.
+        let steady = check(
+            r#"
+            set { sample_rate = 44100 initial_bpm = 128.0 }
+            track a "a.flac" { bpm = 140.0 }
+            track b "b.flac" { bpm = 140.0 }
+            timeline {
+                play a on deck A at 0b {
+                    duration = 364b
+                    set send.reverb = 0% at 184b
+                    set send.reverb = 100% at 200b
+                }
+                play b on deck B at 200b { duration = 418b }
+                at 300b { set deck[B].eq.low = 0% at +0b }
+            }
+            "#,
+        );
+        assert!((steady.tempo_map.bpm_at_beat(0.0) - 140.0).abs() < 1e-9);
+        let reverb = steady
+            .automations
+            .iter()
+            .find(|t| matches!(&t.target, ParamTarget::DeckSend { bus, .. } if bus == "reverb"))
+            .unwrap();
+        // Beat 200 at 140 BPM is 85.714 s, not the 93.75 s it would be at 128 BPM.
+        assert_eq!(reverb.keyframes[1].time.sample, (200.0 * 60.0 / 140.0 * sr as f64).round() as u64);
+
+        // A tempo crossfade between songs.
+        check(
+            r#"
+            set { sample_rate = 44100 initial_bpm = 100.0 }
+            track a "a.flac" { bpm = 120.0 }
+            track b "b.flac" { bpm = 130.0 }
+            timeline {
+                play a on deck A at bar 1.1 { duration = 64b ramp fader from 100% at 40b to 0% at 60b }
+                play b on deck B at bar 9.1 { duration = 64b set eq.low = 0% at 8b }
+            }
+            "#,
+        );
     }
 }

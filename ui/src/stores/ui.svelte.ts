@@ -35,6 +35,8 @@ class UiStore {
   altHeld = $state(false);
   selectedKeyframe = $state<SelectedKeyframe | null>(null);
   cancelDragToken = $state(0);
+  /** Whether a pointer drag is in progress on the timeline, kept current by the canvas. */
+  canvasDragActive = false;
   /** Width of the waveform lanes in CSS px, kept current by the timeline canvas. */
   lanesWidthPx = 1000;
   private wheelPanner = new WheelPanner();
