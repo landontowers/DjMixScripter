@@ -410,4 +410,60 @@ mod tests {
         let avg = graph.master_block.left.iter().sum::<f64>() / 512.0;
         assert!((avg - 0.4).abs() < 0.05, "expected ~0.4 from Deck A only, got {avg}");
     }
+
+    #[test]
+    fn independent_deck_echo_timing_and_reverb_tails() {
+        let decks = vec!["A".to_string(), "B".to_string()];
+        let mut graph = AudioGraph::new(48_000, 1000, &decks, -1.0).expect("graph");
+        graph.bpm = 120.0; // 24_000 samples per beat
+        graph.crossfader = 0.0;
+
+        // Deck A uses 0.25 beat echo (6_000 samples); Deck B uses 0.5 beat echo (12_000 samples).
+        let deck_a = graph.decks.get_mut("A").unwrap();
+        deck_a.params.crossfader_assign = CrossfaderAssign::Thru;
+        deck_a.params.echo_time_beats = Some(0.25);
+        deck_a.sends.insert("echo".into(), 1.0);
+        deck_a.work_block.left[0] = 0.5;
+        deck_a.work_block.right[0] = 0.5;
+
+        graph.decks.get_mut("B").unwrap().params.echo_time_beats = Some(0.5);
+
+        let mut max_per_block = Vec::new();
+        for blk in 0..15 {
+            if blk > 0 {
+                graph.decks.get_mut("A").unwrap().work_block.clear();
+            }
+            graph.decks.get_mut("B").unwrap().work_block.clear();
+            graph.process_block();
+            let peak = graph
+                .master_block
+                .left
+                .iter()
+                .chain(graph.master_block.right.iter())
+                .fold(0.0_f64, |m, &x| m.max(x.abs()));
+            max_per_block.push(peak);
+        }
+
+        // At 6000 samples (block 6), Deck A's quarter-beat ping-pong echo arrives.
+        assert!(max_per_block[6] > 0.05, "expected Deck A echo in block 6, peaks={max_per_block:?}");
+
+        // Reverb send on Deck B produces a tail after input stops.
+        let mut graph = AudioGraph::new(48_000, 1000, &decks, -1.0).expect("graph");
+        let deck_b = graph.decks.get_mut("B").unwrap();
+        deck_b.params.crossfader_assign = CrossfaderAssign::Thru;
+        deck_b.sends.insert("reverb".into(), 1.0);
+        deck_b.work_block.left.fill(0.4);
+        deck_b.work_block.right.fill(0.4);
+        graph.process_block();
+
+        let mut reverb_tail = 0.0_f64;
+        for _ in 0..4 {
+            graph.decks.get_mut("B").unwrap().work_block.clear();
+            graph.process_block();
+            for &s in &graph.master_block.left {
+                reverb_tail = reverb_tail.max(s.abs());
+            }
+        }
+        assert!(reverb_tail > 0.01, "expected reverb tail after dry signal stopped, got {reverb_tail}");
+    }
 }

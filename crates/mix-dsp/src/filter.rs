@@ -197,4 +197,63 @@ mod tests {
         hpf.process(&mut block);
         assert!((block.left[0] - 0.5).abs() < 1e-9);
     }
+
+    fn peak_sine(sr: u32, freq: f64, mode: FilterMode, cutoff: f64, q: f64) -> f64 {
+        let mut f = DjFilter::new(sr);
+        f.set_params(mode, cutoff, q, 1.0);
+        let mut block = StereoBlock::new(4096);
+        for i in 0..4096 {
+            let s = (2.0 * std::f64::consts::PI * freq * i as f64 / sr as f64).sin();
+            block.left[i] = s;
+            block.right[i] = s;
+        }
+        f.process(&mut block);
+        block.left[2048..].iter().fold(0.0_f64, |m, &x| m.max(x.abs()))
+    }
+
+    #[test]
+    fn dj_filter_bandpass_notch_and_bipolar_color() {
+        let sr = 48_000;
+        let bp_pass = peak_sine(sr, 1000.0, FilterMode::BandPass, 1000.0, 1.5);
+        let bp_low = peak_sine(sr, 80.0, FilterMode::BandPass, 1000.0, 1.5);
+        let bp_high = peak_sine(sr, 10_000.0, FilterMode::BandPass, 1000.0, 1.5);
+        assert!(bp_pass > 0.7, "bandpass should pass 1 kHz, got {bp_pass}");
+        assert!(bp_low < 0.25 && bp_high < 0.25, "bandpass stopbands too loud: low={bp_low}, high={bp_high}");
+
+        let notch_cut = peak_sine(sr, 1000.0, FilterMode::Notch, 1000.0, 2.0);
+        let notch_pass = peak_sine(sr, 100.0, FilterMode::Notch, 1000.0, 2.0);
+        assert!(notch_cut < 0.15, "notch should cut center frequency, got {notch_cut}");
+        assert!(notch_pass > 0.85, "notch should pass far frequency, got {notch_pass}");
+
+        // BipolarColorFilter: deadzone bypass, negative LPF, positive HPF
+        let mut color = BipolarColorFilter::new(sr);
+        let mut blk = StereoBlock::new(4096);
+        blk.left.fill(0.25);
+        blk.right.fill(-0.25);
+        color.set_color(0.0);
+        color.process(&mut blk);
+        assert!((blk.left[0] - 0.25).abs() < 1e-9);
+
+        color.reset();
+        color.set_color(-0.9);
+        for i in 0..4096 {
+            let s = (2.0 * std::f64::consts::PI * 10_000.0 * i as f64 / sr as f64).sin();
+            blk.left[i] = s;
+            blk.right[i] = s;
+        }
+        color.process(&mut blk);
+        let lpf_high = blk.left[2048..].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(lpf_high < 0.1, "negative color should low-pass 10 kHz, got {lpf_high}");
+
+        color.reset();
+        color.set_color(0.9);
+        for i in 0..4096 {
+            let s = (2.0 * std::f64::consts::PI * 50.0 * i as f64 / sr as f64).sin();
+            blk.left[i] = s;
+            blk.right[i] = s;
+        }
+        color.process(&mut blk);
+        let hpf_low = blk.left[2048..].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(hpf_low < 0.1, "positive color should high-pass 50 Hz, got {hpf_low}");
+    }
 }

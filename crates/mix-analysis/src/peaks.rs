@@ -181,4 +181,18 @@ mod tests {
         let last_hi = hi_peaks.buckets.last().unwrap();
         assert!(last_hi.mid_high > 0.8 && last_hi.low < 0.1);
     }
+
+    #[test]
+    fn compute_bands_handles_empty_and_partial_final_bucket() {
+        let empty = WaveformPeaks::compute_bands(&[], &[], 48_000, 128);
+        assert!(empty.buckets.is_empty());
+        assert!(empty.has_bands);
+
+        let l = vec![0.4; 25];
+        let r = vec![0.4; 25];
+        let peaks = WaveformPeaks::compute_bands(&l, &r, 48_000, 10);
+        assert_eq!(peaks.samples_per_bucket, 10);
+        assert_eq!(peaks.buckets.len(), 3);
+        assert!((peaks.buckets[2].rms - 0.4).abs() < 1e-6);
+    }
 }

@@ -889,4 +889,37 @@ timeline {
         let out = delete_statements(inline, &[play.effects[0].id]).unwrap();
         assert_eq!(out, "track one \"one.flac\" {}\ntimeline {\n  play one on deck A at 0b { duration = 8b }\n}\n");
     }
+
+    #[test]
+    fn set_song_props_and_split_errors_behave_cleanly() {
+        let src = with_template(SCRIPT);
+        let mix = compile(&src);
+        let p1 = play_id(&mix, 1);
+
+        let updated = set_song_props(&src, p1, &[("pitch_mode", "key_lock".into()), ("gain_trim", "-2.5dB".into())]).unwrap();
+        assert!(updated.contains("pitch_mode = key_lock"), "{updated}");
+        assert!(updated.contains("gain_trim = -2.5dB"), "{updated}");
+        let after = compile(&updated);
+        assert_eq!(after.placements[0].pitch_mode, mix_types::PitchMode::KeyLock);
+        assert!((after.placements[0].gain_trim_db + 2.5).abs() < 1e-9);
+
+        // Empty parts or foreign effect id in split_song returns Err
+        assert!(split_song(&src, p1, &[]).is_err());
+        assert!(split_song(
+            &src,
+            p1,
+            &[
+                SongPart { start: 0.0, cue_in: 32.0, duration: 32.0, effects: vec![] },
+                SongPart { start: 32.0, cue_in: 64.0, duration: 32.0, effects: vec![999_999] },
+            ]
+        )
+        .is_err());
+
+        // Template-spawned song cannot be edited before unrolling
+        let tpl_src = "track one \"one.flac\" {}\ntemplate put() { play one on deck A at 0b }\ntimeline { apply put() }\n";
+        let tpl_mix = compile(tpl_src);
+        let tpl_id = tpl_mix.placements[0].id;
+        assert!(move_song(tpl_src, &tpl_mix, tpl_id, "C", 0.0).is_err());
+        assert!(song_effect_starts(tpl_src, &tpl_mix, tpl_id).is_err());
+    }
 }

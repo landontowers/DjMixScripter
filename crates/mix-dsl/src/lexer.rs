@@ -238,4 +238,15 @@ mod tests {
         assert!(tokenize("\"unclosed").is_err());
         assert!(tokenize("@").is_err());
     }
+
+    #[test]
+    fn tokenizes_hms_timecodes_operators_and_percent_strings() {
+        let toks = tokenize(r#"set { title = "hi there" } ramp (1 + 2 * 3 - 4 / 2) at 01:02:03.500s"#).unwrap();
+        assert!(toks.iter().any(|t| matches!(&t.kind, TokenKind::StringLit(s) if s == "hi there")));
+        assert!(toks.iter().any(|t| matches!(t.kind, TokenKind::TimecodeSec(sec) if (sec - 3723.5).abs() < 1e-6)));
+        for expected in [TokenKind::LParen, TokenKind::RParen, TokenKind::Plus, TokenKind::Star, TokenKind::Minus, TokenKind::Slash] {
+            assert!(toks.iter().any(|t| t.kind == expected), "missing {expected:?}");
+        }
+        assert!(tokenize("01:02:03:04s").is_err());
+    }
 }

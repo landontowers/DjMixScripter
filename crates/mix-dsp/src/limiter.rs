@@ -138,4 +138,30 @@ mod tests {
             "limiter exceeded ceiling: {max_out} > {ceiling}"
         );
     }
+
+    #[test]
+    fn limiter_passes_quiet_signal_and_releases_after_transient() {
+        let mut limiter = TruePeakLimiter::new(48_000, -1.0);
+        let mut quiet = StereoBlock::new(512);
+        quiet.left.fill(0.1);
+        quiet.right.fill(0.1);
+        limiter.process(&mut quiet);
+        assert!((quiet.left[500] - 0.1).abs() < 1e-6, "quiet signal should pass at unity");
+
+        // Hit with a hot transient then feed a quiet block after release time (~10k samples = 200ms)
+        let mut hot = StereoBlock::new(256);
+        hot.left.fill(2.0);
+        hot.right.fill(2.0);
+        limiter.process(&mut hot);
+
+        let mut recovery = StereoBlock::new(12_000);
+        recovery.left.fill(0.1);
+        recovery.right.fill(0.1);
+        limiter.process(&mut recovery);
+        assert!(
+            (recovery.left[11_999] - 0.1).abs() < 1e-3,
+            "limiter failed to release gain back to unity: got {}",
+            recovery.left[11_999]
+        );
+    }
 }

@@ -15,6 +15,28 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
+fn assert_beatgrid_close(actual: &mix_analysis::AnalyzedTrack, expected: &mix_analysis::AnalyzedTrack) {
+    let a = &actual.asset.beatgrid;
+    let b = &expected.asset.beatgrid;
+    assert!((a.bpm - b.bpm).abs() < 1e-12, "bpm {} != {}", a.bpm, b.bpm);
+    assert!(
+        (a.first_downbeat_sec - b.first_downbeat_sec).abs() < 1e-12,
+        "first_downbeat_sec {} != {}",
+        a.first_downbeat_sec,
+        b.first_downbeat_sec
+    );
+    assert_eq!(a.time_signature, b.time_signature);
+    assert_eq!(a.key, b.key);
+    match (&a.custom_beats_sec, &b.custom_beats_sec) {
+        (Some(xs), Some(ys)) => {
+            assert_eq!(xs.len(), ys.len());
+            assert!(xs.iter().zip(ys.iter()).all(|(x, y)| (x - y).abs() < 1e-12));
+        }
+        (None, None) => {}
+        _ => panic!("custom_beats_sec mismatch: {:?} vs {:?}", a.custom_beats_sec, b.custom_beats_sec),
+    }
+}
+
 #[test]
 fn flac_round_trip_streaming_and_analysis() {
     let dir = temp_dir("m2");
@@ -91,7 +113,7 @@ fn flac_round_trip_streaming_and_analysis() {
         .load_or_analyze("kick2".into(), &flac_path)
         .expect("cache hit");
     assert_eq!(cached.asset.id, "kick2");
-    assert_eq!(cached.asset.beatgrid, analyzed.asset.beatgrid);
+    assert_beatgrid_close(&cached, &analyzed);
 
     // A current-version entry is served as stored; one from an older analyzer is recomputed.
     let cache_file = std::fs::read_dir(dir.join("cache"))
@@ -111,7 +133,7 @@ fn flac_round_trip_streaming_and_analysis() {
     assert_eq!(served.asset.beatgrid.bpm, 999.0);
     tamper(0);
     let recomputed = cache.load_or_analyze("kick".into(), &flac_path).unwrap();
-    assert_eq!(recomputed.asset.beatgrid, analyzed.asset.beatgrid);
+    assert_beatgrid_close(&recomputed, &analyzed);
 
     let cleared = cache.clear().expect("clear cache");
     assert_eq!(cleared, 1);

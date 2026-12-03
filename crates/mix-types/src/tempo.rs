@@ -377,4 +377,54 @@ mod tests {
         assert!((tm.seconds_to_beat(-1.0) + 2.0).abs() < 1e-9);
         assert!((tm.sample_to_beat(96_000.0, 48_000) - 4.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn sample_round_trips_and_monotonic_multi_ramp_chain() {
+        let tm = TempoMap::from_segments(vec![
+            TempoSegment {
+                start_beat: 0.0,
+                end_beat: Some(8.0),
+                start_bpm: 120.0,
+                end_bpm: 120.0,
+                curve: TempoCurveKind::Linear,
+            },
+            TempoSegment {
+                start_beat: 8.0,
+                end_beat: Some(16.0),
+                start_bpm: 120.0,
+                end_bpm: 136.0,
+                curve: TempoCurveKind::Linear,
+            },
+            TempoSegment {
+                start_beat: 16.0,
+                end_beat: Some(24.0),
+                start_bpm: 136.0,
+                end_bpm: 128.0,
+                curve: TempoCurveKind::SCurve,
+            },
+            TempoSegment {
+                start_beat: 24.0,
+                end_beat: None,
+                start_bpm: 128.0,
+                end_bpm: 128.0,
+                curve: TempoCurveKind::Linear,
+            },
+        ])
+        .unwrap();
+
+        let mut prev_sec = -1.0;
+        for step in 0..=120 {
+            let beat = step as f64 * 0.25;
+            let sec = tm.beat_to_seconds(beat);
+            assert!(sec > prev_sec, "non-monotonic time at beat {beat}");
+            prev_sec = sec;
+
+            let sample = tm.beat_to_sample(beat, 48_000);
+            let round_beat = tm.sample_to_beat(sample, 48_000);
+            assert!((beat - round_beat).abs() < 1e-4);
+        }
+        assert!((tm.bpm_at_beat(12.0) - 128.0).abs() < 1e-9);
+        assert!((tm.bpm_at_beat(20.0) - 132.0).abs() < 1e-9);
+        assert!((tm.bpm_at_beat(40.0) - 128.0).abs() < 1e-9);
+    }
 }

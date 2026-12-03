@@ -942,3 +942,63 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running DjMixScripter GUI");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mix_types::{AstOrigin, PitchMode, SyncMode};
+
+    #[test]
+    fn helpers_find_placements_and_filter_song_effects() {
+        let mut mix = CompiledMix::default();
+        mix.placements.push(TrackPlacement {
+            id: 10,
+            track_id: "t1".into(),
+            deck: "A".into(),
+            set_start_beat: 0.0,
+            track_cue_in_beat: 0.0,
+            duration_beats: 32.0,
+            pitch_mode: PitchMode::KeyLock,
+            sync_mode: SyncMode::Beatmatched,
+            gain_trim_db: 0.0,
+            origin: Some(AstOrigin {
+                node_id: 1,
+                byte_start: 0,
+                byte_end: 10,
+                template_call_id: None,
+                stmt_id: 42,
+                song: None,
+            }),
+        });
+        mix.placements.push(TrackPlacement {
+            id: 11,
+            track_id: "t2".into(),
+            deck: "B".into(),
+            set_start_beat: 32.0,
+            track_cue_in_beat: 0.0,
+            duration_beats: 32.0,
+            pitch_mode: PitchMode::KeyLock,
+            sync_mode: SyncMode::Beatmatched,
+            gain_trim_db: 0.0,
+            origin: Some(AstOrigin {
+                node_id: 2,
+                byte_start: 11,
+                byte_end: 20,
+                template_call_id: Some(7),
+                stmt_id: 99,
+                song: None,
+            }),
+        });
+
+        assert_eq!(play_id(&mix, 10).unwrap(), 42);
+        assert!(play_id(&mix, 11).is_err(), "template placement must require unrolling");
+        assert!(find_placement(&mix, 999).is_err());
+
+        let mut starts = HashMap::new();
+        starts.insert(30, 8.0);
+        starts.insert(10, 12.0);
+        starts.insert(20, 16.0);
+        starts.insert(5, 4.0);
+        assert_eq!(effects_starting_in(&starts, 8.0, 16.0), vec![10, 30]);
+    }
+}

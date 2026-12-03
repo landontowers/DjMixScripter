@@ -232,4 +232,31 @@ mod tests {
             .fold(0.0_f64, |m, &x| m.max(x.abs()));
         assert!(peak < 0.01, "50 Hz should be killed, got peak {peak}");
     }
+
+    #[test]
+    fn lr4_isolator_kills_mid_high_and_boosts() {
+        let sr = 48_000;
+        let run = |gains: (f64, f64, f64), freq: f64| -> f64 {
+            let mut eq = IsolatorEq3::new(sr);
+            eq.low_gain.snap(gains.0);
+            eq.mid_gain.snap(gains.1);
+            eq.high_gain.snap(gains.2);
+            eq.set_gains(gains.0, gains.1, gains.2);
+            let mut block = StereoBlock::new(4096);
+            for i in 0..4096 {
+                let s = (2.0 * std::f64::consts::PI * freq * i as f64 / sr as f64).sin();
+                block.left[i] = s;
+                block.right[i] = s;
+            }
+            eq.process(&mut block);
+            block.left[2048..].iter().fold(0.0_f64, |m, &x| m.max(x.abs()))
+        };
+
+        let mid_kill = run((1.0, 0.0, 1.0), 790.0);
+        assert!(mid_kill < 0.05, "mid kill failed: {mid_kill}");
+        let high_kill = run((1.0, 1.0, 0.0), 9000.0);
+        assert!(high_kill < 0.02, "high kill failed: {high_kill}");
+        let boosted = run((2.0, 1.0, 1.0), 60.0);
+        assert!(boosted > 1.85 && boosted < 2.1, "expected ~2x low boost, got {boosted}");
+    }
 }

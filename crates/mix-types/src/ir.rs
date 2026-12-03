@@ -246,3 +246,84 @@ impl Default for CompiledMix {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contained_effects_vs_persistent_settings() {
+        let contained = [
+            ParamTarget::DeckFader { deck: "A".into() },
+            ParamTarget::DeckEq {
+                deck: "A".into(),
+                band: EqBand::Low,
+            },
+            ParamTarget::DeckFilter {
+                deck: "A".into(),
+                param: FilterParam::CutoffHz,
+            },
+            ParamTarget::DeckSend {
+                deck: "A".into(),
+                bus: "reverb".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "gate".into(),
+                param: "mix".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "color_filter".into(),
+                param: "amount".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "roll".into(),
+                param: "active".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "echo".into(),
+                param: "time".into(),
+            },
+        ];
+        for t in &contained {
+            assert!(t.is_contained_effect(), "{t:?} should be a contained effect");
+        }
+
+        let settings = [
+            ParamTarget::DeckGain { deck: "A".into() },
+            ParamTarget::DeckFilterMode { deck: "A".into() },
+            ParamTarget::Crossfader,
+            ParamTarget::MasterTempoBpm,
+            ParamTarget::BusParam {
+                bus: "echo".into(),
+                param: "time".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "gate".into(),
+                param: "rate".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "crush".into(),
+                param: "bits".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "roll".into(),
+                param: "beats".into(),
+            },
+        ];
+        for t in &settings {
+            assert!(!t.is_contained_effect(), "{t:?} should hold its last value");
+        }
+
+        let def = CompiledMix::default();
+        assert_eq!(def.decks, vec!["A", "B"]);
+        assert_eq!(def.fx_buses, vec!["echo", "reverb"]);
+        assert!((def.fx_defaults.echo_beats - 0.75).abs() < 1e-9);
+    }
+}

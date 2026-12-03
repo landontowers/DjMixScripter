@@ -245,5 +245,46 @@ mod tests {
 
         let empty = AutomationTrack::new(ParamTarget::Crossfader, -0.25);
         assert!((empty.evaluate_at_sample(12345) + 0.25).abs() < 1e-9);
+        assert!(!empty.spans_sample(0));
+    }
+
+    #[test]
+    fn duplicate_timestamps_and_shaped_segments() {
+        let tm = TempoMap::constant(120.0); // 24000 samples / beat at 48kHz
+        let mut track = AutomationTrack::new(
+            ParamTarget::DeckSend {
+                deck: "A".into(),
+                bus: "reverb".into(),
+            },
+            0.0,
+        );
+        // Step-like instant jump at beat 2 followed by exponential fade back to 0 at beat 4
+        track.keyframes = vec![
+            Keyframe {
+                time: TimelineTime::from_beat(2.0, &tm, 48_000),
+                value: 0.2,
+                curve: CurveType::Linear,
+                origin: None,
+            },
+            Keyframe {
+                time: TimelineTime::from_beat(2.0, &tm, 48_000),
+                value: 1.0,
+                curve: CurveType::Exponential { tension: 2.0 },
+                origin: None,
+            },
+            Keyframe {
+                time: TimelineTime::from_beat(4.0, &tm, 48_000),
+                value: 0.0,
+                curve: CurveType::Linear,
+                origin: None,
+            },
+        ];
+
+        // First keyframe value applies at exact start sample; after beat 2, second keyframe governs
+        assert!((track.evaluate_at_sample(48_000) - 0.2).abs() < 1e-9);
+        // Midpoint between beat 2 (48k) and beat 4 (96k) is sample 72_000 -> u = 0.5 -> shaped = 0.25 -> 1.0 + (-1.0)*0.25 = 0.75
+        assert!((track.evaluate_at_sample(72_000) - 0.75).abs() < 1e-9);
+        assert!((track.evaluate_at_sample(96_000) - 0.0).abs() < 1e-9);
+        assert!((track.evaluate_at_sample(96_001) - 0.0).abs() < 1e-9);
     }
 }

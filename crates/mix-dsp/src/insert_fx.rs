@@ -386,4 +386,60 @@ mod tests {
         roll.process(&mut b);
         roll.reset();
     }
+
+    #[test]
+    fn tempo_gate_chops_and_mutes_offbeat() {
+        let sr = 48_000;
+        let bpm = 120.0; // 24_000 samples per beat
+        let mut gate = TempoGate::new(sr);
+        gate.set_params(1.0, 1.0, 0.25);
+
+        // Process 1 full beat with constant 1.0 input
+        let mut b = StereoBlock::new(24_000);
+        b.left.fill(1.0);
+        b.right.fill(1.0);
+        gate.process(&mut b, bpm);
+
+        // Inside the open gate window (sample 1500 = phase 0.0625 < 0.25), signal is passed
+        assert!(b.left[1500] > 0.9, "expected gate open inside duty cycle, got {}", b.left[1500]);
+        // Outside the duty cycle (sample 12000 = phase 0.5 > 0.25), signal is gated down
+        assert!(b.left[12_000] < 0.05, "expected gate closed off-beat, got {}", b.left[12_000]);
+    }
+
+    #[test]
+    fn saturator_clips_loud_signal_and_roll_repeats_captured_slice() {
+        let sr = 48_000;
+        let mut sat = Saturator::new(sr);
+        sat.set_params(1.0, 6.0);
+        let mut b = StereoBlock::new(4096);
+        b.left.fill(2.0);
+        b.right.fill(-2.0);
+        sat.process(&mut b);
+        assert!(b.left[4095] < 1.05 && b.left[4095] > 0.85, "unexpected saturated level {}", b.left[4095]);
+        assert!(b.right[4095] > -1.05 && b.right[4095] < -0.85);
+
+        // BeatRepeatRoll: at 120 BPM, 0.25 beats = 6000 samples.
+        // Capture a recognizable peak in the first 6000 samples, then silence input and verify repeat.
+        let mut roll = BeatRepeatRoll::new(sr);
+        roll.set_params(true, 0.25, 120.0);
+        let mut capture = StereoBlock::new(6000);
+        capture.left[100] = 0.85;
+        capture.right[100] = -0.85;
+        roll.process(&mut capture);
+
+        let mut second_slice = StereoBlock::new(6000);
+        roll.process(&mut second_slice);
+        let peak_l = second_slice.left.iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(peak_l > 0.7, "expected captured slice impulse to repeat, got {peak_l}");
+
+        // Resizing slice length while active and disabling cleanly
+        roll.set_params(true, 0.5, 120.0);
+        roll.process(&mut second_slice);
+        roll.set_params(false, 0.5, 120.0);
+        let mut dry = StereoBlock::new(1024);
+        dry.left.fill(0.33);
+        dry.right.fill(0.33);
+        roll.process(&mut dry);
+        assert!((dry.left[900] - 0.33).abs() < 0.05);
+    }
 }

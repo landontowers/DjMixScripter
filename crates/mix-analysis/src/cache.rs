@@ -78,3 +78,27 @@ fn fingerprint_file(path: &Path) -> Result<String, MixError> {
 
     Ok(hasher.finalize().to_hex().to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_clear_removes_only_json_files_and_counts_them() {
+        let dir = std::env::temp_dir().join(format!("djms_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = AnalysisCache::new(dir.clone()).expect("cache dir");
+        assert_eq!(cache.clear().unwrap(), 0);
+
+        std::fs::write(dir.join("a.json"), b"{}").unwrap();
+        std::fs::write(dir.join("b.json"), b"{}").unwrap();
+        std::fs::write(dir.join("keep.txt"), b"stay").unwrap();
+
+        assert_eq!(cache.clear().unwrap(), 2);
+        assert!(!dir.join("a.json").exists());
+        assert!(dir.join("keep.txt").exists());
+        assert_eq!(cache.clear().unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

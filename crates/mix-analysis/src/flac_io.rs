@@ -282,4 +282,42 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn streaming_flac_reader_skips_and_reads_exact_frames() {
+        let dir = std::env::temp_dir().join(format!("djms_flac_stream_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tone.flac");
+
+        let sr = 48_000;
+        let n = 4096;
+        let l: Vec<f64> = (0..n).map(|i| 0.5 * (i as f64 / n as f64)).collect();
+        let r: Vec<f64> = (0..n).map(|i| -0.5 * (i as f64 / n as f64)).collect();
+        encode_flac_24bit(&path, sr, &l, &r).expect("encode temp flac");
+
+        let mut reader = StreamingFlacReader::open(&path).expect("open stream");
+        assert_eq!(reader.info().sample_rate, sr);
+        assert_eq!(reader.info().total_samples, Some(n as u64));
+
+        reader.skip_frames(1000).expect("skip");
+        let mut out_l = vec![0.0; 500];
+        let mut out_r = vec![0.0; 500];
+        let got = reader.read_frames(&mut out_l, &mut out_r).expect("read");
+        assert_eq!(got, 500);
+        for i in 0..500 {
+            assert!((out_l[i] - l[1000 + i]).abs() < 1e-5, "left mismatch at {i}");
+            assert!((out_r[i] - r[1000 + i]).abs() < 1e-5, "right mismatch at {i}");
+        }
+
+        // Read to EOF and verify zero-padding of trailing remainder
+        reader.skip_frames((n - 1500 - 10) as u64).expect("skip near eof");
+        let mut tail_l = vec![99.0; 32];
+        let mut tail_r = vec![99.0; 32];
+        let got_tail = reader.read_frames(&mut tail_l, &mut tail_r).expect("read eof");
+        assert_eq!(got_tail, 10);
+        assert!(tail_l[10..].iter().all(|&x| x == 0.0));
+        assert!(tail_r[10..].iter().all(|&x| x == 0.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

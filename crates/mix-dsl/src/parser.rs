@@ -713,4 +713,29 @@ mod tests {
         let bare = parse_script("timeline { ramp bad_target from 0% at 0b to 100% at 4b }").unwrap();
         assert!(crate::compile_script(&bare, &Default::default()).is_err());
     }
+
+    #[test]
+    fn parses_expressions_curves_and_markers() {
+        let src = r#"
+            track a "a.flac" { bpm = 120.0 }
+            timeline {
+                play a on deck A at bar 1.1 { duration = 32b }
+                at (1 + 3 * 4b) {
+                    ramp crossfader from -100% at +0b to 100% at +8b curve exp
+                    ramp deck[A].eq.low from 100% at +0b to 0% at +4b curve log
+                    ramp deck[A].eq.mid from 100% at +0b to 0% at +4b curve step
+                }
+            }
+        "#;
+        let ast = parse_script(src).unwrap();
+        let mix = crate::compile_script(&ast, &Default::default()).unwrap();
+        assert_eq!(mix.markers.len(), 1);
+        assert_eq!(mix.markers[0].title, "a");
+        let xf = mix
+            .automations
+            .iter()
+            .find(|a| a.target == mix_types::ParamTarget::Crossfader)
+            .unwrap();
+        assert!((xf.keyframes[0].time.beat - 13.0).abs() < 1e-9);
+    }
 }

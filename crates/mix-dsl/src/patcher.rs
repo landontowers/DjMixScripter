@@ -461,4 +461,52 @@ timeline {
         )
         .is_err());
     }
+
+    #[test]
+    fn deletes_single_keyframe_statement_and_updates_song_keyframe() {
+        let src = r#"
+track t1 "a.flac" { bpm = 120.0 }
+timeline {
+  play t1 on deck A at 0b {
+    duration = 32b
+    set eq.low = 0% at 8b
+    ramp fader from 100% at 16b to 0% at 24b curve linear
+  }
+}
+"#;
+        let mix = compile_script(&parse_script(src).unwrap(), &HashMap::new()).unwrap();
+        let low = mix
+            .automations
+            .iter()
+            .find(|a| matches!(&a.target, ParamTarget::DeckEq { band: mix_types::EqBand::Low, .. }))
+            .unwrap();
+        let updated = apply_patch(
+            src,
+            &AstPatch::UpdateKeyframe {
+                origin: low.keyframes[0].origin.clone().unwrap(),
+                replacement: "25% at 10b".into(),
+            },
+        )
+        .unwrap();
+        assert!(updated.contains("set eq.low = 25% at 10b"));
+
+        let deleted = apply_patch(
+            &updated,
+            &AstPatch::DeleteKeyframe {
+                origin: compile_script(&parse_script(&updated).unwrap(), &HashMap::new())
+                    .unwrap()
+                    .automations
+                    .iter()
+                    .find(|a| matches!(&a.target, ParamTarget::DeckEq { band: mix_types::EqBand::Low, .. }))
+                    .unwrap()
+                    .keyframes[0]
+                    .origin
+                    .clone()
+                    .unwrap(),
+            },
+        )
+        .unwrap();
+        assert!(!deleted.contains("eq.low"));
+        assert!(deleted.contains("ramp fader"));
+    }
 }

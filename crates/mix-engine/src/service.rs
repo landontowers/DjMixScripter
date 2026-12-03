@@ -353,4 +353,42 @@ mod path_tests {
         }
         assert_eq!(resolved, target);
     }
+
+    #[test]
+    fn commit_script_text_preserves_file_on_error_and_rebins_peaks() {
+        let dir = std::env::temp_dir().join(format!("djms_service_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let flac_path = dir.join("t.flac");
+        let n = 4096;
+        let tone: Vec<f64> = (0..n).map(|i| 0.3 * (i as f64 / n as f64).sin()).collect();
+        mix_analysis::encode_flac_24bit(&flac_path, 48_000, &tone, &tone).unwrap();
+
+        let script_path = dir.join("mix.mix");
+        let valid = "track t \"t.flac\" { bpm = 120.0 }\ntimeline { play t on deck A at 0b { duration = 8b } }\n";
+        std::fs::write(&script_path, valid).unwrap();
+
+        let mut svc = EngineService::new(dir.join("cache")).unwrap();
+        let snap = svc.load_script(&script_path).unwrap();
+        assert_eq!(snap.compiled.placements.len(), 1);
+
+        // Waveform peaks exist for analyzed track and re-bin cleanly to target bucket count
+        let buckets = svc.get_waveform_peaks("t", 0, n as u64, 16).unwrap();
+        assert_eq!(buckets.len(), 16);
+        assert!(svc.get_waveform_peaks("missing", 0, 100, 8).is_err());
+
+        // Invalid commit returns Err and does NOT clobber script on disk or memory snapshot
+        assert!(svc.commit_script_text("invalid { @@@ }").is_err());
+        assert_eq!(std::fs::read_to_string(&script_path).unwrap(), valid);
+        assert_eq!(svc.snapshot().unwrap().script_text, valid);
+
+        // Valid commit updates both disk and snapshot
+        let valid2 = "track t \"t.flac\" { bpm = 124.0 }\ntimeline { play t on deck A at 4b { duration = 8b } }\n";
+        let snap2 = svc.commit_script_text(valid2).unwrap();
+        assert_eq!(snap2.compiled.placements[0].set_start_beat, 4.0);
+        assert_eq!(std::fs::read_to_string(&script_path).unwrap(), valid2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

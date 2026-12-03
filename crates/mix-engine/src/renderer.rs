@@ -634,4 +634,149 @@ mod tests {
         assert_eq!(state(&mut graph, 8.0), (FilterMode::HighPass, 0.0));
         assert_eq!(state(&mut graph, 8.5), (FilterMode::Bypass, 1.0));
     }
+
+    #[test]
+    fn solo_mute_click_track_and_live_mix_hot_reload() {
+        let sr = 48_000;
+        let len = sr as usize * 4;
+        let sine: Vec<f64> = (0..len)
+            .map(|i| 0.4 * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / sr as f64).sin())
+            .collect();
+        let flac = Arc::new(DecodedFlac {
+            info: mix_analysis::FlacInfo {
+                sample_rate: sr,
+                channels: 2,
+                bits_per_sample: 24,
+                total_samples: Some(len as u64),
+            },
+            left: sine.clone(),
+            right: sine,
+        });
+        let mut decoded = HashMap::new();
+        decoded.insert("t1".to_string(), flac);
+
+        let mut mix = CompiledMix::default();
+        mix.tempo_map = mix_types::TempoMap::constant(120.0);
+        mix.tracks.insert(
+            "t1".into(),
+            mix_types::TrackAsset {
+                id: "t1".into(),
+                path: std::path::PathBuf::from("mem.flac"),
+                duration_samples: len as u64,
+                sample_rate: sr,
+                integrated_lufs: -14.0,
+                beatgrid: mix_types::BeatGrid {
+                    bpm: 120.0,
+                    first_downbeat_sec: 0.0,
+                    time_signature: (4, 4),
+                    key: None,
+                    custom_beats_sec: None,
+                },
+            },
+        );
+        mix.placements.push(TrackPlacement {
+            id: 1,
+            track_id: "t1".into(),
+            deck: "A".into(),
+            set_start_beat: 0.0,
+            track_cue_in_beat: 0.0,
+            duration_beats: 4.0,
+            pitch_mode: PitchMode::VinylWarp,
+            sync_mode: SyncMode::Beatmatched,
+            gain_trim_db: 0.0,
+            origin: None,
+        });
+
+        let peak_of = |eng: &mut MixPlaybackEngine, blocks: usize| -> f64 {
+            let mut peak = 0.0_f64;
+            for _ in 0..blocks {
+                if let Some((l, _r, n)) = eng.next_block().unwrap() {
+                    for &s in &l[..n] {
+                        peak = peak.max(s.abs());
+                    }
+                }
+            }
+            peak
+        };
+
+        // 1) Normal unmuted deck A produces audio; muted_decks=["A"] and solo_deck="B" silence it.
+        let mut normal = MixPlaybackEngine::new(
+            mix.clone(),
+            decoded.clone(),
+            0.0,
+            Some(0.5),
+            RenderOptions::default(),
+        )
+        .unwrap();
+        assert!(peak_of(&mut normal, 10) > 0.05, "deck A should produce signal");
+
+        let mut muted = MixPlaybackEngine::new(
+            mix.clone(),
+            decoded.clone(),
+            0.0,
+            Some(0.5),
+            RenderOptions {
+                muted_decks: vec!["A".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(peak_of(&mut muted, 10) < 1e-6, "muted deck A should be silent");
+
+        let mut solo_b = MixPlaybackEngine::new(
+            mix.clone(),
+            decoded.clone(),
+            0.0,
+            Some(0.5),
+            RenderOptions {
+                solo_deck: Some("B".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(peak_of(&mut solo_b, 10) < 1e-6, "soloing deck B should mute deck A");
+
+        // 2) Click track on empty mix still emits periodic metronome pulses.
+        let mut click_mix = CompiledMix::default();
+        click_mix.tempo_map = mix_types::TempoMap::constant(120.0);
+        let mut click_eng = MixPlaybackEngine::new(
+            click_mix,
+            HashMap::new(),
+            0.0,
+            Some(0.6),
+            RenderOptions {
+                click_track: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(peak_of(&mut click_eng, 20) > 0.01, "click track should be audible");
+
+        // 3) Live mix hot-reload picks up updated automation mid-playback.
+        let mut muted_mix = mix.clone();
+        muted_mix.automations.push(mix_types::AutomationTrack {
+            target: ParamTarget::DeckFader { deck: "A".into() },
+            default_value: 0.0,
+            keyframes: vec![],
+        });
+        let shared = Arc::new(std::sync::RwLock::new((0_u64, mix.clone())));
+        let mut live_eng = MixPlaybackEngine::new(
+            mix,
+            decoded,
+            0.0,
+            Some(1.0),
+            RenderOptions::default(),
+        )
+        .unwrap()
+        .with_live_mix(0, Arc::clone(&shared));
+        assert!(peak_of(&mut live_eng, 10) > 0.05);
+        {
+            let mut g = shared.write().unwrap();
+            g.0 = 1;
+            g.1 = muted_mix;
+        }
+        // Let smoother settle after live reload.
+        let _ = peak_of(&mut live_eng, 15);
+        assert!(peak_of(&mut live_eng, 10) < 0.01, "live mix reload should mute deck A fader");
+    }
 }

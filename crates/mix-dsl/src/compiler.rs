@@ -1346,4 +1346,55 @@ mod tests {
             "#,
         );
     }
+
+    #[test]
+    fn compiles_all_insert_fx_and_bus_params_and_rejects_invalid_scripts() {
+        let src = r#"
+            set { sample_rate = 48000 initial_bpm = 120.0 }
+            track a "a.flac" { bpm = 120.0 }
+            timeline {
+                play a on deck A at 0b {
+                    duration = 32b
+                    set color_filter = -0.5 at 2b
+                    set pan = 0.25 at 2b
+                    set gate.mix = 100% at 4b
+                    set gate.rate = 0.25b at 4b
+                    set gate.duty = 50% at 4b
+                    set crush.mix = 80% at 6b
+                    set crush.bits = 6 at 6b
+                    set crush.downsample = 4 at 6b
+                    set drive.mix = 50% at 8b
+                    set drive.amount = 4 at 8b
+                    set flanger.mix = 60% at 10b
+                    set flanger.rate = 0.5Hz at 10b
+                    set flanger.feedback = 40% at 10b
+                    set roll.active = 1 at 12b
+                    set roll.beats = 0.25b at 12b
+                    set echo.feedback = 55% at 14b
+                    set echo.damping = 30% at 14b
+                }
+                at 16b {
+                    set bus[reverb].size = 80% at +0b
+                    set bus[reverb].damping = 40% at +0b
+                    set bus[echo].feedback = 60% at +0b
+                }
+            }
+        "#;
+        let mix = compile_script(&parse_script(src).unwrap(), &HashMap::new()).unwrap();
+        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "flanger" && param == "rate")));
+        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::BusParam { bus, param } if bus == "reverb" && param == "size")));
+
+        for bad in [
+            "timeline { play missing on deck A at 0b { duration = 8b } }",
+            "track a \"a.flac\" { bpm = 120.0 } timeline { set deck[A].fader = (1 / 0) at 0b }",
+            "track a \"a.flac\" { bpm = 120.0 } timeline { play a on deck A at 0b { set unknown_fx = 1 at 0b } }",
+            "track a \"a.flac\" { bpm = 120.0 } timeline { play a on deck A at 0b { use preset nope } }",
+            "track a \"a.flac\" { bpm = 120.0 } timeline { play a on deck A at 0b { set tempo = 125 at 0b } }",
+            "track a \"a.flac\" { bpm = 120.0 } timeline { play a on deck A at 0b { set fader = 50% at 0:02.0s } }",
+            "track a \"a.flac\" { bpm = 120.0 } timeline { play a on deck A at 0b { set deck[A].fader = 50% at 1b } }",
+        ] {
+            let ast = parse_script(bad).expect(bad);
+            assert!(compile_script(&ast, &HashMap::new()).is_err(), "expected compile error for: {bad}");
+        }
+    }
 }
