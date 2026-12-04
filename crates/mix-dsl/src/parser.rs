@@ -311,11 +311,37 @@ impl Parser {
                     let curve = if self.peek_is_keyword("curve") {
                         self.bump();
                         let (c_name, c_span) = self.expect_ident()?;
-                        end = c_span.end;
+                        let mut c_end = c_span.end;
+                        let node = if matches!(self.peek().kind, TokenKind::LParen) {
+                            self.bump();
+                            let tok = self.bump();
+                            let tension = match tok.kind {
+                                TokenKind::Number(n) => n,
+                                _ => {
+                                    return Err(DslError::Parse {
+                                        start: tok.span.start,
+                                        end: tok.span.end,
+                                        msg: format!(
+                                            "expected numeric curve tension after '(', got {:?}",
+                                            tok.kind
+                                        ),
+                                    });
+                                }
+                            };
+                            let rp_span = self.expect_kind(&TokenKind::RParen)?;
+                            c_end = rp_span.end;
+                            format!("{c_name}({tension})")
+                        } else {
+                            c_name
+                        };
+                        end = c_end;
                         Some(Spanned {
                             id: self.alloc_id(),
-                            span: c_span,
-                            node: c_name,
+                            span: Span {
+                                start: c_span.start,
+                                end: c_end,
+                            },
+                            node,
                         })
                     } else {
                         None

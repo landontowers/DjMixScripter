@@ -2,11 +2,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::MixError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub enum TempoCurveKind {
     #[default]
     Linear,
     SCurve,
+    SCurveWeighted(f64),
 }
 
 /// A single tempo segment over beat range `[start_beat, end_beat)`.
@@ -122,6 +123,27 @@ impl TempoMap {
                             prev_bpm = bpm;
                         }
                     }
+                    TempoCurveKind::SCurveWeighted(tension) => {
+                        let steps = ((span * SCURVE_SUBDIVISIONS_PER_BEAT as f64).ceil() as usize)
+                            .max(16);
+                        let db = span / steps as f64;
+                        let mut prev_bpm = seg.start_bpm;
+                        let curve = crate::automation::CurveType::SCurveWeighted { tension };
+                        for step in 1..=steps {
+                            let u = step as f64 / steps as f64;
+                            let s = curve.shape(u);
+                            let bpm = seg.start_bpm + (seg.end_bpm - seg.start_bpm) * s;
+                            cursor_time += integrate_linear(prev_bpm, bpm, db);
+                            if step < steps {
+                                lut.push(SamplePoint {
+                                    beat: seg.start_beat + step as f64 * db,
+                                    time_sec: cursor_time,
+                                    bpm,
+                                });
+                            }
+                            prev_bpm = bpm;
+                        }
+                    }
                 }
                 lut.push(SamplePoint {
                     beat: end_beat,
@@ -152,6 +174,10 @@ impl TempoMap {
                         TempoCurveKind::Linear => seg.start_bpm + (seg.end_bpm - seg.start_bpm) * u,
                         TempoCurveKind::SCurve => {
                             let s = 0.5 - 0.5 * (std::f64::consts::PI * u).cos();
+                            seg.start_bpm + (seg.end_bpm - seg.start_bpm) * s
+                        }
+                        TempoCurveKind::SCurveWeighted(tension) => {
+                            let s = crate::automation::CurveType::SCurveWeighted { tension }.shape(u);
                             seg.start_bpm + (seg.end_bpm - seg.start_bpm) * s
                         }
                     };

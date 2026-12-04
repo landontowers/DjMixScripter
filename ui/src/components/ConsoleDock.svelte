@@ -13,14 +13,23 @@
     type EffectSelection,
   } from '../lib/effectRange';
   import { DEFAULT_SONG_COLOR, buildSongColorMap } from '../lib/songColors';
-  import type { LibraryEntry } from '../ipc/types';
+  import { formatDeckClipLabel } from '../lib/trackLabel';
+  import type { LibraryEntry, StemKind } from '../ipc/types';
   import { projectStore, type ManipulationKind } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
+
+  const STEM_META: { kind: StemKind; label: string; color: string }[] = [
+    { kind: 'vocals', label: 'Vocals', color: '#ec4899' },
+    { kind: 'drums', label: 'Drums', color: '#f59e0b' },
+    { kind: 'bass', label: 'Bass', color: '#8b5cf6' },
+    { kind: 'other', label: 'Other', color: '#14b8a6' },
+  ];
 
   let manualBpmInput = $state(128.0);
   let fxDraft = $state<Record<string, number>>({});
   let libraryQuery = $state('');
   let librarySort = $state<'title' | 'bpm' | 'key'>('title');
+  let expandedStemPaths = $state<Record<string, boolean>>({});
 
   const decksList = $derived(projectStore.snapshot?.compiled.decks ?? ['A', 'B']);
   const effectiveTargetDeck = $derived(
@@ -80,6 +89,26 @@
     await projectStore.addSongToDeck(entry.path, deck, beat);
   }
 
+  async function handleAddStemTrack(entry: LibraryEntry, stemPath: string, deck = effectiveTargetDeck) {
+    if (!projectStore.snapshot) return;
+    const deckHasSongs = projectStore.snapshot.compiled.placements.some((p) => p.deck === deck);
+    const beat = deckHasSongs && projectStore.cursorBeat > 0 ? projectStore.cursorBeat : null;
+    await projectStore.addSongToDeck(
+      stemPath,
+      deck,
+      beat,
+      entry.bpm ?? null,
+      entry.first_downbeat_sec ?? null,
+    );
+  }
+
+  function toggleExpandedStems(path: string) {
+    expandedStemPaths = {
+      ...expandedStemPaths,
+      [path]: !expandedStemPaths[path],
+    };
+  }
+
   function fxValue(ctl: FxControl): number {
     const draft = fxDraft[ctl.key];
     if (draft !== undefined) return draft;
@@ -104,6 +133,10 @@
     if (!snap || !p) return null;
     return snap.compiled.tracks[p.track_id] ?? null;
   });
+
+  const selectedStemEntry = $derived(
+    selectedAsset ? projectStore.libraryEntryForPath(selectedAsset.path) : null,
+  );
 
   const canSplitSelected = $derived.by(() => {
     const p = selectedPlacement;
@@ -134,6 +167,21 @@
   const playBpm = $derived(isManualTempo ? masterBpm : selectedTargetBpm);
   const fileBpm = $derived(selectedAsset?.beatgrid.bpm ?? masterBpm);
   const stretchPct = $derived(fileBpm > 0 ? ((playBpm - fileBpm) / fileBpm) * 100 : 0);
+  const selectedClipLabel = $derived(
+    selectedPlacement
+      ? formatDeckClipLabel({
+          trackId: selectedPlacement.track_id,
+          asset: selectedAsset,
+          mixBpm: playBpm,
+          libraryTracks: projectStore.library?.tracks,
+        })
+      : null,
+  );
+  const selectedDisplayName = $derived(
+    selectedPlacement
+      ? (selectedClipLabel?.displayName ?? selectedPlacement.track_id)
+      : '',
+  );
 
   function keyframeCountForSpec(spec: ManipSpec): number {
     const snap = projectStore.snapshot;
@@ -226,13 +274,14 @@
   async function clearSelectedSongEffect() {
     const p = selectedPlacement;
     if (!p) return;
+    const label = selectedDisplayName || p.track_id;
     if (activeSpec) {
       const sel = activeSpecEffectSel;
       if (!sel) return;
       uiStore.selectedKeyframe = null;
       await projectStore.clearEffects(
         sel.ids,
-        `Cleared ${activeSpec.shortLabel} on ${p.track_id} (Deck ${p.deck})`,
+        `Cleared ${activeSpec.shortLabel} on ${label} (Deck ${p.deck})`,
       );
       return;
     }
@@ -241,7 +290,7 @@
     uiStore.selectedKeyframe = null;
     await projectStore.clearEffects(
       entry.selection.ids,
-      `Cleared ${entry.spec.shortLabel} on ${p.track_id} (Deck ${p.deck})`,
+      `Cleared ${entry.spec.shortLabel} on ${label} (Deck ${p.deck})`,
     );
   }
 
@@ -249,10 +298,11 @@
     const p = selectedPlacement;
     const sel = songAllEffectsSel;
     if (!p || !sel) return;
+    const label = selectedDisplayName || p.track_id;
     uiStore.selectedKeyframe = null;
     await projectStore.clearEffects(
       sel.ids,
-      `Cleared all ${sel.effects} effect${sel.effects === 1 ? '' : 's'} on ${p.track_id} (Deck ${p.deck})`,
+      `Cleared all ${sel.effects} effect${sel.effects === 1 ? '' : 's'} on ${label} (Deck ${p.deck})`,
     );
   }
 
@@ -321,7 +371,7 @@
 
 <aside
   id="console-dock"
-  class="dock scroller"
+  class="dock"
   class:collapsed={uiStore.dockCollapsed}
   class:resizing={uiStore.dockResizing}
   style:width={uiStore.dockCollapsed ? undefined : `${uiStore.dockWidth}px`}
@@ -413,7 +463,7 @@
     </div>
   {:else if uiStore.dockTab === 'library'}
     <div class="dock-body library-body">
-      <section class="section">
+      <section class="section lib-top-panel">
         <div class="sec-title">
           <span>Track Library</span>
           <span class="badge tabular">
@@ -461,6 +511,24 @@
           </div>
         {/if}
 
+        {#if (projectStore.library.stem_queued ?? 0) > 0}
+          {@const activeStem = projectStore.library.tracks.find((t) => t.stem_status === 'Splitting')}
+          {@const stemPct = Math.round(((activeStem?.stem_progress ?? 0.05) * 100))}
+          <div class="lib-progress">
+            <div class="lib-progress-head tabular">
+              <span>
+                {activeStem
+                  ? `${activeStem.title}: ${activeStem.stem_stage ?? 'Splitting stems…'}`
+                  : 'Queued for stem splitting'}
+              </span>
+              <span>{projectStore.library.stem_queued} left</span>
+            </div>
+            <div class="lib-progress-bar">
+              <div class="lib-progress-fill stem-fill" style:width={`${stemPct}%`}></div>
+            </div>
+          </div>
+        {/if}
+
         <div class="row">
           <span class="lbl">Target Deck</span>
           <div class="seg-group" role="group" aria-label="Target deck when adding from library">
@@ -500,7 +568,7 @@
         </div>
       </section>
 
-      <section class="section no-border lib-list-wrap">
+      <section class="section no-border lib-list-wrap scroller">
         {#if filteredLibraryTracks.length === 0}
           <div class="empty-card lib-empty">
             {#if projectStore.library.total === 0}
@@ -567,7 +635,84 @@
                         Failed
                       </span>
                     {/if}
+                    {#if entry.stem_status === 'Ready'}
+                      <button
+                        type="button"
+                        class="badge stem-ready-btn"
+                        aria-expanded={!!expandedStemPaths[entry.path]}
+                        title="Show isolated stem files to drag or add onto decks"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          toggleExpandedStems(entry.path);
+                        }}
+                      >
+                        Stems {expandedStemPaths[entry.path] ? '▾' : '▸'}
+                      </button>
+                    {:else if entry.stem_status === 'Splitting' || entry.stem_status === 'Queued'}
+                      <span class="badge status-busy" title={entry.stem_stage ?? ''}>
+                        {entry.stem_progress !== null && entry.stem_progress !== undefined
+                          ? `Stems ${Math.round(entry.stem_progress * 100)}%`
+                          : 'Stems…'}
+                      </span>
+                    {:else if entry.status === 'Ready'}
+                      <button
+                        type="button"
+                        class="badge stem-split-btn"
+                        title={entry.stem_error
+                          ? `Retry stem split (${entry.stem_error})`
+                          : 'Separate into Vocals, Drums, Bass, and Other stems'}
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          void projectStore.splitTrackStems(entry.path);
+                        }}
+                      >
+                        {entry.stem_status === 'Failed' ? 'Retry Stems' : 'Split Stems'}
+                      </button>
+                    {/if}
                   </div>
+                  {#if entry.stem_status === 'Ready' && expandedStemPaths[entry.path] && entry.stem_files}
+                    <div class="lib-stems-drawer" role="list">
+                      {#each STEM_META as sm}
+                        {@const sp = entry.stem_files?.[sm.kind]}
+                        {#if sp}
+                          <div
+                            class="lib-stem-chip"
+                            role="listitem"
+                            draggable={true}
+                            ondragstart={(e) => {
+                              e.stopPropagation();
+                              if (e.dataTransfer) {
+                                e.dataTransfer.setData('application/x-djmix-track-path', sp);
+                                e.dataTransfer.setData(
+                                  'application/x-djmix-stem-parent',
+                                  JSON.stringify({
+                                    bpm: entry.bpm,
+                                    first_downbeat_sec: entry.first_downbeat_sec,
+                                  }),
+                                );
+                                e.dataTransfer.effectAllowed = 'copy';
+                              }
+                            }}
+                            title={`Drag ${sm.label} stem onto Timeline or click +${effectiveTargetDeck}`}
+                          >
+                            <span class="dot" style:background={sm.color}></span>
+                            <span class="stem-chip-lbl">{sm.label}</span>
+                            <button
+                              type="button"
+                              class="stem-chip-add tabular"
+                              disabled={!projectStore.snapshot}
+                              onclick={(e) => {
+                                e.stopPropagation();
+                                void handleAddStemTrack(entry, sp);
+                              }}
+                            >
+                              +{effectiveTargetDeck}
+                            </button>
+                          </div>
+                        {/if}
+                      {/each}
+                    </div>
+                  {/if}
                 </div>
                 <button
                   type="button"
@@ -587,7 +732,7 @@
       </section>
     </div>
   {:else}
-    <div class="dock-body">
+    <div class="dock-body scroller">
       <!-- 1. Fixed-Slot Selected Clip & Loop Region Card (never jumps!) -->
       <section class="section">
         <div class="sec-title">
@@ -651,20 +796,31 @@
         {:else if selectedPlacement && selectedAsset}
           <div class="clip-card">
             <div class="clip-top">
-              <span class="clip-name tabular" title={selectedAsset.path}>
+              <span
+                class="clip-name tabular"
+                title={selectedClipLabel
+                  ? `${selectedClipLabel.fullText}\n${selectedAsset.path}`
+                  : selectedAsset.path}
+              >
                 {#if selectedSongColor}
                   <span class="clip-swatch" style:background={selectedSongColor.hex}></span>
                 {/if}
-                <span class="clip-title-text">{selectedPlacement.track_id}</span>
+                <span class="clip-title-text">{selectedDisplayName}</span>
               </span>
-              <button
-                type="button"
-                class="del-btn"
-                title="Remove selected clip from timeline (Delete)"
-                onclick={() => projectStore.removePlacement(selectedPlacement.id)}
-              >
-                Del
-              </button>
+              <span class="clip-meta-badges tabular">
+                <span class="badge" title="Current deck playback tempo">{playBpm.toFixed(1)} BPM</span>
+                {#if selectedClipLabel?.keyLabel}
+                  <span class="badge key" title="Detected musical key">{selectedClipLabel.keyLabel}</span>
+                {/if}
+                <button
+                  type="button"
+                  class="del-btn"
+                  title="Remove selected clip from timeline (Delete)"
+                  onclick={() => projectStore.removePlacement(selectedPlacement.id)}
+                >
+                  Del
+                </button>
+              </span>
             </div>
 
             <div class="row">
@@ -931,6 +1087,110 @@
                 </div>
               </div>
             {/if}
+
+            <div class="stems-card">
+              <div class="row">
+                <span class="lbl">
+                  Stems
+                  {#if selectedStemEntry?.stem_provider}
+                    <span class="badge tabular">{selectedStemEntry.stem_provider}</span>
+                  {/if}
+                </span>
+                {#if selectedStemEntry?.stem_status === 'Ready'}
+                  <button
+                    type="button"
+                    class="all-pill"
+                    title="Replace this clip with 4 aligned stem clips on Decks A–D"
+                    onclick={() => void projectStore.extractStemsToDecks(selectedPlacement.id)}
+                  >
+                    Extract &rarr; A–D
+                  </button>
+                {:else if selectedStemEntry?.stem_status === 'Splitting' || selectedStemEntry?.stem_status === 'Queued'}
+                  <span class="badge status-busy tabular">
+                    {selectedStemEntry.stem_progress !== null &&
+                    selectedStemEntry.stem_progress !== undefined
+                      ? `${Math.round(selectedStemEntry.stem_progress * 100)}%`
+                      : 'Queued'}
+                  </span>
+                {:else}
+                  <button
+                    type="button"
+                    class="ui-btn"
+                    title="Separate this track into Vocals, Drums, Bass, and Other stems (GPU accelerated)"
+                    onclick={() => void projectStore.splitPlacementStems(selectedPlacement.id)}
+                  >
+                    {selectedStemEntry?.stem_status === 'Failed' ? 'Retry Split' : 'Split Stems'}
+                  </button>
+                {/if}
+              </div>
+
+              {#if selectedStemEntry?.stem_status === 'Splitting' || selectedStemEntry?.stem_status === 'Queued'}
+                <div class="lib-progress-bar">
+                  <div
+                    class="lib-progress-fill stem-fill"
+                    style:width={`${Math.round((selectedStemEntry.stem_progress ?? 0.05) * 100)}%`}
+                  ></div>
+                </div>
+                {#if selectedStemEntry.stem_stage}
+                  <div class="muted">{selectedStemEntry.stem_stage}</div>
+                {/if}
+              {:else if selectedStemEntry?.stem_status === 'Failed' && selectedStemEntry.stem_error}
+                <div class="badge status-err">{selectedStemEntry.stem_error}</div>
+              {:else if selectedStemEntry?.stem_status === 'Ready'}
+                <div class="stem-mixer">
+                  {#each STEM_META as sm}
+                    {@const isMuted = projectStore.clipStemMuted(selectedPlacement.id, sm.kind)}
+                    {@const isSoloed =
+                      !isMuted &&
+                      STEM_META.filter((o) => o.kind !== sm.kind).every((o) =>
+                        projectStore.clipStemMuted(selectedPlacement.id, o.kind),
+                      )}
+                    {@const laneKind = `stem.${sm.kind}` as ManipulationKind}
+                    <div class="stem-row">
+                      <button
+                        type="button"
+                        class="stem-lane-btn"
+                        aria-pressed={projectStore.activeManipulation === laneKind}
+                        title={`Edit ${sm.label} automation curve on timeline`}
+                        onclick={() => {
+                          projectStore.activeManipulation =
+                            projectStore.activeManipulation === laneKind ? 'all' : laneKind;
+                        }}
+                      >
+                        <span class="dot" style:background={sm.color}></span>
+                        <span>{sm.label}</span>
+                      </button>
+                      <div class="stem-btns">
+                        <button
+                          type="button"
+                          class="stem-ms-btn mute"
+                          aria-pressed={isMuted}
+                          title={isMuted ? `Unmute ${sm.label}` : `Mute ${sm.label}`}
+                          onclick={() =>
+                            void projectStore.setClipStemMute(
+                              selectedPlacement.id,
+                              sm.kind,
+                              !isMuted,
+                            )}
+                        >
+                          M
+                        </button>
+                        <button
+                          type="button"
+                          class="stem-ms-btn solo"
+                          aria-pressed={isSoloed}
+                          title={isSoloed ? `Unsolo ${sm.label}` : `Solo ${sm.label}`}
+                          onclick={() =>
+                            void projectStore.toggleClipStemSolo(selectedPlacement.id, sm.kind)}
+                        >
+                          S
+                        </button>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
           </div>
         {:else}
           <div class="empty-card">
@@ -1116,11 +1376,11 @@
 
           <div class="fx-clear-box">
             {#if selectedPlacement}
-              <div class="fx-clear-track" title={`Target track: ${selectedPlacement.track_id} (Deck ${selectedPlacement.deck})`}>
+              <div class="fx-clear-track" title={`Target track: ${selectedDisplayName} (Deck ${selectedPlacement.deck})`}>
                 {#if selectedSongColor}
                   <span class="clip-swatch" style:background={selectedSongColor.hex}></span>
                 {/if}
-                <span class="clip-title-text">{selectedPlacement.track_id}</span>
+                <span class="clip-title-text">{selectedDisplayName}</span>
                 <span class="badge tabular">Deck {selectedPlacement.deck}</span>
               </div>
               <div class="fx-clear-row">
@@ -1130,8 +1390,8 @@
                     class="del-btn half"
                     disabled={!activeSpecEffectSel}
                     title={activeSpecEffectSel
-                      ? `Clear all ${activeSpec.label} keyframes on ${selectedPlacement.track_id} only`
-                      : `No ${activeSpec.label} on ${selectedPlacement.track_id}`}
+                      ? `Clear all ${activeSpec.label} keyframes on ${selectedDisplayName} only`
+                      : `No ${activeSpec.label} on ${selectedDisplayName}`}
                     onclick={() => void clearSelectedSongEffect()}
                   >
                     Clear {activeSpec.shortLabel}
@@ -1158,7 +1418,7 @@
                     class="del-btn"
                     disabled={!selectedSongClearEntry}
                     title={selectedSongClearEntry
-                      ? `Clear all ${selectedSongClearEntry.spec.label} keyframes on ${selectedPlacement.track_id} only`
+                      ? `Clear all ${selectedSongClearEntry.spec.label} keyframes on ${selectedDisplayName} only`
                       : 'No matching effect on this track'}
                     onclick={() => void clearSelectedSongEffect()}
                   >
@@ -1170,7 +1430,7 @@
                   class="del-btn"
                   disabled={!songAllEffectsSel}
                   title={songAllEffectsSel
-                    ? `Clear all effects on ${selectedPlacement.track_id} (Deck ${selectedPlacement.deck}) only`
+                    ? `Clear all effects on ${selectedDisplayName} (Deck ${selectedPlacement.deck}) only`
                     : 'This track has no effects'}
                   onclick={() => void clearAllSelectedSongEffects()}
                 >
@@ -1273,8 +1533,8 @@
     border-right: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    overflow-y: auto;
-    overflow-x: hidden;
+    min-height: 0;
+    overflow: hidden;
     user-select: none;
   }
 
@@ -1348,8 +1608,20 @@
   }
 
   .dock-body {
+    flex: 1;
+    min-height: 0;
     display: flex;
     flex-direction: column;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  .dock-body.library-body {
+    overflow: hidden;
+  }
+
+  .lib-top-panel {
+    flex-shrink: 0;
   }
 
   .section {
@@ -1438,9 +1710,17 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
+    flex: 1;
     font-size: 11px;
     font-weight: 600;
     color: var(--text-primary);
+  }
+
+  .clip-meta-badges {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
   }
 
   .clip-swatch {
@@ -1935,6 +2215,8 @@
   .lib-list-wrap {
     flex: 1;
     min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
   }
 
   .lib-empty {
@@ -2056,5 +2338,143 @@
   .lib-add-btn:disabled {
     opacity: 0.4;
     cursor: not-allowed;
+  }
+
+  .lib-progress-fill.stem-fill {
+    background: #ec4899;
+  }
+
+  .stem-ready-btn,
+  .stem-split-btn {
+    cursor: pointer;
+    font-family: inherit;
+  }
+
+  .stem-ready-btn {
+    color: #f472b6;
+    border-color: rgba(236, 72, 153, 0.45);
+  }
+
+  .stem-split-btn:hover,
+  .stem-ready-btn:hover {
+    border-color: var(--accent-primary);
+    color: var(--text-primary);
+  }
+
+  .lib-stems-drawer {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    margin-top: 4px;
+    padding-top: 4px;
+    border-top: 1px dashed var(--border-subtle);
+  }
+
+  .lib-stem-chip {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 4px;
+    border-radius: 3px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    font-size: 10px;
+    cursor: grab;
+  }
+
+  .stem-chip-lbl {
+    flex: 1;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .stem-chip-add {
+    padding: 0 4px;
+    height: 16px;
+    border-radius: 2px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-control);
+    color: var(--text-secondary);
+    font-size: 9px;
+    cursor: pointer;
+  }
+
+  .stem-chip-add:hover:not(:disabled) {
+    background: var(--accent-primary);
+    border-color: var(--accent-primary);
+    color: #fff;
+  }
+
+  .stems-card {
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .stem-mixer {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .stem-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .stem-lane-btn {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 21px;
+    padding: 0 6px;
+    border-radius: 3px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    font-size: 10px;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .stem-lane-btn[aria-pressed='true'] {
+    border-color: var(--accent-bright);
+    background: rgba(37, 99, 235, 0.22);
+  }
+
+  .stem-btns {
+    display: flex;
+    gap: 3px;
+  }
+
+  .stem-ms-btn {
+    width: 21px;
+    height: 21px;
+    padding: 0;
+    border-radius: 3px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-panel);
+    color: var(--text-secondary);
+    font-size: 10px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .stem-ms-btn.mute[aria-pressed='true'] {
+    background: rgba(239, 68, 68, 0.25);
+    border-color: #f87171;
+    color: #fecaca;
+  }
+
+  .stem-ms-btn.solo[aria-pressed='true'] {
+    background: rgba(245, 158, 11, 0.25);
+    border-color: #fbbf24;
+    color: #fde68a;
   }
 </style>

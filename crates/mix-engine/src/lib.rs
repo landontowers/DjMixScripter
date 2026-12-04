@@ -5,7 +5,7 @@ pub mod renderer;
 pub mod service;
 
 pub use library::{
-    LibraryEntry, LibraryIndex, LibrarySnapshot, LibraryTrackStatus, collect_flac_files,
+    LibraryEntry, LibraryIndex, LibrarySnapshot, LibraryTrackStatus, StemStatus, collect_flac_files,
 };
 pub use metadata::{
     export_metadata, format_cue_sheet, format_cue_timestamp, format_hms_timestamp,
@@ -13,7 +13,7 @@ pub use metadata::{
 };
 pub use player::{PreviewTransport, play_audio_blocking};
 pub use renderer::{
-    MixPlaybackEngine, RenderOptions, RenderedAudio, decode_mix_tracks, render_mix_range,
-    total_mix_beats,
+    DecodedTrackStems, MixPlaybackEngine, RenderOptions, RenderedAudio, decode_mix_tracks,
+    render_mix_range, render_mix_range_with_stems, total_mix_beats,
 };
 pub use service::{EngineService, ProjectSnapshot, path_for_script};

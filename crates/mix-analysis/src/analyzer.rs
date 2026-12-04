@@ -30,6 +30,8 @@ pub fn analyze_flac_track(id: TrackId, path: &Path) -> Result<AnalyzedTrack, Mix
     let duration_samples = decoded.left.len() as u64;
 
     let integrated_lufs = measure_integrated_lufs(sr, &decoded.left, &decoded.right)
+        .ok()
+        .filter(|v| v.is_finite())
         .unwrap_or(-14.0);
 
     // Mono f32 downmix for stratum-dsp
@@ -89,11 +91,14 @@ pub fn analyze_flac_track(id: TrackId, path: &Path) -> Result<AnalyzedTrack, Mix
     // ~256 samples/bucket (~5.3 ms at 48 kHz) with 250 Hz Low vs Mid/High split
     let peaks = WaveformPeaks::compute_bands(&decoded.left, &decoded.right, sr, 256);
 
+    let (title, artist, _) = read_display_metadata(path);
     Ok(AnalyzedTrack {
         analysis_version: ANALYSIS_VERSION,
         asset: TrackAsset {
             id,
             path: path.to_path_buf(),
+            title: Some(title),
+            artist,
             duration_samples,
             sample_rate: sr,
             integrated_lufs,
@@ -107,4 +112,49 @@ pub fn analyze_flac_track(id: TrackId, path: &Path) -> Result<AnalyzedTrack, Mix
         },
         peaks,
     })
+}
+
+/// Derives `(title, artist)` from a file name (`"Artist - Title.flac"` -> `(Title, Some(Artist))`).
+pub fn fallback_title_artist(path: &Path) -> (String, Option<String>) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Untitled Track");
+    if let Some((artist, title)) = stem.split_once(" - ") {
+        let a = artist.trim();
+        let t = title.trim();
+        if !a.is_empty() && !t.is_empty() {
+            return (t.to_string(), Some(a.to_string()));
+        }
+    }
+    (stem.to_string(), None)
+}
+
+/// Reads Vorbis tags from a FLAC file and falls back to `"Artist - Title"` filename parsing.
+pub fn read_display_metadata(path: &Path) -> (String, Option<String>, Option<f64>) {
+    let meta = crate::flac_io::read_flac_metadata(path).ok();
+    let (fb_title, fb_artist) = fallback_title_artist(path);
+    let title = meta
+        .as_ref()
+        .and_then(|m| m.title.clone())
+        .unwrap_or(fb_title);
+    let artist = meta.as_ref().and_then(|m| m.artist.clone()).or(fb_artist);
+    let duration_sec = meta.as_ref().and_then(|m| m.duration_sec);
+    (title, artist, duration_sec)
+}
+
+/// Hydrates missing `title` / `artist` fields on a cached `TrackAsset` without invalidating analysis cache.
+pub fn populate_display_metadata(asset: &mut TrackAsset, path: &Path) {
+    if asset.title.is_some() && asset.artist.is_some() {
+        return;
+    }
+    let (title, artist, _) = read_display_metadata(path);
+    if asset.title.is_none() {
+        asset.title = Some(title);
+    }
+    if asset.artist.is_none() {
+        asset.artist = artist;
+    }
 }

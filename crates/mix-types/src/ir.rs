@@ -63,6 +63,48 @@ pub enum FilterMode {
     Notch,
 }
 
+/// Separated audio stems produced by source separation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StemKind {
+    Vocals,
+    Drums,
+    Bass,
+    Other,
+}
+
+impl StemKind {
+    pub const ALL: [Self; 4] = [Self::Vocals, Self::Drums, Self::Bass, Self::Other];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vocals => "vocals",
+            Self::Drums => "drums",
+            Self::Bass => "bass",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vocals => "Vocals",
+            Self::Drums => "Drums",
+            Self::Bass => "Bass",
+            Self::Other => "Other",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "vocals" | "vocal" => Some(Self::Vocals),
+            "drums" | "drum" => Some(Self::Drums),
+            "bass" => Some(Self::Bass),
+            "other" | "inst" | "melody" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FilterParam {
     CutoffHz,
@@ -78,6 +120,7 @@ pub enum ParamTarget {
     DeckEq { deck: DeckId, band: EqBand },
     DeckFilter { deck: DeckId, param: FilterParam },
     DeckFilterMode { deck: DeckId },
+    DeckStem { deck: DeckId, stem: StemKind },
     DeckSend { deck: DeckId, bus: BusId },
     DeckInsertFx { deck: DeckId, fx_id: String, param: String },
     Crossfader,
@@ -96,6 +139,7 @@ impl ParamTarget {
             ParamTarget::DeckFader { .. }
             | ParamTarget::DeckEq { .. }
             | ParamTarget::DeckFilter { .. }
+            | ParamTarget::DeckStem { .. }
             | ParamTarget::DeckSend { .. } => true,
             ParamTarget::DeckInsertFx { fx_id, param, .. } => matches!(
                 (fx_id.as_str(), param.as_str()),
@@ -143,6 +187,10 @@ pub struct BeatGrid {
 pub struct TrackAsset {
     pub id: TrackId,
     pub path: PathBuf,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
     pub duration_samples: u64,
     pub sample_rate: u32,
     pub integrated_lufs: f64,

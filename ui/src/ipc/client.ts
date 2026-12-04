@@ -39,8 +39,16 @@ export const backendIpc = {
     flacPath: string,
     deck: string,
     startBeat: number | null,
+    bpmOverride: number | null = null,
+    downbeatOverride: number | null = null,
   ): Promise<ProjectSnapshot> {
-    return invoke('add_song_to_deck', { flacPath, deck, startBeat });
+    return invoke('add_song_to_deck', {
+      flacPath,
+      deck,
+      startBeat,
+      bpmOverride,
+      downbeatOverride,
+    });
   },
 
   moveSongPlacement(
@@ -192,6 +200,18 @@ export const backendIpc = {
 
   removeLibraryTrack(path: string): Promise<LibrarySnapshot> {
     return invoke('remove_library_track', { path });
+  },
+
+  splitTrackStems(path: string): Promise<LibrarySnapshot> {
+    return invoke('split_track_stems', { path });
+  },
+
+  splitPlacementStems(placementId: number): Promise<LibrarySnapshot> {
+    return invoke('split_placement_stems', { placementId });
+  },
+
+  extractStemsToDecks(placementId: number): Promise<ProjectSnapshot> {
+    return invoke('extract_stems_to_decks', { placementId });
   },
 
   beatToSeconds(beat: number): Promise<BeatPosition> {

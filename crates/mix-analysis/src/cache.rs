@@ -29,6 +29,7 @@ impl AnalysisCache {
                 if cached.analysis_version == ANALYSIS_VERSION {
                     cached.asset.id = id;
                     cached.asset.path = path.to_path_buf();
+                    crate::analyzer::populate_display_metadata(&mut cached.asset, path);
                     return Ok(Some(cached));
                 }
             }
@@ -68,7 +69,7 @@ impl AnalysisCache {
     }
 }
 
-fn fingerprint_file(path: &Path) -> Result<String, MixError> {
+pub fn fingerprint_file(path: &Path) -> Result<String, MixError> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let mut hasher = blake3::Hasher::new();
@@ -108,6 +109,42 @@ mod tests {
         assert!(!dir.join("a.json").exists());
         assert!(dir.join("keep.txt").exists());
         assert_eq!(cache.clear().unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_v2_entry_hydrates_missing_title_and_artist_from_filename() {
+        let dir = std::env::temp_dir().join(format!("djms_cache_meta_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = AnalysisCache::new(dir.clone()).expect("cache dir");
+        let audio = dir.join("Daft Punk - One More Time.flac");
+        let samples: Vec<f64> = (0..44_100)
+            .map(|i| 0.25 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 44_100.0).sin())
+            .collect();
+        crate::encode_flac_24bit(&audio, 44_100, &samples, &samples).unwrap();
+
+        let analyzed = crate::analyze_flac_track("daft_punk___one_more_time".into(), &audio).unwrap();
+        assert_eq!(analyzed.asset.title.as_deref(), Some("One More Time"));
+        assert_eq!(analyzed.asset.artist.as_deref(), Some("Daft Punk"));
+
+        // Simulate a legacy v2 cache JSON saved before title/artist fields existed.
+        let mut legacy = analyzed;
+        legacy.asset.title = None;
+        legacy.asset.artist = None;
+        let key = fingerprint_file(&audio).unwrap();
+        std::fs::write(
+            dir.join(format!("{key}.json")),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = cache
+            .try_load_cached("daft_punk___one_more_time".into(), &audio)
+            .unwrap()
+            .expect("legacy v2 cache hit");
+        assert_eq!(loaded.asset.title.as_deref(), Some("One More Time"));
+        assert_eq!(loaded.asset.artist.as_deref(), Some("Daft Punk"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

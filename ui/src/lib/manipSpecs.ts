@@ -1,7 +1,7 @@
 import type { ManipulationKind } from '../stores/project.svelte';
 import type { FxDefaults, ParamTarget } from '../ipc/types';
 
-export type ManipCategory = 'Core' | '3-Band EQ' | 'Filter' | 'FX & Sends';
+export type ManipCategory = 'Core' | 'Stems' | '3-Band EQ' | 'Filter' | 'FX & Sends';
 
 export interface ManipSpec {
   kind: Exclude<ManipulationKind, 'all'>;
@@ -20,7 +20,7 @@ export interface ManipSpec {
   formatDisplay: (val: number) => string;
 }
 
-export const MANIP_CATEGORIES: ManipCategory[] = ['Core', '3-Band EQ', 'Filter', 'FX & Sends'];
+export const MANIP_CATEGORIES: ManipCategory[] = ['Core', 'Stems', '3-Band EQ', 'Filter', 'FX & Sends'];
 
 export interface FxControl {
   /** Key written into the `.mix` `set { }` block. */
@@ -697,6 +697,74 @@ export const MANIP_SPECS: ManipSpec[] = [
       t.DeckInsertFx.deck === d &&
       t.DeckInsertFx.fx_id === 'riser' &&
       t.DeckInsertFx.param === 'mix',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'stem.vocals',
+    category: 'Stems',
+    label: 'Vocals Stem',
+    shortLabel: 'Vocals',
+    color: '#ec4899',
+    pointColor: '#f472b6',
+    defaultPhysical: 1,
+    defaultLabel: '100%',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' && 'DeckStem' in t && t.DeckStem.deck === d && t.DeckStem.stem === 'vocals',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'stem.drums',
+    category: 'Stems',
+    label: 'Drums Stem',
+    shortLabel: 'Drums',
+    color: '#f59e0b',
+    pointColor: '#fbbf24',
+    defaultPhysical: 1,
+    defaultLabel: '100%',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' && 'DeckStem' in t && t.DeckStem.deck === d && t.DeckStem.stem === 'drums',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'stem.bass',
+    category: 'Stems',
+    label: 'Bass Stem',
+    shortLabel: 'Bass',
+    color: '#8b5cf6',
+    pointColor: '#a78bfa',
+    defaultPhysical: 1,
+    defaultLabel: '100%',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' && 'DeckStem' in t && t.DeckStem.deck === d && t.DeckStem.stem === 'bass',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'stem.other',
+    category: 'Stems',
+    label: 'Other / Melody Stem',
+    shortLabel: 'Other',
+    color: '#14b8a6',
+    pointColor: '#2dd4bf',
+    defaultPhysical: 1,
+    defaultLabel: '100%',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' && 'DeckStem' in t && t.DeckStem.deck === d && t.DeckStem.stem === 'other',
     toNorm: (v) => Math.min(1, Math.max(0, v)),
     fromNorm: (n) => Math.min(1, Math.max(0, n)),
     formatDsl: (v) => `${Math.round(v * 100)}%`,

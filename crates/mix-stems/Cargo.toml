@@ -1,0 +1,18 @@
+[package]
+name = "mix-stems"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mix-types = { path = "../mix-types" }
+mix-analysis = { path = "../mix-analysis" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+demucs-core = { git = "https://github.com/nikhilunni/demucs-rs", rev = "9f156d0", features = ["wgpu", "ndarray", "fusion", "autotune"] }
+burn = { version = "0.20.1", default-features = false, features = ["std", "wgpu", "ndarray", "simd"] }
+cubecl = "0.9.0"
+pollster = "0.4"
+sha2 = "0.10"
+ureq = "3"

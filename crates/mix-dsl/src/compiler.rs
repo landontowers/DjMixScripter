@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use mix_types::{
     AstOrigin, AutomationTrack, BeatGrid, CompiledMix, CurveType, EqBand, FilterMode, FilterParam,
-    FxDefaults, Keyframe, ParamTarget, PitchMode, SyncMode, TempoCurveKind, TempoMap, TempoMode,
-    TempoSegment, TimelineTime, TrackAsset, TrackPlacement, TracklistMarker,
+    FxDefaults, Keyframe, ParamTarget, PitchMode, StemKind, SyncMode, TempoCurveKind, TempoMap,
+    TempoMode, TempoSegment, TimelineTime, TrackAsset, TrackPlacement, TracklistMarker,
 };
 
 use crate::ast::*;
@@ -233,6 +233,8 @@ pub fn compile_script(
         let mut asset = external_assets.get(&t.id).cloned().unwrap_or_else(|| TrackAsset {
             id: t.id.clone(),
             path: PathBuf::from(&t.path),
+            title: None,
+            artist: None,
             duration_samples: 0,
             sample_rate: mix.sample_rate,
             integrated_lufs: mix.target_lufs,
@@ -450,8 +452,9 @@ fn collect_tempo_ramps(
                 for leg in &r.legs {
                     let b1 = eval_time_beat(&leg.to_at, ctx, &temp_tm)?;
                     let v1 = eval_number(&leg.to_val, &ctx.vars)?;
-                    let kind = match leg.curve.as_ref().map(|c| c.node.as_str()) {
-                        Some("s_curve") => TempoCurveKind::SCurve,
+                    let kind = match parse_curve_type(leg.curve.as_ref().map(|c| c.node.as_str()))? {
+                        CurveType::SCurve => TempoCurveKind::SCurve,
+                        CurveType::SCurveWeighted { tension } => TempoCurveKind::SCurveWeighted(tension),
                         _ => TempoCurveKind::Linear,
                     };
                     out.push((b0, b1, v0, v1, kind));
@@ -870,6 +873,7 @@ fn default_param_value(target: &ParamTarget, fx: &FxDefaults) -> f64 {
     match target {
         ParamTarget::DeckFader { .. }
         | ParamTarget::DeckEq { .. }
+        | ParamTarget::DeckStem { .. }
         | ParamTarget::DeckFilter {
             param: FilterParam::Mix,
             ..
@@ -1007,6 +1011,22 @@ fn deck_param(deck_name: String, path: &[String], span: Span) -> Result<ParamTar
         "eq.high" => Ok(ParamTarget::DeckEq {
             deck: deck_name,
             band: EqBand::High,
+        }),
+        "stem.vocals" | "vocals" => Ok(ParamTarget::DeckStem {
+            deck: deck_name,
+            stem: StemKind::Vocals,
+        }),
+        "stem.drums" | "drums" => Ok(ParamTarget::DeckStem {
+            deck: deck_name,
+            stem: StemKind::Drums,
+        }),
+        "stem.bass" | "bass" => Ok(ParamTarget::DeckStem {
+            deck: deck_name,
+            stem: StemKind::Bass,
+        }),
+        "stem.other" | "other" => Ok(ParamTarget::DeckStem {
+            deck: deck_name,
+            stem: StemKind::Other,
         }),
         "filter.cutoff" => Ok(ParamTarget::DeckFilter {
             deck: deck_name,
@@ -1256,13 +1276,48 @@ fn eval_param_value(
 }
 
 fn parse_curve_type(name: Option<&str>) -> Result<CurveType, DslError> {
-    match name {
-        None | Some("linear") => Ok(CurveType::Linear),
-        Some("s_curve") => Ok(CurveType::SCurve),
-        Some("exp") => Ok(CurveType::Exponential { tension: 2.0 }),
-        Some("log") => Ok(CurveType::Logarithmic { tension: 2.0 }),
-        Some("step") => Ok(CurveType::Step),
-        Some(other) => Err(DslError::Compile {
+    let Some(raw) = name else {
+        return Ok(CurveType::Linear);
+    };
+    if let Some((base, rest)) = raw.split_once('(') {
+        if let Some(arg) = rest.strip_suffix(')') {
+            let tension = arg.trim().parse::<f64>().map_err(|_| DslError::Compile {
+                start: 0,
+                end: 0,
+                msg: format!("invalid curve tension in '{raw}'"),
+            })?;
+            if !tension.is_finite() || tension <= 0.0 {
+                return Err(DslError::Compile {
+                    start: 0,
+                    end: 0,
+                    msg: format!("curve tension must be positive in '{raw}'"),
+                });
+            }
+            return match base.trim() {
+                "s_curve" => {
+                    if (tension - 1.0).abs() < 1e-6 {
+                        Ok(CurveType::Linear)
+                    } else {
+                        Ok(CurveType::SCurveWeighted { tension })
+                    }
+                }
+                "exp" => Ok(CurveType::Exponential { tension }),
+                "log" => Ok(CurveType::Logarithmic { tension }),
+                other => Err(DslError::Compile {
+                    start: 0,
+                    end: 0,
+                    msg: format!("curve type '{other}' does not accept a tension argument"),
+                }),
+            };
+        }
+    }
+    match raw {
+        "linear" => Ok(CurveType::Linear),
+        "s_curve" => Ok(CurveType::SCurve),
+        "exp" => Ok(CurveType::Exponential { tension: 2.0 }),
+        "log" => Ok(CurveType::Logarithmic { tension: 2.0 }),
+        "step" => Ok(CurveType::Step),
+        other => Err(DslError::Compile {
             start: 0,
             end: 0,
             msg: format!("unknown curve type '{other}'"),
@@ -1580,6 +1635,8 @@ mod tests {
                     set riser.mix = 90% at 18b
                     set lpf.mix = 45% at 18b
                     set hpf.mix = 35% at 19b
+                    set stem.vocals = 0% at 20b
+                    set drums = 50% at 21b
                 }
                 at 16b {
                     set bus[reverb].size = 80% at +0b
@@ -1599,6 +1656,8 @@ mod tests {
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "riser" && param == "mix")));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "lpf" && param == "mix")));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "hpf" && param == "mix")));
+        assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckStem { deck: "A".into(), stem: StemKind::Vocals }));
+        assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckStem { deck: "A".into(), stem: StemKind::Drums }));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckSend { bus, .. } if bus == "shimmer")));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::BusParam { bus, param } if bus == "reverb" && param == "size")));
 

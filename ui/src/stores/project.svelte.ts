@@ -1,16 +1,22 @@
 import { backendIpc } from '../ipc/client';
 import type {
   AstPatchPayload,
+  LibraryEntry,
   LibrarySnapshot,
   PeakBucket,
   ProjectSnapshot,
   RenderOptions,
+  StemKind,
 } from '../ipc/types';
 
 export type ManipulationKind =
   | 'all'
   | 'fader'
   | 'pitch.shift'
+  | 'stem.vocals'
+  | 'stem.drums'
+  | 'stem.bass'
+  | 'stem.other'
   | 'eq.low'
   | 'eq.mid'
   | 'eq.high'
@@ -68,6 +74,8 @@ class ProjectStore {
     analyzing: null,
     ready: 0,
     failed: 0,
+    stem_splitting: null,
+    stem_queued: 0,
   });
 
   private cursorTimer: number | null = null;
@@ -229,6 +237,167 @@ class ProjectStore {
     }
   }
 
+  libraryEntryForPath(path: string): LibraryEntry | null {
+    return this.library.tracks.find((t) => t.path === path) ?? null;
+  }
+
+  async splitTrackStems(path: string) {
+    this.error = null;
+    try {
+      this.library = await backendIpc.splitTrackStems(path);
+      this.statusMessage = 'Stem separation queued in background…';
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async splitPlacementStems(placementId: number) {
+    this.error = null;
+    try {
+      this.library = await backendIpc.splitPlacementStems(placementId);
+      this.statusMessage = 'Stem separation queued in background…';
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async extractStemsToDecks(placementId: number) {
+    if (!this.snapshot) return;
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.extractStemsToDecks(placementId);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      await this.applySnapshot(snap);
+      this.statusMessage = 'Extracted 4 stems to Decks A–D';
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  private stemStatementIds(placementId: number, stem: StemKind): number[] {
+    const snap = this.snapshot;
+    if (!snap) return [];
+    const p = snap.compiled.placements.find((x) => x.id === placementId);
+    if (!p) return [];
+    const ids = new Set<number>();
+    for (const auto of snap.compiled.automations) {
+      const t = auto.target;
+      if (
+        typeof t === 'object' &&
+        'DeckStem' in t &&
+        t.DeckStem.deck === p.deck &&
+        t.DeckStem.stem === stem
+      ) {
+        for (const kf of auto.keyframes) {
+          if (kf.origin && kf.origin.song === placementId && kf.origin.template_call_id === null) {
+            ids.add(kf.origin.stmt_id);
+          }
+        }
+      }
+    }
+    return [...ids];
+  }
+
+  clipStemMuted(placementId: number, stem: StemKind): boolean {
+    const snap = this.snapshot;
+    if (!snap) return false;
+    const p = snap.compiled.placements.find((x) => x.id === placementId);
+    if (!p) return false;
+    const auto = snap.compiled.automations.find(
+      (a) =>
+        typeof a.target === 'object' &&
+        'DeckStem' in a.target &&
+        a.target.DeckStem.deck === p.deck &&
+        a.target.DeckStem.stem === stem,
+    );
+    if (!auto) return false;
+    const own = auto.keyframes.filter((k) => k.origin?.song === placementId);
+    return own.length > 0 && own.every((k) => k.value <= 0.01);
+  }
+
+  async setClipStemMute(placementId: number, stem: StemKind, mute: boolean) {
+    const snap = this.snapshot;
+    if (!snap) return;
+    const p = snap.compiled.placements.find((x) => x.id === placementId);
+    if (!p) return;
+    this.error = null;
+    const prev = snap.script_text;
+    try {
+      const ids = this.stemStatementIds(placementId, stem);
+      let curSnap = snap;
+      if (ids.length > 0) {
+        curSnap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
+      }
+      if (mute) {
+        curSnap = await backendIpc.addEffectKeyframe(
+          p.deck,
+          p.set_start_beat,
+          `stem.${stem}`,
+          '0%',
+          true,
+        );
+        curSnap = await backendIpc.addEffectKeyframe(
+          p.deck,
+          p.set_start_beat + p.duration_beats,
+          `stem.${stem}`,
+          '0%',
+          true,
+        );
+      }
+      if (prev !== curSnap.script_text) this.pushUndo(prev);
+      await this.applySnapshot(curSnap);
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async toggleClipStemSolo(placementId: number, stem: StemKind) {
+    const snap = this.snapshot;
+    if (!snap) return;
+    const p = snap.compiled.placements.find((x) => x.id === placementId);
+    if (!p) return;
+    const allStems: StemKind[] = ['vocals', 'drums', 'bass', 'other'];
+    const isAlreadySoloed =
+      !this.clipStemMuted(placementId, stem) &&
+      allStems.filter((s) => s !== stem).every((s) => this.clipStemMuted(placementId, s));
+
+    this.error = null;
+    const prev = snap.script_text;
+    try {
+      let curSnap = snap;
+      for (const s of allStems) {
+        const ids = this.stemStatementIds(placementId, s);
+        if (ids.length > 0) {
+          curSnap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
+        }
+      }
+      if (!isAlreadySoloed) {
+        for (const s of allStems) {
+          if (s === stem) continue;
+          curSnap = await backendIpc.addEffectKeyframe(
+            p.deck,
+            p.set_start_beat,
+            `stem.${s}`,
+            '0%',
+            true,
+          );
+          curSnap = await backendIpc.addEffectKeyframe(
+            p.deck,
+            p.set_start_beat + p.duration_beats,
+            `stem.${s}`,
+            '0%',
+            true,
+          );
+        }
+      }
+      if (prev !== curSnap.script_text) this.pushUndo(prev);
+      await this.applySnapshot(curSnap);
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
   async setDeckCount(count: number) {
     if (!this.snapshot) return;
     this.error = null;
@@ -324,13 +493,25 @@ class ProjectStore {
     this.statusMessage = 'Cleared In–Out range';
   }
 
-  async addSongToDeck(flacPath: string, deck: string, startBeat: number | null = null) {
+  async addSongToDeck(
+    flacPath: string,
+    deck: string,
+    startBeat: number | null = null,
+    bpmOverride: number | null = null,
+    downbeatOverride: number | null = null,
+  ) {
     if (!this.snapshot) return;
     this.error = null;
     this.statusMessage = `Analyzing & importing song to Deck ${deck}...`;
     const prev = this.snapshot.script_text;
     try {
-      const snap = await backendIpc.addSongToDeck(flacPath, deck, startBeat);
+      const snap = await backendIpc.addSongToDeck(
+        flacPath,
+        deck,
+        startBeat,
+        bpmOverride,
+        downbeatOverride,
+      );
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
       this.statusMessage = `Added song to Deck ${deck}`;
@@ -791,7 +972,7 @@ class ProjectStore {
     const cleanName = name.trim() || 'mix_export';
     this.error = null;
     this.isExporting = true;
-    this.statusMessage = `Rendering 24-bit FLAC to exports/${cleanName}/...`;
+    this.statusMessage = `Rendering 24-bit FLAC for "${cleanName}"...`;
     try {
       let from: number | null = null;
       let to: number | null = null;

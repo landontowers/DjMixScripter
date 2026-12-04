@@ -211,6 +211,96 @@ pub fn delete_keyframe(src: &str, origin: &mix_types::AstOrigin) -> Result<Strin
     delete_statements(src, &[origin.stmt_id])
 }
 
+/// Sets or updates the curve shape on the connected segment `(left, right)`.
+/// Passing `None` or `Some("linear")` restores linear interpolation by removing any `curve ...` suffix.
+pub fn set_segment_curve(
+    src: &str,
+    left: &mix_types::AstOrigin,
+    right: &mix_types::AstOrigin,
+    curve_spec: Option<&str>,
+) -> Result<String, DslError> {
+    if left.template_call_id.is_some() || right.template_call_id.is_some() {
+        return Err(DslError::Patch(
+            "cannot edit curve inside an unexpanded template; unroll template first".into(),
+        ));
+    }
+    let clean_curve = curve_spec
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "linear");
+    let suffix = clean_curve
+        .map(|s| format!(" curve {s}"))
+        .unwrap_or_default();
+
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+
+    if left.stmt_id == right.stmt_id {
+        let stmt = index.stmts.get(&left.stmt_id).ok_or_else(|| {
+            DslError::Patch(format!("statement {} not found", left.stmt_id))
+        })?;
+        let TimelineStmt::Ramp(ramp) = &stmt.node else {
+            return Err(DslError::Patch(format!(
+                "statement {} is not a `ramp`",
+                left.stmt_id
+            )));
+        };
+        let target_leg = if ramp.from_val.id == left.node_id
+            && ramp.legs.first().is_some_and(|l| l.to_val.id == right.node_id)
+        {
+            Some(&ramp.legs[0])
+        } else {
+            ramp.legs
+                .windows(2)
+                .find(|w| w[0].to_val.id == left.node_id && w[1].to_val.id == right.node_id)
+                .map(|w| &w[1])
+        };
+        let leg = target_leg.ok_or_else(|| {
+            DslError::Patch(format!(
+                "segment ({}, {}) not found in ramp {}",
+                left.node_id, right.node_id, left.stmt_id
+            ))
+        })?;
+        let edit = Edit::replace(
+            Span {
+                start: leg.to_at.span.end,
+                end: leg_end(leg),
+            },
+            &suffix,
+        );
+        return apply_edits(src, vec![edit]);
+    }
+
+    let left_stmt = index.stmts.get(&left.stmt_id).ok_or_else(|| {
+        DslError::Patch(format!("left statement {} not found", left.stmt_id))
+    })?;
+    let right_stmt = index.stmts.get(&right.stmt_id).ok_or_else(|| {
+        DslError::Patch(format!("right statement {} not found", right.stmt_id))
+    })?;
+    if index.parent.get(&left.stmt_id) != index.parent.get(&right.stmt_id) {
+        return Err(DslError::Patch(
+            "cannot shape curve across different enclosing scopes".into(),
+        ));
+    }
+    match (&left_stmt.node, &right_stmt.node) {
+        (TimelineStmt::SetParam(sp_l), TimelineStmt::SetParam(sp_r))
+            if !sp_l.isolated && !sp_r.isolated =>
+        {
+            let target = format_target(&sp_l.target);
+            let l_txt = set_param_val_at_text(src, sp_l)?;
+            let r_txt = set_param_val_at_text(src, sp_r)?;
+            let mut edits = vec![Edit::replace(
+                left_stmt.span,
+                &format!("ramp {target} from {l_txt} to {r_txt}{suffix}"),
+            )];
+            edits.extend(deletion_edits(src, &index, &[right_stmt.id])?);
+            apply_edits(src, edits)
+        }
+        _ => Err(DslError::Patch(
+            "can only curve a ramp segment or connected `set` pair".into(),
+        )),
+    }
+}
+
 /// Connects two adjacent keyframes (`left` strictly earlier in time than `right`) while keeping
 /// both at their original beats and values.
 pub fn connect_keyframes(
@@ -1010,6 +1100,7 @@ fn target_deck(t: &ParamTarget) -> Option<&str> {
         | ParamTarget::DeckEq { deck, .. }
         | ParamTarget::DeckFilter { deck, .. }
         | ParamTarget::DeckFilterMode { deck }
+        | ParamTarget::DeckStem { deck, .. }
         | ParamTarget::DeckSend { deck, .. }
         | ParamTarget::DeckInsertFx { deck, .. } => Some(deck),
         _ => None,
@@ -1459,5 +1550,45 @@ timeline {
         assert!((p_right.duration_beats - 16.0).abs() < 1e-4, "right dur={}", p_right.duration_beats);
         // Right seam stays flush with left end (1 + 19 == 20).
         assert!(((p_left.set_start_beat + p_left.duration_beats) - p_right.set_start_beat).abs() < 1e-4);
+
+        // Shaping an existing ramp segment updates or clears `curve s_curve(tension)` cleanly.
+        let ramp_src = "track one \"one.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\ntimeline {\n  play one on deck A at 0b {\n    duration = 16b\n    ramp fader from 0% at 0b to 100% at 8b to 0% at 16b\n  }\n}\n";
+        let ramp_mix = compile(ramp_src);
+        let kfs = &ramp_mix
+            .automations
+            .iter()
+            .find(|a| matches!(a.target, ParamTarget::DeckFader { .. }))
+            .unwrap()
+            .keyframes;
+        let curved = set_segment_curve(
+            ramp_src,
+            kfs[0].origin.as_ref().unwrap(),
+            kfs[1].origin.as_ref().unwrap(),
+            Some("s_curve(2.75)"),
+        )
+        .unwrap();
+        assert!(
+            curved.contains("ramp fader from 0% at 0b to 100% at 8b curve s_curve(2.75) to 0% at 16b"),
+            "{curved}"
+        );
+        let curved_mix = compile(&curved);
+        let curved_kfs = &curved_mix
+            .automations
+            .iter()
+            .find(|a| matches!(a.target, ParamTarget::DeckFader { .. }))
+            .unwrap()
+            .keyframes;
+        assert_eq!(
+            curved_kfs[0].curve,
+            mix_types::CurveType::SCurveWeighted { tension: 2.75 }
+        );
+        let flattened = set_segment_curve(
+            &curved,
+            curved_kfs[0].origin.as_ref().unwrap(),
+            curved_kfs[1].origin.as_ref().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(flattened, ramp_src);
     }
 }

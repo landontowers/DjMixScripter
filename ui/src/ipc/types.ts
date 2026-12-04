@@ -20,6 +20,8 @@ export interface BeatGrid {
 export interface TrackAsset {
   id: string;
   path: string;
+  title?: string | null;
+  artist?: string | null;
   duration_samples: number;
   sample_rate: number;
   integrated_lufs: number;
@@ -49,6 +51,7 @@ export type CurveType =
   | 'Linear'
   | 'SCurve'
   | 'Step'
+  | { SCurveWeighted: { tension: number } }
   | { Exponential: { tension: number } }
   | { Logarithmic: { tension: number } };
 
@@ -61,12 +64,15 @@ export interface Keyframe {
   connect_next?: boolean;
 }
 
+export type StemKind = 'vocals' | 'drums' | 'bass' | 'other';
+
 export type ParamTarget =
   | { DeckGain: { deck: string } }
   | { DeckFader: { deck: string } }
   | { DeckEq: { deck: string; band: 'Low' | 'Mid' | 'High' } }
   | { DeckFilter: { deck: string; param: 'CutoffHz' | 'ResonanceQ' | 'Mix' } }
   | { DeckFilterMode: { deck: string } }
+  | { DeckStem: { deck: string; stem: StemKind } }
   | { DeckSend: { deck: string; bus: string } }
   | { DeckInsertFx: { deck: string; fx_id: string; param: string } }
   | 'Crossfader'
@@ -172,6 +178,7 @@ export interface AstPatchPayload {
     | 'DeleteKeyframe'
     | 'InsertRampPoint'
     | 'ConnectKeyframes'
+    | 'SetSegmentCurve'
     | 'ExtendFromPoint'
     | 'DeleteStatements'
     | 'UnrollTemplate';
@@ -180,6 +187,7 @@ export interface AstPatchPayload {
   origin?: AstOrigin;
   left?: AstOrigin;
   right?: AstOrigin;
+  curve?: string | null;
   anchor?: AstOrigin;
   beat_is_after?: boolean;
   stmt_id?: number;
@@ -190,6 +198,7 @@ export interface AstPatchPayload {
 }
 
 export type LibraryTrackStatus = 'Pending' | 'Analyzing' | 'Ready' | 'Failed';
+export type StemStatus = 'NotSplit' | 'Queued' | 'Splitting' | 'Ready' | 'Failed';
 
 export interface LibraryEntry {
   path: string;
@@ -203,6 +212,13 @@ export interface LibraryEntry {
   status: LibraryTrackStatus;
   error: string | null;
   added_at_ms: number;
+  content_hash?: string | null;
+  stem_status?: StemStatus;
+  stem_progress?: number | null;
+  stem_stage?: string | null;
+  stem_provider?: string | null;
+  stem_error?: string | null;
+  stem_files?: Partial<Record<StemKind, string>> | null;
 }
 
 export interface LibrarySnapshot {
@@ -212,4 +228,6 @@ export interface LibrarySnapshot {
   analyzing: string | null;
   ready: number;
   failed: number;
+  stem_splitting?: string | null;
+  stem_queued?: number;
 }

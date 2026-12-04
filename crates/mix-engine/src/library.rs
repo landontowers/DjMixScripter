@@ -2,13 +2,25 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mix_analysis::{AnalysisCache, AnalyzedTrack, read_flac_metadata};
+use mix_analysis::{AnalysisCache, AnalyzedTrack, fingerprint_file, read_display_metadata};
+use mix_stems::{ExecutionProviderKind, StemCache};
+use mix_types::StemKind;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LibraryTrackStatus {
     Pending,
     Analyzing,
+    Ready,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StemStatus {
+    #[default]
+    NotSplit,
+    Queued,
+    Splitting,
     Ready,
     Failed,
 }
@@ -26,6 +38,20 @@ pub struct LibraryEntry {
     pub status: LibraryTrackStatus,
     pub error: Option<String>,
     pub added_at_ms: u64,
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    pub stem_status: StemStatus,
+    #[serde(default)]
+    pub stem_progress: Option<f32>,
+    #[serde(default)]
+    pub stem_stage: Option<String>,
+    #[serde(default)]
+    pub stem_provider: Option<String>,
+    #[serde(default)]
+    pub stem_error: Option<String>,
+    #[serde(default)]
+    pub stem_files: Option<HashMap<StemKind, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -36,6 +62,10 @@ pub struct LibrarySnapshot {
     pub analyzing: Option<String>,
     pub ready: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub stem_splitting: Option<String>,
+    #[serde(default)]
+    pub stem_queued: usize,
 }
 
 fn now_ms() -> u64 {
@@ -88,23 +118,6 @@ pub fn collect_flac_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-fn fallback_title_artist(path: &Path) -> (String, Option<String>) {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Untitled Track");
-    if let Some((artist, title)) = stem.split_once(" - ") {
-        let a = artist.trim();
-        let t = title.trim();
-        if !a.is_empty() && !t.is_empty() {
-            return (t.to_string(), Some(a.to_string()));
-        }
-    }
-    (stem.to_string(), None)
-}
-
 fn entry_from_analysis(entry: &mut LibraryEntry, analyzed: &AnalyzedTrack) {
     entry.bpm = Some(analyzed.asset.beatgrid.bpm);
     entry.first_downbeat_sec = Some(analyzed.asset.beatgrid.first_downbeat_sec);
@@ -116,6 +129,40 @@ fn entry_from_analysis(entry: &mut LibraryEntry, analyzed: &AnalyzedTrack) {
     }
     entry.status = LibraryTrackStatus::Ready;
     entry.error = None;
+    if entry.content_hash.is_none() {
+        entry.content_hash = fingerprint_file(&analyzed.asset.path).ok();
+    }
+}
+
+fn populate_stem_cache_state(entry: &mut LibraryEntry, stem_cache: Option<&StemCache>) {
+    let Some(stem_cache) = stem_cache else {
+        return;
+    };
+    if entry.content_hash.is_none() {
+        entry.content_hash = fingerprint_file(Path::new(&entry.path)).ok();
+    }
+    let Some(hash) = entry.content_hash.as_deref() else {
+        return;
+    };
+    if let Some(cached) = stem_cache.get_cached(hash) {
+        entry.stem_status = StemStatus::Ready;
+        entry.stem_progress = Some(1.0);
+        entry.stem_stage = None;
+        entry.stem_provider = Some(cached.metadata.provider.label().to_string());
+        entry.stem_error = None;
+        entry.stem_files = Some(
+            cached
+                .files
+                .into_iter()
+                .map(|(k, p)| (k, p.to_string_lossy().into_owned()))
+                .collect(),
+        );
+    } else if entry.stem_status == StemStatus::Ready {
+        entry.stem_status = StemStatus::NotSplit;
+        entry.stem_progress = None;
+        entry.stem_stage = None;
+        entry.stem_files = None;
+    }
 }
 
 /// Persistent index of imported library tracks and their cached analysis summaries.
@@ -126,12 +173,24 @@ pub struct LibraryIndex {
 
 impl LibraryIndex {
     pub fn load_or_new(index_path: PathBuf, cache: &AnalysisCache) -> Self {
+        Self::load_or_new_with_stems(index_path, cache, None)
+    }
+
+    pub fn load_or_new_with_stems(
+        index_path: PathBuf,
+        cache: &AnalysisCache,
+        stem_cache: Option<&StemCache>,
+    ) -> Self {
         let mut entries: HashMap<String, LibraryEntry> = HashMap::new();
         if let Ok(bytes) = std::fs::read(&index_path) {
             if let Ok(list) = serde_json::from_slice::<Vec<LibraryEntry>>(&bytes) {
                 for mut item in list {
                     if item.status == LibraryTrackStatus::Analyzing {
                         item.status = LibraryTrackStatus::Pending;
+                    }
+                    if item.stem_status == StemStatus::Splitting {
+                        item.stem_status = StemStatus::Queued;
+                        item.stem_stage = Some("Queued".into());
                     }
                     if item.status == LibraryTrackStatus::Ready {
                         let p = Path::new(&item.path);
@@ -145,6 +204,7 @@ impl LibraryIndex {
                             entry_from_analysis(&mut item, &cached);
                         }
                     }
+                    populate_stem_cache_state(&mut item, stem_cache);
                     entries.insert(item.path.clone(), item);
                 }
             }
@@ -184,17 +244,7 @@ impl LibraryIndex {
                 }
             }
 
-            let meta = read_flac_metadata(&path).ok();
-            let (fb_title, fb_artist) = fallback_title_artist(&path);
-            let title = meta
-                .as_ref()
-                .and_then(|m| m.title.clone())
-                .unwrap_or(fb_title);
-            let artist = meta
-                .as_ref()
-                .and_then(|m| m.artist.clone())
-                .or(fb_artist);
-            let duration_sec = meta.as_ref().and_then(|m| m.duration_sec);
+            let (title, artist, duration_sec) = read_display_metadata(&path);
 
             let mut entry = LibraryEntry {
                 path: key.clone(),
@@ -208,6 +258,13 @@ impl LibraryIndex {
                 status: LibraryTrackStatus::Pending,
                 error: None,
                 added_at_ms: base_ts.saturating_add(idx as u64),
+                content_hash: fingerprint_file(&path).ok(),
+                stem_status: StemStatus::NotSplit,
+                stem_progress: None,
+                stem_stage: None,
+                stem_provider: None,
+                stem_error: None,
+                stem_files: None,
             };
 
             if let Ok(Some(cached)) = cache.try_load_cached(title, &path) {
@@ -294,6 +351,8 @@ impl LibraryIndex {
         let mut ready = 0usize;
         let mut failed = 0usize;
         let mut analyzing = None;
+        let mut stem_splitting = None;
+        let mut stem_queued = 0usize;
         for t in &tracks {
             match t.status {
                 LibraryTrackStatus::Pending => pending += 1,
@@ -304,6 +363,14 @@ impl LibraryIndex {
                 LibraryTrackStatus::Ready => ready += 1,
                 LibraryTrackStatus::Failed => failed += 1,
             }
+            match t.stem_status {
+                StemStatus::Queued => stem_queued += 1,
+                StemStatus::Splitting => {
+                    stem_queued += 1;
+                    stem_splitting = Some(t.title.clone());
+                }
+                _ => {}
+            }
         }
         let total = tracks.len();
         LibrarySnapshot {
@@ -313,6 +380,118 @@ impl LibraryIndex {
             analyzing,
             ready,
             failed,
+            stem_splitting,
+            stem_queued,
+        }
+    }
+
+    pub fn refresh_stem_cache(&mut self, stem_cache: &StemCache) {
+        for entry in self.entries.values_mut() {
+            populate_stem_cache_state(entry, Some(stem_cache));
+        }
+        self.persist();
+    }
+
+    /// Queues a track by filesystem path for background stem splitting (importing it if missing).
+    /// Returns `true` if a new split job was queued.
+    pub fn request_stem_split(
+        &mut self,
+        path: &Path,
+        cache: &AnalysisCache,
+        stem_cache: &StemCache,
+    ) -> Result<LibraryEntry, String> {
+        let norm = normalize_path(path);
+        let key = norm.to_string_lossy().into_owned();
+        if !self.entries.contains_key(&key) {
+            if !is_flac_file(&norm) {
+                return Err(format!("Track file is not a valid .flac: {}", norm.display()));
+            }
+            self.import_paths(cache, std::slice::from_ref(&norm));
+        }
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return Err(format!("Track not found: {}", norm.display()));
+        };
+        populate_stem_cache_state(entry, Some(stem_cache));
+        if entry.stem_status == StemStatus::Ready {
+            let out = entry.clone();
+            self.persist();
+            return Ok(out);
+        }
+        if entry.stem_status != StemStatus::Splitting {
+            entry.stem_status = StemStatus::Queued;
+            entry.stem_progress = Some(0.0);
+            entry.stem_stage = Some("Queued".into());
+            entry.stem_error = None;
+        }
+        let out = entry.clone();
+        self.persist();
+        Ok(out)
+    }
+
+    pub fn next_stem_pending(&mut self) -> Option<(String, String)> {
+        let next_key = self
+            .entries
+            .values()
+            .filter(|e| e.stem_status == StemStatus::Queued)
+            .min_by(|a, b| a.added_at_ms.cmp(&b.added_at_ms).then(a.path.cmp(&b.path)))
+            .map(|e| e.path.clone())?;
+        let entry = self.entries.get_mut(&next_key)?;
+        if entry.content_hash.is_none() {
+            entry.content_hash = fingerprint_file(Path::new(&entry.path)).ok();
+        }
+        let hash = entry.content_hash.clone()?;
+        entry.stem_status = StemStatus::Splitting;
+        entry.stem_progress = Some(0.0);
+        entry.stem_stage = Some("Starting…".into());
+        entry.stem_error = None;
+        Some((next_key, hash))
+    }
+
+    pub fn update_stem_progress(
+        &mut self,
+        path: &str,
+        progress: Option<f32>,
+        stage: String,
+        provider: Option<ExecutionProviderKind>,
+    ) {
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.stem_status = StemStatus::Splitting;
+            if let Some(p) = progress {
+                entry.stem_progress = Some(p.clamp(0.0, 1.0));
+            }
+            entry.stem_stage = Some(stage);
+            if let Some(prov) = provider {
+                entry.stem_provider = Some(prov.label().to_string());
+            }
+        }
+    }
+
+    pub fn mark_stem_ready(&mut self, path: &str, cached: &mix_stems::CachedStems) {
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.content_hash = Some(cached.metadata.content_hash.clone());
+            entry.stem_status = StemStatus::Ready;
+            entry.stem_progress = Some(1.0);
+            entry.stem_stage = None;
+            entry.stem_provider = Some(cached.metadata.provider.label().to_string());
+            entry.stem_error = None;
+            entry.stem_files = Some(
+                cached
+                    .files
+                    .iter()
+                    .map(|(k, p)| (*k, p.to_string_lossy().into_owned()))
+                    .collect(),
+            );
+            self.persist();
+        }
+    }
+
+    pub fn mark_stem_failed(&mut self, path: &str, err: String) {
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.stem_status = StemStatus::Failed;
+            entry.stem_progress = None;
+            entry.stem_stage = None;
+            entry.stem_error = Some(err);
+            self.persist();
         }
     }
 }

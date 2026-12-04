@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { curveShape } from '../src/lib/curves.ts';
+import {
+  curveShape,
+  curveTypeForTension,
+  draggedSCurveTension,
+  formatDslCurveForTension,
+  initialCurveTension,
+  perpendicularDistToSegmentLine,
+} from '../src/lib/curves.ts';
 import {
   DECK_DEFAULT_HEIGHT,
   DECK_MAX_HEIGHT,
@@ -34,6 +41,12 @@ import { computeSyncedMoves, toggleSelectionId } from '../src/lib/placementSelec
 import { encodePeakTexel, packedTextureDimensions } from '../src/lib/glWaveform.ts';
 import { buildSongColorMap, songColorByIndex } from '../src/lib/songColors.ts';
 import {
+  formatDeckClipLabel,
+  formatTrackDisplayName,
+  parseTrackPath,
+  resolveTrackNameParts,
+} from '../src/lib/trackLabel.ts';
+import {
   EFFECT_CONTROLS,
   MANIP_SPECS,
   formatBarBeat,
@@ -56,6 +69,32 @@ test('curveShape evaluates Linear, SCurve, Step, Exponential, and Logarithmic se
 
   assert.ok(Math.abs(curveShape({ Exponential: { tension: 2 } }, 0.5) - 0.25) < 1e-12);
   assert.ok(Math.abs(curveShape({ Logarithmic: { tension: 2 } }, 0.5) - 0.75) < 1e-12);
+
+  assert.ok(Math.abs(curveShape({ SCurveWeighted: { tension: 1 } }, 0.25) - 0.25) < 1e-12);
+  assert.ok(Math.abs(curveShape({ SCurveWeighted: { tension: 3 } }, 0.5) - 0.5) < 1e-12);
+  assert.ok(curveShape({ SCurveWeighted: { tension: 3 } }, 0.25) < 0.05);
+  assert.ok(curveShape({ SCurveWeighted: { tension: 3 } }, 0.75) > 0.95);
+
+  // Dragging away from center increases S-curve tension; returning near center snaps back to Linear.
+  assert.equal(initialCurveTension('Linear'), 1);
+  assert.equal(perpendicularDistToSegmentLine(50, 50, 0, 100, 100, 0), 0);
+  const tOut = draggedSCurveTension({
+    initialTension: 1,
+    startDistPx: 0,
+    currentDistPx: 56,
+  });
+  assert.equal(tOut, 3);
+  assert.deepEqual(curveTypeForTension(tOut), { SCurveWeighted: { tension: 3 } });
+  assert.equal(formatDslCurveForTension(tOut), 's_curve(3.00)');
+
+  const tBack = draggedSCurveTension({
+    initialTension: 3,
+    startDistPx: 56,
+    currentDistPx: 3,
+  });
+  assert.equal(tBack, 1);
+  assert.equal(curveTypeForTension(tBack), 'Linear');
+  assert.equal(formatDslCurveForTension(tBack), null);
 });
 
 test('targetDeck identifies deck vs mix-wide targets', () => {
@@ -645,4 +684,102 @@ test('findNearestKeyframeHit selects the closest point even when points sit with
     valToY,
   );
   assert.equal(miss, null);
+});
+
+test('trackLabel formats aesthetic <song_name> - <artist_name> - <bpm> - <key> labels and stem names', () => {
+  assert.deepEqual(parseTrackPath('/music/Tinashe - Melatonin.flac'), {
+    title: 'Melatonin',
+    artist: 'Tinashe',
+    stemLabel: null,
+  });
+  assert.deepEqual(parseTrackPath('/cache/stems/abc123/vocals.flac'), {
+    title: null,
+    artist: null,
+    stemLabel: 'Vocals',
+  });
+
+  const label = formatDeckClipLabel({
+    trackId: 'tinashe___melatonin__explicit__4',
+    asset: {
+      id: 'tinashe___melatonin__explicit__4',
+      path: '/music/Tinashe - Melatonin.flac',
+      title: 'Melatonin',
+      artist: 'Tinashe',
+      duration_samples: 44100 * 180,
+      sample_rate: 44100,
+      integrated_lufs: -9.5,
+      beatgrid: {
+        bpm: 124.0,
+        first_downbeat_sec: 0.1,
+        time_signature: [4, 4],
+        key: '8A',
+      },
+    },
+    mixBpm: 140.0,
+  });
+
+  assert.equal(label.displayName, 'Melatonin - Tinashe');
+  assert.equal(label.bpmLabel, '124.0 → 140.0 BPM (+12.9%)');
+  assert.equal(label.keyLabel, '8A');
+  assert.equal(label.fullText, 'Melatonin - Tinashe - 124.0 → 140.0 BPM (+12.9%) - 8A');
+
+  const stemClip = formatDeckClipLabel({
+    trackId: 'tinashe___melatonin_vocals',
+    asset: {
+      id: 'tinashe___melatonin_vocals',
+      path: '/cache/stems/abc123/vocals.flac',
+      title: 'vocals',
+      artist: null,
+      duration_samples: 44100 * 180,
+      sample_rate: 44100,
+      integrated_lufs: -12.0,
+      beatgrid: {
+        bpm: 124.0,
+        first_downbeat_sec: 0.1,
+        time_signature: [4, 4],
+        key: '8A',
+      },
+    },
+    mixBpm: 124.0,
+    libraryTracks: [
+      {
+        path: '/music/Tinashe - Melatonin.flac',
+        title: 'Melatonin',
+        artist: 'Tinashe',
+        duration_sec: 180,
+        bpm: 124.0,
+        first_downbeat_sec: 0.1,
+        key: '8A',
+        integrated_lufs: -9.5,
+        status: 'Ready',
+        error: null,
+        added_at_ms: 1,
+        stem_status: 'Ready',
+        stem_files: {
+          vocals: '/cache/stems/abc123/vocals.flac',
+        },
+      },
+    ],
+  });
+
+  assert.equal(stemClip.displayName, 'Melatonin (Vocals) - Tinashe');
+  assert.equal(stemClip.fullText, 'Melatonin (Vocals) - Tinashe - 124.0 BPM - 8A');
+  assert.equal(
+    formatTrackDisplayName({
+      trackId: 'solo_track',
+      asset: {
+        id: 'solo_track',
+        path: '/music/Untitled Jam.flac',
+        duration_samples: 0,
+        sample_rate: 44100,
+        integrated_lufs: -14,
+        beatgrid: { bpm: 128, first_downbeat_sec: 0, time_signature: [4, 4], key: null },
+      },
+    }),
+    'Untitled Jam',
+  );
+  assert.equal(
+    resolveTrackNameParts({ trackId: 'my_custom_clip_2' }).songName,
+    'my custom clip 2',
+  );
 });

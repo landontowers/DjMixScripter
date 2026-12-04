@@ -12,8 +12,9 @@ Design docs: [feasibility](docs/FEASIBILITY.md), [backend](docs/BACKEND_DESIGN.m
 
 ## Prerequisites
 
-Both platforms need **Rust 1.85+** (via [rustup](https://rustup.rs)), **Node.js 20+**,
-`pkg-config`, and **librubberband 3.0 or newer** (the R3 time-stretch engine).
+Both platforms need **Rust 1.85+** (via [rustup](https://rustup.rs)) and **Node.js 20+**.
+Rubber Band (v4.0.0) is compiled statically from `crates/mix-dsp/vendor/rubberband` by default
+(set `DJMIX_SYSTEM_RUBBERBAND=1` to link system `librubberband >= 3.0.0` via `pkg-config` instead).
 
 rustup installs `cargo` into `~/.cargo/bin`. If a new shell can't find it, run
 `source "$HOME/.cargo/env"` (or add that line to your shell profile).
@@ -22,38 +23,39 @@ rustup installs `cargo` into `~/.cargo/bin`. If a new shell can't find it, run
 
 ```sh
 xcode-select --install          # C toolchain, if not already installed
-brew install pkgconf rubberband node
+brew install node
 ```
 
 ### Linux
 
-The desktop app needs Tauri's WebKitGTK prerequisites; preview playback needs the ALSA headers.
+The desktop app needs Tauri's WebKitGTK prerequisites; preview playback needs ALSA headers,
+and optional GPU stem separation uses Vulkan drivers (`vulkan-icd-loader` + GPU driver; falls back to CPU otherwise).
 See [Tauri's Linux prerequisites](https://v2.tauri.app/start/prerequisites/#linux) for other
 distributions.
 
-Debian / Ubuntu (Ubuntu 24.04 or newer: older releases ship Rubber Band 2.x):
+Debian / Ubuntu (22.04+):
 
 ```sh
-sudo apt install build-essential pkg-config librubberband-dev libasound2-dev \
-  libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+sudo apt install build-essential pkg-config libasound2-dev \
+  libwebkit2gtk-4.1-dev libxdo-dev libappindicator3-dev librsvg2-dev patchelf
 ```
 
 Fedora:
 
 ```sh
-sudo dnf install rubberband-devel alsa-lib-devel pkgconf-pkg-config \
-  webkit2gtk4.1-devel openssl-devel libappindicator-gtk3-devel librsvg2-devel libxdo-devel
+sudo dnf install alsa-lib-devel pkgconf-pkg-config \
+  webkit2gtk4.1-devel libappindicator-gtk3-devel librsvg2-devel libxdo-dev patchelf
 sudo dnf group install c-development
 ```
 
 Arch:
 
 ```sh
-sudo pacman -S --needed base-devel pkgconf rubberband alsa-lib \
-  webkit2gtk-4.1 openssl appmenu-gtk-module libappindicator-gtk3 librsvg xdotool
+sudo pacman -S --needed base-devel pkgconf alsa-lib \
+  webkit2gtk-4.1 appmenu-gtk-module libappindicator-gtk3 librsvg xdotool patchelf
 ```
 
-## Build, test, run
+## Build, test, run, and package
 
 ```sh
 npm --prefix ui ci
@@ -63,6 +65,9 @@ cargo test --workspace
 cargo run --release -p mix-tauri   # desktop app
 cargo run --release -p mix-cli -- check examples/my_set.mix
 cargo run --release -p mix-cli -- render examples/my_set.mix   # -> exports/my_set/
+
+# Build installable OS bundles (.dmg/.app on macOS, .deb/.AppImage on Linux):
+(cd crates/mix-tauri && ../../ui/node_modules/.bin/tauri build)
 ```
 
 Rebuild `ui/dist` after changing anything under `ui/`. The tests synthesize their own audio, so

@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use mix_analysis::{AnalysisCache, DecodedFlac, PeakBucket, WaveformPeaks, encode_flac_24bit};
 use mix_dsl::{AstPatch, apply_patch, compile_script, parse_script};
+use mix_stems::StemCache;
 use mix_types::{CompiledMix, MixError, TrackAsset};
 use serde::{Deserialize, Serialize};
 
 use crate::metadata::export_metadata;
 use crate::player::play_audio_blocking;
 use crate::renderer::{
-    MixPlaybackEngine, RenderOptions, ensure_placed_tracks_decoded, render_mix_range,
+    DEFAULT_MAX_CACHED_TRACKS, DecodedTrackStems, MixPlaybackEngine, RenderOptions,
+    ensure_placed_tracks_stems_decoded, ensure_window_tracks_decoded, render_mix_range_with_stems,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,24 +25,32 @@ pub struct ProjectSnapshot {
 /// Transport-agnostic backend service API used by `mix-cli` and the future Tauri GUI.
 pub struct EngineService {
     cache: AnalysisCache,
+    stem_cache: StemCache,
     peaks: HashMap<String, WaveformPeaks>,
     decoded_tracks: HashMap<String, Arc<DecodedFlac>>,
+    stems_decoded: HashMap<String, DecodedTrackStems>,
     script_path: Option<PathBuf>,
     script_text: String,
     compiled: Option<CompiledMix>,
     live_mix: Arc<std::sync::RwLock<(u64, CompiledMix)>>,
+    live_stems: Arc<std::sync::RwLock<(u64, HashMap<String, DecodedTrackStems>)>>,
 }
 
 impl EngineService {
     pub fn new(cache_dir: PathBuf) -> Result<Self, MixError> {
+        let stem_cache =
+            StemCache::new(cache_dir.clone()).map_err(|e| MixError::DspInit(e.to_string()))?;
         Ok(Self {
             cache: AnalysisCache::new(cache_dir)?,
+            stem_cache,
             peaks: HashMap::new(),
             decoded_tracks: HashMap::new(),
+            stems_decoded: HashMap::new(),
             script_path: None,
             script_text: String::new(),
             compiled: None,
             live_mix: Arc::new(std::sync::RwLock::new((0, CompiledMix::default()))),
+            live_stems: Arc::new(std::sync::RwLock::new((0, HashMap::new()))),
         })
     }
 
@@ -111,7 +121,8 @@ impl EngineService {
         on_progress: Option<&mut dyn FnMut(f64)>,
     ) -> Result<(), MixError> {
         let mix = self.compiled()?;
-        let audio = render_mix_range(mix, 0.0, None, opts, on_progress)?;
+        let audio =
+            render_mix_range_with_stems(mix, 0.0, None, opts, Some(&self.stem_cache), on_progress)?;
         encode_flac_24bit(output_flac, audio.sample_rate, &audio.left, &audio.right)
     }
 
@@ -123,7 +134,14 @@ impl EngineService {
         opts: &RenderOptions,
     ) -> Result<(), MixError> {
         let mix = self.compiled()?;
-        let audio = render_mix_range(mix, start_sec, Some(end_sec), opts, None)?;
+        let audio = render_mix_range_with_stems(
+            mix,
+            start_sec,
+            Some(end_sec),
+            opts,
+            Some(&self.stem_cache),
+            None,
+        )?;
         encode_flac_24bit(output_flac, audio.sample_rate, &audio.left, &audio.right)
     }
 
@@ -134,7 +152,8 @@ impl EngineService {
         opts: &RenderOptions,
     ) -> Result<(), MixError> {
         let mix = self.compiled()?;
-        let audio = render_mix_range(mix, start_sec, end_sec, opts, None)?;
+        let audio =
+            render_mix_range_with_stems(mix, start_sec, end_sec, opts, Some(&self.stem_cache), None)?;
         play_audio_blocking(&audio)
     }
 
@@ -156,12 +175,48 @@ impl EngineService {
         opts: RenderOptions,
     ) -> Result<MixPlaybackEngine, MixError> {
         let mix = self.compiled()?.clone();
-        ensure_placed_tracks_decoded(&mix, &mut self.decoded_tracks)?;
+        let lookahead_end = end_sec.unwrap_or(start_sec + 30.0).min(start_sec + 30.0);
+        ensure_window_tracks_decoded(
+            &mix,
+            (start_sec - 2.0).max(0.0),
+            lookahead_end,
+            DEFAULT_MAX_CACHED_TRACKS,
+            &mut self.decoded_tracks,
+            Some((&self.stem_cache, &mut self.stems_decoded)),
+        )?;
         let rev = self.live_mix.read().map(|g| g.0).unwrap_or(0);
+        let stems_rev = self.live_stems.read().map(|g| g.0).unwrap_or(0);
+        if let Ok(mut sg) = self.live_stems.write() {
+            sg.1 = self.stems_decoded.clone();
+        }
         let engine =
             MixPlaybackEngine::new(mix, self.decoded_tracks.clone(), start_sec, end_sec, opts)?
-                .with_live_mix(rev, Arc::clone(&self.live_mix));
+                .with_live_mix(rev, Arc::clone(&self.live_mix))
+                .with_stems(self.stems_decoded.clone())
+                .with_stem_cache(self.stem_cache.clone())
+                .with_live_stems(stems_rev, Arc::clone(&self.live_stems));
         Ok(engine)
+    }
+
+    /// Re-checks cached stems for resident tracks in the current project and pushes updates to live playback.
+    pub fn refresh_stems(&mut self) -> Result<(), MixError> {
+        let Some(mix) = self.compiled.clone() else {
+            return Ok(());
+        };
+        let warm_ids: Vec<String> = self.decoded_tracks.keys().cloned().collect();
+        let mut warm_mix = mix;
+        warm_mix.placements.retain(|p| warm_ids.contains(&p.track_id));
+        ensure_placed_tracks_stems_decoded(
+            &warm_mix,
+            &self.stem_cache,
+            &self.decoded_tracks,
+            &mut self.stems_decoded,
+        )?;
+        if let Ok(mut guard) = self.live_stems.write() {
+            guard.0 = guard.0.wrapping_add(1);
+            guard.1 = self.stems_decoded.clone();
+        }
+        Ok(())
     }
 
     pub fn render_slice_audio(
@@ -171,7 +226,7 @@ impl EngineService {
         opts: &RenderOptions,
     ) -> Result<crate::renderer::RenderedAudio, MixError> {
         let mix = self.compiled()?;
-        render_mix_range(mix, start_sec, end_sec, opts, None)
+        render_mix_range_with_stems(mix, start_sec, end_sec, opts, Some(&self.stem_cache), None)
     }
 
     /// Re-bins cached `WaveformPeaks` for `track_id` into `target_buckets` for GUI rendering.
@@ -266,9 +321,25 @@ impl EngineService {
         let prev_sr = self.compiled.as_ref().map(|c| c.sample_rate);
         if prev_sr != Some(compiled.sample_rate) {
             self.decoded_tracks.clear();
+            self.stems_decoded.clear();
         } else {
             self.decoded_tracks
                 .retain(|id, _| compiled.tracks.contains_key(id));
+            self.stems_decoded
+                .retain(|id, _| compiled.tracks.contains_key(id));
+        }
+
+        if !self.decoded_tracks.is_empty() {
+            let _ = ensure_placed_tracks_stems_decoded(
+                &compiled,
+                &self.stem_cache,
+                &self.decoded_tracks,
+                &mut self.stems_decoded,
+            );
+        }
+        if let Ok(mut sg) = self.live_stems.write() {
+            sg.0 = sg.0.wrapping_add(1);
+            sg.1 = self.stems_decoded.clone();
         }
 
         self.script_text = text.to_string();

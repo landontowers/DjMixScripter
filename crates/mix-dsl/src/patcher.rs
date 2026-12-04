@@ -32,6 +32,12 @@ pub enum AstPatch {
         left: AstOrigin,
         right: AstOrigin,
     },
+    /// Updates the curve shape on a connected segment (`left` -> `right`).
+    SetSegmentCurve {
+        left: AstOrigin,
+        right: AstOrigin,
+        curve: Option<String>,
+    },
     /// Connects an existing isolated point / ramp endpoint `anchor` to a newly clicked point.
     ExtendFromPoint {
         anchor: AstOrigin,
@@ -67,6 +73,9 @@ pub fn apply_patch(src: &str, patch: &AstPatch) -> Result<String, DslError> {
         AstPatch::ConnectKeyframes { left, right } => {
             return crate::song_edit::connect_keyframes(src, left, right);
         }
+        AstPatch::SetSegmentCurve { left, right, curve } => {
+            return crate::song_edit::set_segment_curve(src, left, right, curve.as_deref());
+        }
         AstPatch::ExtendFromPoint {
             anchor,
             replacement,
@@ -82,6 +91,7 @@ pub fn apply_patch(src: &str, patch: &AstPatch) -> Result<String, DslError> {
         | AstPatch::DeleteStatements { .. }
         | AstPatch::InsertRampPoint { .. }
         | AstPatch::ConnectKeyframes { .. }
+        | AstPatch::SetSegmentCurve { .. }
         | AstPatch::ExtendFromPoint { .. } => unreachable!(),
         AstPatch::ReplaceSpan {
             byte_start,

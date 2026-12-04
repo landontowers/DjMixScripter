@@ -1,10 +1,10 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DjMixScripter",
-  "version": "0.1.0",
-  "identifier": "com.djmixscripter.app",
+  "version": "0.1.0-alpha.1",
+  "identifier": "com.djmixscripter.studio",
   "build": {
-    "beforeBuildCommand": "npm --prefix ../../ui run build",
+    "beforeBuildCommand": "npm --prefix ../ui run build",
     "frontendDist": "../../ui/dist"
   },
   "app": {
@@ -12,13 +12,18 @@
       {
         "title": "DjMixScripter",
         "width": 1360,
-        "height": 840
+        "height": 840,
+        "dragDropEnabled": false
       }
     ]
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "Music",
+    "shortDescription": "Offline, script-driven DJ set mixer with bidirectional timeline GUI",
+    "longDescription": "DjMixScripter mixes FLAC tracks along a bars-and-beats timeline with hardware-accelerated stem separation, automated EQ/filters/FX, and 24-bit FLAC + CUE export.",
+    "license": "GPL-3.0-or-later",
     "icon": [
       "icons/icon.png",
       "icons/128x128@2x.png",
@@ -26,6 +31,17 @@
       "icons/32x32.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libasound2",
+          "libwebkit2gtk-4.1-0"
+        ]
+      }
+    }
   }
 }

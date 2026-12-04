@@ -64,11 +64,32 @@ enum Command {
 }
 
 fn default_cache_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".cache")
-        .join("djmixscripter")
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let legacy = home.join(".cache").join("djmixscripter");
+            if legacy.exists() {
+                return legacy;
+            }
+            return home
+                .join("Library")
+                .join("Caches")
+                .join("com.djmixscripter.studio");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            return xdg.join("djmixscripter");
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            return home.join(".cache").join("djmixscripter");
+        }
+    }
+    std::env::temp_dir().join("djmixscripter")
 }
 
 fn run(cli: Cli) -> Result<(), String> {

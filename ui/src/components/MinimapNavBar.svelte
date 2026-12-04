@@ -1,5 +1,6 @@
 <script lang="ts">
   import { DEFAULT_SONG_COLOR, buildSongColorMap } from '../lib/songColors';
+  import { formatDeckClipLabel } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
 
@@ -157,10 +158,23 @@
         {@const rowH = 100 / Math.max(1, decks.length)}
         {@const isSelected = projectStore.isPlacementSelected(p.id)}
         {@const sc = songColors.get(p.track_id) ?? DEFAULT_SONG_COLOR}
+        {@const asset = projectStore.snapshot.compiled.tracks[p.track_id]}
+        {@const clipPlayBpm =
+          p.sync_mode === 'FreeRun'
+            ? (asset?.beatgrid.bpm ?? projectStore.snapshot.compiled.initial_bpm)
+            : projectStore.snapshot.compiled.tempo_mode === 'Manual'
+              ? projectStore.snapshot.compiled.initial_bpm
+              : (p.target_bpm ?? projectStore.snapshot.compiled.initial_bpm)}
+        {@const clipText = formatDeckClipLabel({
+          trackId: p.track_id,
+          asset,
+          mixBpm: clipPlayBpm,
+          libraryTracks: projectStore.library?.tracks,
+        }).fullText}
         <div
           class="mm-clip"
           class:selected={isSelected}
-          title={`${p.track_id} (Deck ${p.deck})`}
+          title={`${clipText} (Deck ${p.deck})`}
           style:top={`calc(${dIdx * rowH}% + 2px)`}
           style:height={`calc(${rowH}% - 4px)`}
           style:left={`${(p.set_start_beat / maxBeats) * 100}%`}

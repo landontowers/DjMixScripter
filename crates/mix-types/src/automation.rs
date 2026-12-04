@@ -27,6 +27,10 @@ pub enum CurveType {
     #[default]
     Linear,
     SCurve,
+    /// Symmetric S-curve whose steepness scales with `tension` (`1.0` = linear, `> 1.0` = steeper S).
+    SCurveWeighted {
+        tension: f64,
+    },
     Exponential {
         tension: f64,
     },
@@ -43,6 +47,16 @@ impl CurveType {
         match *self {
             CurveType::Linear => u,
             CurveType::SCurve => 0.5 - 0.5 * (std::f64::consts::PI * u).cos(),
+            CurveType::SCurveWeighted { tension } => {
+                let p = tension.clamp(0.1, 16.0);
+                if (p - 1.0).abs() < 1e-6 || u <= 0.0 || u >= 1.0 {
+                    u
+                } else {
+                    let a = u.powf(p);
+                    let b = (1.0 - u).powf(p);
+                    a / (a + b)
+                }
+            }
             CurveType::Exponential { tension } => {
                 let p = tension.max(0.01);
                 u.powf(p)
@@ -283,6 +297,10 @@ mod tests {
         assert!((CurveType::Linear.shape(1.5) - 1.0).abs() < 1e-9);
         assert!((CurveType::Exponential { tension: 2.0 }.shape(0.5) - 0.25).abs() < 1e-9);
         assert!((CurveType::Logarithmic { tension: 2.0 }.shape(0.5) - 0.75).abs() < 1e-9);
+        assert!((CurveType::SCurveWeighted { tension: 1.0 }.shape(0.25) - 0.25).abs() < 1e-9);
+        assert!((CurveType::SCurveWeighted { tension: 3.0 }.shape(0.5) - 0.5).abs() < 1e-9);
+        assert!(CurveType::SCurveWeighted { tension: 3.0 }.shape(0.25) < 0.05);
+        assert!(CurveType::SCurveWeighted { tension: 3.0 }.shape(0.75) > 0.95);
         assert!((CurveType::Step.shape(0.99) - 0.0).abs() < 1e-9);
         assert!((CurveType::Step.shape(1.0) - 1.0).abs() < 1e-9);
 

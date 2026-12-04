@@ -4,7 +4,14 @@
   import DeckHeaderColumn from './DeckHeaderColumn.svelte';
   import MinimapNavBar from './MinimapNavBar.svelte';
   import { MANIP_SPECS, type ManipSpec } from '../lib/manipSpecs';
-  import { curveShape } from '../lib/curves';
+  import {
+    curveShape,
+    curveTypeForTension,
+    draggedSCurveTension,
+    formatDslCurveForTension,
+    initialCurveTension,
+    perpendicularDistToSegmentLine,
+  } from '../lib/curves';
   import { draggedDeckHeight, hitDeckBoundary } from '../lib/deckLayout';
   import {
     canDrawInitialPoints,
@@ -21,6 +28,7 @@
   import { selectEffectsInRange, targetDeck, type EffectSelection } from '../lib/effectRange';
   import { WebGlWaveformRenderer, type GlClipDraw } from '../lib/glWaveform';
   import { buildSongColorMap, songColorByIndex } from '../lib/songColors';
+  import { formatDeckClipLabel } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import type { AstOrigin, AutomationTrack, Keyframe, TrackPlacement } from '../ipc/types';
@@ -124,6 +132,29 @@
         startY: number;
         hasDragged: boolean;
         insertSegment: { left: Keyframe; right: Keyframe };
+      }
+    | {
+        mode: 'curve';
+        deckId: string;
+        spec: ManipSpec;
+        left: Keyframe;
+        right: Keyframe;
+        x0: number;
+        yA: number;
+        x1: number;
+        yB: number;
+        initialTension: number;
+        startDistPx: number;
+        tension: number;
+        cursorX: number;
+        cursorY: number;
+        minBeat: number;
+        maxBeat: number;
+        beat: number;
+        norm: number;
+        startX: number;
+        startY: number;
+        hasDragged: boolean;
       }
     | null
   >(null);
@@ -867,27 +898,54 @@
             }
           }
 
-          // Clip title pill badge with live playback BPM and native stretch %
-          const trackBpm = asset?.beatgrid.bpm;
-          let label = p.track_id;
-          if (trackBpm && trackBpm > 0) {
-            const mixBpmAtStart = evalMixBpmAtBeat(startBeat);
-            const pct = ((mixBpmAtStart - trackBpm) / trackBpm) * 100;
-            label =
-              Math.abs(pct) >= 0.1
-                ? `${p.track_id} • ${mixBpmAtStart.toFixed(1)} BPM (file ${trackBpm.toFixed(1)}, ${pct > 0 ? '+' : ''}${pct.toFixed(1)}%)`
-                : `${p.track_id} • ${mixBpmAtStart.toFixed(1)} BPM`;
-          }
+          // Clip title pill badge: <song_name> - <artist_name> - <bpm> - <key>
+          const clipPlayBpm =
+            p.sync_mode === 'FreeRun'
+              ? (asset?.beatgrid.bpm ?? evalMixBpmAtBeat(startBeat))
+              : snap.compiled.tempo_mode === 'Manual'
+                ? (snap.compiled.initial_bpm ?? projectStore.currentBpm)
+                : (p.target_bpm ?? evalMixBpmAtBeat(startBeat));
+          const clipInfo = formatDeckClipLabel({
+            trackId: p.track_id,
+            asset,
+            mixBpm: clipPlayBpm,
+            libraryTracks: projectStore.library?.tracks,
+          });
           const pillX = Math.max(6, x0 + 6);
-          if (pillX < x0 + w - 24) {
-            const textW = ctx.measureText(label).width;
-            const pillW = Math.min(textW + 19, x0 + w - pillX);
-            ctx.fillStyle = 'rgba(9, 9, 11, 0.82)';
+          const maxPillW = x0 + w - pillX + 2;
+          if (pillX < x0 + w - 24 && maxPillW > 18) {
+            const prefixText = clipInfo.keyLabel ? `${clipInfo.prefixText} - ` : clipInfo.prefixText;
+            const prefixW = ctx.measureText(prefixText).width;
+            const keyPadX = 5;
+            const keyGap = 2;
+            const keyW = clipInfo.keyLabel ? ctx.measureText(clipInfo.keyLabel).width + keyPadX * 2 : 0;
+            const totalW = 11 + prefixW + (clipInfo.keyLabel ? keyW + keyGap : 0) + 5;
+            const pillW = Math.min(totalW, maxPillW);
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(pillX - 3, clipTop + 4, pillW, 15);
+            ctx.clip();
+
+            ctx.fillStyle = 'rgba(9, 9, 11, 0.84)';
             ctx.fillRect(pillX - 3, clipTop + 4, pillW, 15);
             ctx.fillStyle = sc.hex;
             ctx.fillRect(pillX, clipTop + 8, 7, 7);
             ctx.fillStyle = '#f4f4f5';
-            ctx.fillText(label, pillX + 11, clipTop + 15);
+            ctx.fillText(prefixText, pillX + 11, clipTop + 15);
+
+            if (clipInfo.keyLabel) {
+              const keyX = pillX + 11 + prefixW + keyGap;
+              ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
+              ctx.fillRect(keyX, clipTop + 5, keyW, 13);
+              ctx.strokeStyle = 'rgba(52, 211, 153, 0.48)';
+              ctx.lineWidth = 1;
+              ctx.strokeRect(keyX + 0.5, clipTop + 5.5, keyW - 1, 12);
+              ctx.fillStyle = '#34d399';
+              ctx.fillText(clipInfo.keyLabel, keyX + keyPadX, clipTop + 15);
+            }
+
+            ctx.restore();
           }
 
           // Active Loop Region Amber Overlay
@@ -922,15 +980,37 @@
           if (!track || track.keyframes.length === 0) continue;
 
           // Connected curve segments only (disconnected points/gaps leave no line and no effect).
+          const activeCurveDrag =
+            draggingKf?.mode === 'curve' &&
+            draggingKf.deckId === deckId &&
+            draggingKf.spec.kind === spec.kind &&
+            draggingKf.hasDragged
+              ? draggingKf
+              : null;
           const pts = track.keyframes.map((kf) => {
             const isDragged = draggingKf?.mode === 'keyframe' && draggingKf.kf === kf;
+            const curveOverride =
+              activeCurveDrag && activeCurveDrag.left === kf
+                ? curveTypeForTension(activeCurveDrag.tension)
+                : kf.curve;
             return {
-              curve: kf.curve,
+              curve: curveOverride,
               beat: isDragged ? draggingKf!.beat : kf.time.beat,
               value: isDragged ? spec.fromNorm(draggingKf!.norm) : kf.value,
             };
           });
           const yOf = (value: number) => valToY(y0, laneH, spec.toNorm(value));
+          if (activeCurveDrag) {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(activeCurveDrag.x0, activeCurveDrag.yA);
+            ctx.lineTo(activeCurveDrag.x1, activeCurveDrag.yB);
+            ctx.stroke();
+            ctx.restore();
+          }
           ctx.strokeStyle = spec.color;
           ctx.lineWidth = 2;
           ctx.beginPath();
@@ -1174,13 +1254,18 @@
       ctx.restore();
     }
 
-    // Floating value @ beat tooltip during active keyframe drag
+    // Floating value @ beat or S-curve tension tooltip during active drag
     if (draggingKf) {
       const idx = Math.max(0, decks.indexOf(draggingKf.deckId));
       const y0 = idx * laneH;
-      const tx = beatToX(draggingKf.beat, pxPerBeat);
-      const ty = valToY(y0, laneH, draggingKf.norm);
-      const valText = `${draggingKf.spec.formatDisplay(draggingKf.spec.fromNorm(draggingKf.norm))} @ ${draggingKf.beat.toFixed(2)}b`;
+      const curveDrag = draggingKf.mode === 'curve' && draggingKf.hasDragged ? draggingKf : null;
+      const tx = curveDrag ? curveDrag.cursorX : beatToX(draggingKf.beat, pxPerBeat);
+      const ty = curveDrag ? curveDrag.cursorY : valToY(y0, laneH, draggingKf.norm);
+      const valText = curveDrag
+        ? curveDrag.tension <= 1.05
+          ? 'Linear (center)'
+          : `S-Curve ${curveDrag.tension.toFixed(2)}`
+        : `${draggingKf.spec.formatDisplay(draggingKf.spec.fromNorm(draggingKf.norm))} @ ${draggingKf.beat.toFixed(2)}b`;
       ctx.font = '10px ui-monospace, monospace';
       const tw = ctx.measureText(valText).width + 10;
       const bx = Math.max(4, Math.min(width - tw - 4, tx - tw * 0.5));
@@ -1680,17 +1765,17 @@
         return;
       }
 
-      // 2. Hit-test connected curve segments to insert an intermediate keyframe into an existing region.
+      // 2. Hit-test connected curve segments: drag sloped line to bend S-curve (Alt+drag or click to insert point).
       for (const spec of !mod && projectStore.activeManipulation !== 'all' ? specs : []) {
-        const track = projectStore.snapshot.compiled.automations.find((a) =>
+        let track = projectStore.snapshot.compiled.automations.find((a) =>
           spec.matches(a.target, deckId),
         );
         if (!track || track.keyframes.length < 2) continue;
 
         for (let i = 0; i < track.keyframes.length - 1; i++) {
           if (!isSegmentConnected(track, i)) continue;
-          const k0 = track.keyframes[i];
-          const k1 = track.keyframes[i + 1];
+          let k0 = track.keyframes[i];
+          let k1 = track.keyframes[i + 1];
 
           if (distToCurve(x, y, spec, y0, laneH, k0, k1, pxPerBeat) < 9) {
             const bounds = effectPlacementBounds(spec.kind, deckId, rawBeat, placements, maxBeats);
@@ -1700,6 +1785,56 @@
             if (minBeat > maxBeat) continue;
             const beat = Math.max(minBeat, Math.min(maxBeat, uiStore.snapBeat(rawBeat, e.altKey)));
             const norm = yToNorm(y0, laneH, y);
+            const isSlopedRamp =
+              Math.abs(spec.toNorm(k1.value) - spec.toNorm(k0.value)) >= 1e-3 &&
+              k0.curve !== 'Step';
+
+            if (!e.altKey && isSlopedRamp) {
+              const tplCallId = k0.origin?.template_call_id ?? k1.origin?.template_call_id;
+              if (tplCallId !== null && tplCallId !== undefined) {
+                await projectStore.patchAst({
+                  kind: 'UnrollTemplate',
+                  call_id: tplCallId,
+                });
+                track = projectStore.snapshot?.compiled.automations.find((a) =>
+                  spec.matches(a.target, deckId),
+                );
+                if (!track || !track.keyframes[i] || !track.keyframes[i + 1]) return;
+                k0 = track.keyframes[i];
+                k1 = track.keyframes[i + 1];
+              }
+              const x0 = beatToX(k0.time.beat, pxPerBeat);
+              const yA = valToY(y0, laneH, spec.toNorm(k0.value));
+              const x1 = beatToX(k1.time.beat, pxPerBeat);
+              const yB = valToY(y0, laneH, spec.toNorm(k1.value));
+              const initialTension = initialCurveTension(k0.curve);
+              const startDistPx = perpendicularDistToSegmentLine(x, y, x0, yA, x1, yB);
+
+              draggingKf = {
+                mode: 'curve',
+                deckId,
+                spec,
+                left: k0,
+                right: k1,
+                x0,
+                yA,
+                x1,
+                yB,
+                initialTension,
+                startDistPx,
+                tension: initialTension,
+                cursorX: x,
+                cursorY: y,
+                minBeat,
+                maxBeat,
+                beat,
+                norm,
+                startX: x,
+                startY: y,
+                hasDragged: false,
+              };
+              return;
+            }
 
             draggingKf = {
               mode: 'line',
@@ -2143,6 +2278,32 @@
       Math.min(draggingKf.maxBeat, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)),
     );
 
+    if (draggingKf.mode === 'curve') {
+      const currentDistPx = perpendicularDistToSegmentLine(
+        x,
+        y,
+        draggingKf.x0,
+        draggingKf.yA,
+        draggingKf.x1,
+        draggingKf.yB,
+      );
+      const tension = draggedSCurveTension({
+        initialTension: draggingKf.initialTension,
+        startDistPx: draggingKf.startDistPx,
+        currentDistPx,
+      });
+      draggingKf = {
+        ...draggingKf,
+        beat,
+        norm,
+        tension,
+        cursorX: x,
+        cursorY: y,
+        hasDragged: draggingKf.hasDragged || moved,
+      };
+      return;
+    }
+
     draggingKf = {
       ...draggingKf,
       beat,
@@ -2273,8 +2434,14 @@
           replacement: `${valStr} at ${time}`,
         });
       }
-    } else if (committed.mode === 'line' && projectStore.snapshot) {
-      const { left, right } = committed.insertSegment;
+    } else if (
+      (committed.mode === 'line' || (committed.mode === 'curve' && !committed.hasDragged)) &&
+      projectStore.snapshot
+    ) {
+      const { left, right } =
+        committed.mode === 'line'
+          ? committed.insertSegment
+          : { left: committed.left, right: committed.right };
       if (
         left.origin &&
         right.origin &&
@@ -2299,6 +2466,16 @@
           valStr,
           true,
         );
+      }
+    } else if (committed.mode === 'curve' && committed.hasDragged && projectStore.snapshot) {
+      const { left, right } = committed;
+      if (left.origin && right.origin) {
+        await projectStore.patchAst({
+          kind: 'SetSegmentCurve',
+          left: left.origin,
+          right: right.origin,
+          curve: formatDslCurveForTension(committed.tension),
+        });
       }
     }
   }
@@ -2365,7 +2542,21 @@
     const deck = decks[laneIdx];
     const pxPerBeat = rect.width / uiStore.visibleBeats;
     const beat = Math.max(0, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey));
-    void projectStore.addSongToDeck(flacPath, deck, beat);
+    let bpmOverride: number | null = null;
+    let downbeatOverride: number | null = null;
+    const parentMeta = e.dataTransfer?.getData('application/x-djmix-stem-parent');
+    if (parentMeta) {
+      try {
+        const parsed = JSON.parse(parentMeta);
+        if (typeof parsed.bpm === 'number') bpmOverride = parsed.bpm;
+        if (typeof parsed.first_downbeat_sec === 'number') {
+          downbeatOverride = parsed.first_downbeat_sec;
+        }
+      } catch {
+        // ignore malformed drag metadata
+      }
+    }
+    void projectStore.addSongToDeck(flacPath, deck, beat, bpmOverride, downbeatOverride);
   }
 
   async function handleColdNew() {
@@ -2431,9 +2622,10 @@
         oncontextmenu={deleteKeyframeAtPointer}
         ondblclick={deleteKeyframeAtPointer}
         ondragover={(e) => {
-          if (e.dataTransfer?.types.includes('application/x-djmix-track-path') && projectStore.snapshot) {
+          const types = e.dataTransfer ? Array.from(e.dataTransfer.types) : [];
+          if (types.includes('application/x-djmix-track-path') && projectStore.snapshot) {
             e.preventDefault();
-            e.dataTransfer.dropEffect = 'copy';
+            e.dataTransfer!.dropEffect = 'copy';
           }
         }}
         ondrop={handleLibraryDrop}

@@ -4,6 +4,7 @@ members = [
     "crates/mix-types",
     "crates/mix-dsp",
     "crates/mix-analysis",
+    "crates/mix-stems",
     "crates/mix-dsl",
     "crates/mix-engine",
     "crates/mix-cli",
