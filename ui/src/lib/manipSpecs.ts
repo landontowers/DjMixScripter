@@ -94,6 +94,37 @@ export const EFFECT_CONTROLS: Partial<Record<ManipSpec['kind'], FxControl[]>> = 
     { key: 'flanger_rate', field: 'flanger_rate_hz', label: 'LFO Rate', min: 0.05, max: 5, step: 0.05, format: (v) => `${v.toFixed(2)} Hz` },
     { key: 'flanger_feedback', field: 'flanger_feedback', label: 'Feedback', min: -0.85, max: 0.85, step: 0.01, format: pct },
   ],
+  'phaser.mix': [
+    { key: 'phaser_rate', field: 'phaser_rate_hz', label: 'Phaser Rate', min: 0.05, max: 5, step: 0.05, format: (v) => `${v.toFixed(2)} Hz` },
+    { key: 'phaser_feedback', field: 'phaser_feedback', label: 'Feedback', min: -0.85, max: 0.85, step: 0.01, format: pct },
+  ],
+  'chorus.mix': [
+    { key: 'chorus_rate', field: 'chorus_rate_hz', label: 'Chorus Rate', min: 0.05, max: 5, step: 0.05, format: (v) => `${v.toFixed(2)} Hz` },
+    { key: 'chorus_depth', field: 'chorus_depth_ms', label: 'Depth', min: 0.5, max: 12, step: 0.25, format: (v) => `${v.toFixed(1)} ms` },
+  ],
+  'duck.mix': [
+    { key: 'duck_rate', field: 'duck_rate_beats', label: 'Duck Interval', min: 0.25, max: 4, step: 0.25, format: beatLabel, presets: BEAT_PRESETS.filter((p) => p.value >= 0.25) },
+    { key: 'duck_release', field: 'duck_release', label: 'Release Curve', min: 0.15, max: 0.95, step: 0.01, format: pct },
+  ],
+  'autopan.mix': [
+    { key: 'autopan_rate', field: 'autopan_rate_beats', label: 'Sweep Period', min: 0.25, max: 8, step: 0.25, format: beatLabel, presets: BEAT_PRESETS.filter((p) => p.value >= 0.25) },
+  ],
+  'tremolo.mix': [
+    { key: 'tremolo_rate', field: 'tremolo_rate_beats', label: 'Tremolo Rate', min: 0.125, max: 4, step: 0.125, format: beatLabel, presets: BEAT_PRESETS },
+  ],
+  'send.shimmer': [
+    { key: 'shimmer_beats', field: 'shimmer_beats', label: 'Shimmer Time', min: 0.0625, max: 4, step: 0.0625, format: beatLabel, presets: BEAT_PRESETS },
+    { key: 'shimmer_feedback', field: 'shimmer_feedback', label: 'Shimmer Feedback', min: 0, max: 0.95, step: 0.01, format: pct },
+  ],
+  'riser.mix': [
+    { key: 'riser_res', field: 'riser_res', label: 'Sweep Resonance Q', min: 0.5, max: 8, step: 0.1, format: (v) => v.toFixed(1) },
+  ],
+  'lpf.mix': [
+    { key: 'lpf_res', field: 'lpf_res', label: 'LPF Resonance Q', min: 0.5, max: 8, step: 0.1, format: (v) => `${v.toFixed(1)} Q` },
+  ],
+  'hpf.mix': [
+    { key: 'hpf_res', field: 'hpf_res', label: 'HPF Resonance Q', min: 0.5, max: 8, step: 0.1, format: (v) => `${v.toFixed(1)} Q` },
+  ],
 };
 
 export const MANIP_SPECS: ManipSpec[] = [
@@ -135,6 +166,27 @@ export const MANIP_SPECS: ManipSpec[] = [
       const pct = Math.round(v * 100);
       return pct === 0 ? 'C' : pct < 0 ? `${Math.abs(pct)}L` : `${pct}R`;
     },
+  },
+  {
+    kind: 'pitch.shift',
+    category: 'Core',
+    label: 'Pitch Keyshift',
+    shortLabel: 'Keyshift',
+    color: '#a3e635',
+    pointColor: '#bef264',
+    defaultPhysical: 0,
+    defaultLabel: '0 st (Original)',
+    rangeLabel: '-12..+12 st',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'pitch' &&
+      t.DeckInsertFx.param === 'shift',
+    toNorm: (st) => Math.min(1, Math.max(0, (st + 12) / 24)),
+    fromNorm: (n) => Math.min(12, Math.max(-12, Math.min(1, Math.max(0, n)) * 24 - 12)),
+    formatDsl: (st) => `${Number(st.toFixed(2))}`,
+    formatDisplay: (st) => `${st > 0.05 ? '+' : ''}${st.toFixed(1)} st`,
   },
   {
     kind: 'eq.low',
@@ -186,6 +238,58 @@ export const MANIP_SPECS: ManipSpec[] = [
     fromNorm: (n) => Math.min(1, Math.max(0, n)),
     formatDsl: (v) => `${Math.round(v * 100)}%`,
     formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'lpf.mix',
+    category: 'Filter',
+    label: 'Low Pass Filter',
+    shortLabel: 'Low Pass',
+    color: '#22d3ee',
+    pointColor: '#67e8f9',
+    defaultPhysical: 0,
+    defaultLabel: '0% (16 kHz Open)',
+    rangeLabel: '0–100% (16k→30 Hz)',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'lpf' &&
+      t.DeckInsertFx.param === 'mix',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => {
+      if (v < 0.005) return '0% (Off)';
+      const hz = 16000 * Math.pow(30 / 16000, Math.min(1, Math.max(0, v)));
+      const freq = hz >= 1000 ? `${(hz / 1000).toFixed(2)} kHz` : `${Math.round(hz)} Hz`;
+      return `${Math.round(v * 100)}% • ${freq}`;
+    },
+  },
+  {
+    kind: 'hpf.mix',
+    category: 'Filter',
+    label: 'High Pass Filter',
+    shortLabel: 'High Pass',
+    color: '#f472b6',
+    pointColor: '#f9a8d4',
+    defaultPhysical: 0,
+    defaultLabel: '0% (20 Hz Open)',
+    rangeLabel: '0–100% (20→14k Hz)',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'hpf' &&
+      t.DeckInsertFx.param === 'mix',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => {
+      if (v < 0.005) return '0% (Off)';
+      const hz = 20 * Math.pow(14000 / 20, Math.min(1, Math.max(0, v)));
+      const freq = hz >= 1000 ? `${(hz / 1000).toFixed(2)} kHz` : `${Math.round(hz)} Hz`;
+      return `${Math.round(v * 100)}% • ${freq}`;
+    },
   },
   {
     kind: 'filter.cutoff',
@@ -447,6 +551,152 @@ export const MANIP_SPECS: ManipSpec[] = [
       'DeckSend' in t &&
       t.DeckSend.deck === d &&
       t.DeckSend.bus === 'reverb',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'phaser.mix',
+    category: 'FX & Sends',
+    label: 'Phaser Mix',
+    shortLabel: 'Phaser',
+    color: '#34d399',
+    pointColor: '#6ee7b7',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Bypass)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'phaser' &&
+      t.DeckInsertFx.param === 'mix',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'chorus.mix',
+    category: 'FX & Sends',
+    label: 'Chorus Mix',
+    shortLabel: 'Chorus',
+    color: '#2dd4bf',
+    pointColor: '#5eead4',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Dry)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'chorus' &&
+      t.DeckInsertFx.param === 'mix',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'duck.mix',
+    category: 'FX & Sends',
+    label: 'Sidechain Ducking',
+    shortLabel: 'Ducking',
+    color: '#fb923c',
+    pointColor: '#fdba74',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Off)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'duck' &&
+      t.DeckInsertFx.param === 'mix',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'autopan.mix',
+    category: 'FX & Sends',
+    label: 'Tempo Auto-Pan',
+    shortLabel: 'Auto-Pan',
+    color: '#22d3ee',
+    pointColor: '#67e8f9',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Center)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'autopan' &&
+      t.DeckInsertFx.param === 'mix',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'tremolo.mix',
+    category: 'FX & Sends',
+    label: 'Tempo Tremolo',
+    shortLabel: 'Tremolo',
+    color: '#c084fc',
+    pointColor: '#d8b4fe',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Off)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'tremolo' &&
+      t.DeckInsertFx.param === 'mix',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'send.shimmer',
+    category: 'FX & Sends',
+    label: 'Shimmer Delay',
+    shortLabel: 'Shimmer',
+    color: '#f0abfc',
+    pointColor: '#f5d0fe',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Dry)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckSend' in t &&
+      t.DeckSend.deck === d &&
+      t.DeckSend.bus === 'shimmer',
+    toNorm: (v) => Math.min(1, Math.max(0, v)),
+    fromNorm: (n) => Math.min(1, Math.max(0, n)),
+    formatDsl: (v) => `${Math.round(v * 100)}%`,
+    formatDisplay: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    kind: 'riser.mix',
+    category: 'FX & Sends',
+    label: 'Noise Riser',
+    shortLabel: 'Riser',
+    color: '#fde047',
+    pointColor: '#fef08a',
+    defaultPhysical: 0,
+    defaultLabel: '0% (Off)',
+    rangeLabel: '0–100%',
+    matches: (t, d) =>
+      typeof t === 'object' &&
+      'DeckInsertFx' in t &&
+      t.DeckInsertFx.deck === d &&
+      t.DeckInsertFx.fx_id === 'riser' &&
+      t.DeckInsertFx.param === 'mix',
     toNorm: (v) => Math.min(1, Math.max(0, v)),
     fromNorm: (n) => Math.min(1, Math.max(0, n)),
     formatDsl: (v) => `${Math.round(v * 100)}%`,

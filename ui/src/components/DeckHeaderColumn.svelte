@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { open } from '@tauri-apps/plugin-dialog';
   import {
     DECK_MAX_HEIGHT,
     DECK_MIN_HEIGHT,
@@ -55,18 +54,8 @@
     e.stopPropagation();
   }
 
-  async function handleImportToDeck(deck: string) {
-    if (!projectStore.snapshot) return;
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: 'FLAC Audio', extensions: ['flac'] }],
-    });
-    if (typeof selected === 'string') {
-      const deckHasSongs =
-        projectStore.snapshot?.compiled.placements.some((p) => p.deck === deck) ?? false;
-      const beat = deckHasSongs && projectStore.cursorBeat > 0 ? projectStore.cursorBeat : null;
-      await projectStore.addSongToDeck(selected, deck, beat);
-    }
+  function handleImportToDeck(deck: string) {
+    uiStore.openLibraryForDeck(deck);
   }
 
   async function handleRemoveLastDeck(deck: string) {
@@ -157,8 +146,8 @@
           type="button"
           class="mini-btn import-btn"
           disabled={!projectStore.snapshot}
-          aria-label={`Import FLAC song onto Deck ${deck}`}
-          title={`Import FLAC song onto Deck ${deck}`}
+          aria-label={`Add song from Library onto Deck ${deck}`}
+          title={`Add song from Library onto Deck ${deck}`}
           onclick={() => handleImportToDeck(deck)}
         >
           +

@@ -1,8 +1,12 @@
+pub mod library;
 pub mod metadata;
 pub mod player;
 pub mod renderer;
 pub mod service;
 
+pub use library::{
+    LibraryEntry, LibraryIndex, LibrarySnapshot, LibraryTrackStatus, collect_flac_files,
+};
 pub use metadata::{
     export_metadata, format_cue_sheet, format_cue_timestamp, format_hms_timestamp,
     format_tracklist_json, format_tracklist_txt,

@@ -300,37 +300,51 @@ impl Parser {
                 let from_val = self.parse_expr()?;
                 self.expect_keyword("at")?;
                 let from_at = self.parse_time_expr()?;
-                self.expect_keyword("to")?;
-                let to_val = self.parse_expr()?;
-                self.expect_keyword("at")?;
-                let to_at = self.parse_time_expr()?;
-                let mut end = to_at.span.end;
-                let curve = if self.peek_is_keyword("curve") {
-                    self.bump();
-                    let (c_name, c_span) = self.expect_ident()?;
-                    end = c_span.end;
-                    Some(Spanned {
-                        id: self.alloc_id(),
-                        span: c_span,
-                        node: c_name,
-                    })
-                } else {
-                    None
-                };
+                let mut legs = Vec::new();
+                let mut end;
+                loop {
+                    self.expect_keyword("to")?;
+                    let to_val = self.parse_expr()?;
+                    self.expect_keyword("at")?;
+                    let to_at = self.parse_time_expr()?;
+                    end = to_at.span.end;
+                    let curve = if self.peek_is_keyword("curve") {
+                        self.bump();
+                        let (c_name, c_span) = self.expect_ident()?;
+                        end = c_span.end;
+                        Some(Spanned {
+                            id: self.alloc_id(),
+                            span: c_span,
+                            node: c_name,
+                        })
+                    } else {
+                        None
+                    };
+                    legs.push(RampLeg {
+                        to_val,
+                        to_at,
+                        curve,
+                    });
+                    if !self.peek_is_keyword("to") {
+                        break;
+                    }
+                }
                 Ok(Spanned {
                     id: self.alloc_id(),
-                    span: Span { start: start_span.start, end },
+                    span: Span {
+                        start: start_span.start,
+                        end,
+                    },
                     node: TimelineStmt::Ramp(RampStmt {
                         target,
                         from_val,
                         from_at,
-                        to_val,
-                        to_at,
-                        curve,
+                        legs,
                     }),
                 })
             }
-            "set" => {
+            "set" | "point" => {
+                let isolated = kw == "point";
                 let target = self.parse_target()?;
                 self.expect_kind(&TokenKind::Eq)?;
                 let value = self.parse_expr()?;
@@ -345,8 +359,16 @@ impl Parser {
                 };
                 Ok(Spanned {
                     id: self.alloc_id(),
-                    span: Span { start: start_span.start, end },
-                    node: TimelineStmt::SetParam(SetParamStmt { target, value, at }),
+                    span: Span {
+                        start: start_span.start,
+                        end,
+                    },
+                    node: TimelineStmt::SetParam(SetParamStmt {
+                        target,
+                        value,
+                        at,
+                        isolated,
+                    }),
                 })
             }
             "use" => {

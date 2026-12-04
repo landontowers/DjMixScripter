@@ -135,6 +135,38 @@ pub fn compile_script(
                             mix.fx_defaults.flanger_feedback =
                                 eval_number(&a.value, &HashMap::new())?.clamp(-0.85, 0.85);
                         }
+                        "phaser_rate" => {
+                            mix.fx_defaults.phaser_rate_hz =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.05, 5.0);
+                        }
+                        "phaser_feedback" => {
+                            mix.fx_defaults.phaser_feedback =
+                                eval_number(&a.value, &HashMap::new())?.clamp(-0.85, 0.85);
+                        }
+                        "chorus_rate" => {
+                            mix.fx_defaults.chorus_rate_hz =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.05, 5.0);
+                        }
+                        "chorus_depth" => {
+                            mix.fx_defaults.chorus_depth_ms =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.5, 12.0);
+                        }
+                        "duck_rate" => {
+                            mix.fx_defaults.duck_rate_beats =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.25, 4.0);
+                        }
+                        "duck_release" => {
+                            mix.fx_defaults.duck_release =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.15, 0.95);
+                        }
+                        "autopan_rate" => {
+                            mix.fx_defaults.autopan_rate_beats =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.25, 8.0);
+                        }
+                        "tremolo_rate" => {
+                            mix.fx_defaults.tremolo_rate_beats =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.125, 4.0);
+                        }
                         "echo_feedback" => {
                             mix.fx_defaults.echo_feedback =
                                 eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
@@ -150,6 +182,26 @@ pub fn compile_script(
                         "reverb_damping" => {
                             mix.fx_defaults.reverb_damping =
                                 eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
+                        }
+                        "shimmer_beats" => {
+                            mix.fx_defaults.shimmer_beats =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
+                        }
+                        "shimmer_feedback" => {
+                            mix.fx_defaults.shimmer_feedback =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
+                        }
+                        "riser_res" => {
+                            mix.fx_defaults.riser_res =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
+                        }
+                        "lpf_res" => {
+                            mix.fx_defaults.lpf_res =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
+                        }
+                        "hpf_res" => {
+                            mix.fx_defaults.hpf_res =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
                         }
                         other => {
                             return Err(DslError::Compile {
@@ -197,7 +249,13 @@ pub fn compile_script(
 
         for prop in &t.props {
             match prop.key.as_str() {
-                "bpm" => asset.beatgrid.bpm = eval_number(&prop.value, &HashMap::new())?,
+                "bpm" => {
+                    let bpm = eval_number(&prop.value, &HashMap::new())?;
+                    if (bpm - asset.beatgrid.bpm).abs() > 1e-4 {
+                        asset.beatgrid.custom_beats_sec = None;
+                    }
+                    asset.beatgrid.bpm = bpm;
+                }
                 "downbeat" => {
                     asset.beatgrid.first_downbeat_sec =
                         eval_seconds(&prop.value, &HashMap::new())?;
@@ -288,18 +346,18 @@ pub fn compile_script(
                     .entry(ParamTarget::MasterTempoBpm)
                     .or_insert_with(|| AutomationTrack::new(ParamTarget::MasterTempoBpm, first_bpm));
                 for (b0, b1, v0, v1, _) in &auto_ramps {
-                    tempo_track.keyframes.push(Keyframe {
-                        time: TimelineTime::from_beat(*b0, &mix.tempo_map, mix.sample_rate),
-                        value: *v0,
-                        curve: CurveType::SCurve,
-                        origin: None,
-                    });
-                    tempo_track.keyframes.push(Keyframe {
-                        time: TimelineTime::from_beat(*b1, &mix.tempo_map, mix.sample_rate),
-                        value: *v1,
-                        curve: CurveType::Linear,
-                        origin: None,
-                    });
+                    tempo_track.keyframes.push(Keyframe::connected(
+                        TimelineTime::from_beat(*b0, &mix.tempo_map, mix.sample_rate),
+                        *v0,
+                        CurveType::SCurve,
+                        None,
+                    ));
+                    tempo_track.keyframes.push(Keyframe::connected(
+                        TimelineTime::from_beat(*b1, &mix.tempo_map, mix.sample_rate),
+                        *v1,
+                        CurveType::Linear,
+                        None,
+                    ));
                 }
             }
         }
@@ -387,15 +445,19 @@ fn collect_tempo_ramps(
                 collect_tempo_ramps(&refs, templates, &sub_ctx, initial_bpm, out)?;
             }
             TimelineStmt::Ramp(r) if matches!(r.target, TargetExpr::Tempo) => {
-                let b0 = eval_time_beat(&r.from_at, ctx, &temp_tm)?;
-                let b1 = eval_time_beat(&r.to_at, ctx, &temp_tm)?;
-                let v0 = eval_number(&r.from_val, &ctx.vars)?;
-                let v1 = eval_number(&r.to_val, &ctx.vars)?;
-                let kind = match r.curve.as_ref().map(|c| c.node.as_str()) {
-                    Some("s_curve") => TempoCurveKind::SCurve,
-                    _ => TempoCurveKind::Linear,
-                };
-                out.push((b0, b1, v0, v1, kind));
+                let mut b0 = eval_time_beat(&r.from_at, ctx, &temp_tm)?;
+                let mut v0 = eval_number(&r.from_val, &ctx.vars)?;
+                for leg in &r.legs {
+                    let b1 = eval_time_beat(&leg.to_at, ctx, &temp_tm)?;
+                    let v1 = eval_number(&leg.to_val, &ctx.vars)?;
+                    let kind = match leg.curve.as_ref().map(|c| c.node.as_str()) {
+                        Some("s_curve") => TempoCurveKind::SCurve,
+                        _ => TempoCurveKind::Linear,
+                    };
+                    out.push((b0, b1, v0, v1, kind));
+                    b0 = b1;
+                    v0 = v1;
+                }
             }
             TimelineStmt::SetParam(sp) if matches!(sp.target, TargetExpr::Tempo) => {
                 let b = match &sp.at {
@@ -598,54 +660,85 @@ fn compile_stmt(
             if matches!(ramp.target, TargetExpr::Tempo) {
                 reject_global_target_in_song(&ramp.target, ctx, stmt.span)?;
                 let b0 = eval_time_beat(&ramp.from_at, ctx, &mix.tempo_map)?;
-                let b1 = eval_time_beat(&ramp.to_at, ctx, &mix.tempo_map)?;
                 let v0 = eval_number(&ramp.from_val, &ctx.vars)?;
-                let v1 = eval_number(&ramp.to_val, &ctx.vars)?;
-                let curve = parse_curve_type(ramp.curve.as_ref().map(|c| c.node.as_str()))?;
                 let track = auto_map
                     .entry(ParamTarget::MasterTempoBpm)
                     .or_insert_with(|| AutomationTrack::new(ParamTarget::MasterTempoBpm, v0));
+                let first_curve = parse_curve_type(
+                    ramp.legs.first().and_then(|l| l.curve.as_ref()).map(|c| c.node.as_str()),
+                )?;
                 track.keyframes.push(Keyframe {
                     time: TimelineTime::from_beat(b0, &mix.tempo_map, mix.sample_rate),
                     value: v0,
-                    curve,
+                    curve: first_curve,
                     origin: Some(ctx.origin(stmt, ramp.from_val.id, ramp.from_val.span.start, ramp.from_at.span.end)),
+                    connect_prev: false,
+                    connect_next: true,
                 });
-                track.keyframes.push(Keyframe {
-                    time: TimelineTime::from_beat(b1, &mix.tempo_map, mix.sample_rate),
-                    value: v1,
-                    curve: CurveType::Linear,
-                    origin: Some(ctx.origin(stmt, ramp.to_val.id, ramp.to_val.span.start, ramp.to_at.span.end)),
-                });
+                for (i, leg) in ramp.legs.iter().enumerate() {
+                    let b = eval_time_beat(&leg.to_at, ctx, &mix.tempo_map)?;
+                    let v = eval_number(&leg.to_val, &ctx.vars)?;
+                    let next_curve = ramp
+                        .legs
+                        .get(i + 1)
+                        .map(|n| parse_curve_type(n.curve.as_ref().map(|c| c.node.as_str())))
+                        .transpose()?
+                        .unwrap_or(CurveType::Linear);
+                    track.keyframes.push(Keyframe {
+                        time: TimelineTime::from_beat(b, &mix.tempo_map, mix.sample_rate),
+                        value: v,
+                        curve: next_curve,
+                        origin: Some(ctx.origin(stmt, leg.to_val.id, leg.to_val.span.start, leg.to_at.span.end)),
+                        connect_prev: true,
+                        connect_next: i + 1 < ramp.legs.len(),
+                    });
+                }
                 return Ok(());
             }
             let target = resolve_target(&ramp.target, ctx, stmt.span)?;
+            let parse_leg_curve = |curve: Option<&Spanned<String>>| {
+                let curve_name = curve.map(|c| match ctx.vars.get(&c.node) {
+                    Some(Expr::Ident(bound)) => bound.as_str(),
+                    _ => c.node.as_str(),
+                });
+                parse_curve_type(curve_name)
+            };
             let b0 = eval_time_beat(&ramp.from_at, ctx, &mix.tempo_map)?;
-            let b1 = eval_time_beat(&ramp.to_at, ctx, &mix.tempo_map)?;
             let v0 = eval_number(&ramp.from_val, &ctx.vars)?;
-            let v1 = eval_number(&ramp.to_val, &ctx.vars)?;
-            let curve_name = ramp.curve.as_ref().map(|c| match ctx.vars.get(&c.node) {
-                Some(Expr::Ident(bound)) => bound.as_str(),
-                _ => c.node.as_str(),
+            let first_curve = parse_leg_curve(ramp.legs.first().and_then(|l| l.curve.as_ref()))?;
+
+            let mut compiled_kfs = Vec::with_capacity(ramp.legs.len() + 1);
+            compiled_kfs.push(Keyframe {
+                time: TimelineTime::from_beat(b0, &mix.tempo_map, mix.sample_rate),
+                value: v0,
+                curve: first_curve,
+                origin: Some(ctx.origin(stmt, ramp.from_val.id, ramp.from_val.span.start, ramp.from_at.span.end)),
+                connect_prev: false,
+                connect_next: true,
             });
-            let curve = parse_curve_type(curve_name)?;
+            for (i, leg) in ramp.legs.iter().enumerate() {
+                let b = eval_time_beat(&leg.to_at, ctx, &mix.tempo_map)?;
+                let v = eval_number(&leg.to_val, &ctx.vars)?;
+                let next_curve = ramp
+                    .legs
+                    .get(i + 1)
+                    .map(|n| parse_leg_curve(n.curve.as_ref()))
+                    .transpose()?
+                    .unwrap_or(CurveType::Linear);
+                compiled_kfs.push(Keyframe {
+                    time: TimelineTime::from_beat(b, &mix.tempo_map, mix.sample_rate),
+                    value: v,
+                    curve: next_curve,
+                    origin: Some(ctx.origin(stmt, leg.to_val.id, leg.to_val.span.start, leg.to_at.span.end)),
+                    connect_prev: true,
+                    connect_next: i + 1 < ramp.legs.len(),
+                });
+            }
 
             let track = auto_map
                 .entry(target.clone())
                 .or_insert_with(|| AutomationTrack::new(target.clone(), default_param_value(&target, &mix.fx_defaults)));
-
-            track.keyframes.push(Keyframe {
-                time: TimelineTime::from_beat(b0, &mix.tempo_map, mix.sample_rate),
-                value: v0,
-                curve,
-                origin: Some(ctx.origin(stmt, ramp.from_val.id, ramp.from_val.span.start, ramp.from_at.span.end)),
-            });
-            track.keyframes.push(Keyframe {
-                time: TimelineTime::from_beat(b1, &mix.tempo_map, mix.sample_rate),
-                value: v1,
-                curve: CurveType::Linear,
-                origin: Some(ctx.origin(stmt, ramp.to_val.id, ramp.to_val.span.start, ramp.to_at.span.end)),
-            });
+            track.keyframes.extend(compiled_kfs);
         }
         TimelineStmt::SetParam(sp) => {
             let target = resolve_target(&sp.target, ctx, stmt.span)?;
@@ -672,6 +765,8 @@ fn compile_stmt(
                     CurveType::Linear
                 },
                 origin: Some(ctx.origin(stmt, sp.value.id, sp.value.span.start, span_end)),
+                connect_prev: !sp.isolated,
+                connect_next: !sp.isolated,
             });
         }
         TimelineStmt::UsePreset(up) => {
@@ -730,12 +825,12 @@ fn compile_stmt(
                     let track = auto_map
                         .entry(target.clone())
                         .or_insert_with(|| AutomationTrack::new(target, default));
-                    track.keyframes.push(Keyframe {
-                        time: TimelineTime::from_beat(b, &mix.tempo_map, mix.sample_rate),
-                        value: val,
-                        curve: CurveType::Step,
-                        origin: Some(ctx.origin(stmt, stmt.id, stmt.span.start, stmt.span.end)),
-                    });
+                    track.keyframes.push(Keyframe::connected(
+                        TimelineTime::from_beat(b, &mix.tempo_map, mix.sample_rate),
+                        val,
+                        CurveType::Step,
+                        Some(ctx.origin(stmt, stmt.id, stmt.span.start, stmt.span.end)),
+                    ));
                 }
             }
         }
@@ -970,9 +1065,46 @@ fn deck_param(deck_name: String, path: &[String], span: Span) -> Result<ParamTar
             fx_id: "echo".into(),
             param: "time".into(),
         }),
-        "echo.feedback" | "echo.damping" | "gate.rate" | "gate.duty" | "roll.beats"
-        | "crush.bits" | "crush.downsample" | "drive.amount" | "flanger.rate"
-        | "flanger.feedback" => {
+        "lpf" | "lpf.mix" => Ok(ParamTarget::DeckInsertFx {
+            deck: deck_name,
+            fx_id: "lpf".into(),
+            param: "mix".into(),
+        }),
+        "hpf" | "hpf.mix" => Ok(ParamTarget::DeckInsertFx {
+            deck: deck_name,
+            fx_id: "hpf".into(),
+            param: "mix".into(),
+        }),
+        "pitch.shift"
+        | "phaser.mix"
+        | "chorus.mix"
+        | "duck.mix"
+        | "autopan.mix"
+        | "tremolo.mix"
+        | "riser.mix"
+        | "lpf.res"
+        | "hpf.res"
+        | "echo.feedback"
+        | "echo.damping"
+        | "gate.rate"
+        | "gate.duty"
+        | "roll.beats"
+        | "crush.bits"
+        | "crush.downsample"
+        | "drive.amount"
+        | "flanger.rate"
+        | "flanger.feedback"
+        | "phaser.rate"
+        | "phaser.feedback"
+        | "chorus.rate"
+        | "chorus.depth"
+        | "duck.rate"
+        | "duck.release"
+        | "autopan.rate"
+        | "tremolo.rate"
+        | "shimmer.beats"
+        | "shimmer.feedback"
+        | "riser.res" => {
             let (fx, param) = joined.split_once('.').unwrap_or((joined.as_str(), ""));
             Ok(ParamTarget::DeckInsertFx {
                 deck: deck_name,
@@ -1438,6 +1570,16 @@ mod tests {
                     set roll.beats = 0.25b at 12b
                     set echo.feedback = 55% at 14b
                     set echo.damping = 30% at 14b
+                    set pitch.shift = 3 at 4b
+                    set phaser.mix = 50% at 6b
+                    set chorus.mix = 60% at 8b
+                    set duck.mix = 75% at 10b
+                    set autopan.mix = 40% at 12b
+                    set tremolo.mix = 55% at 14b
+                    set send.shimmer = 70% at 16b
+                    set riser.mix = 90% at 18b
+                    set lpf.mix = 45% at 18b
+                    set hpf.mix = 35% at 19b
                 }
                 at 16b {
                     set bus[reverb].size = 80% at +0b
@@ -1448,6 +1590,16 @@ mod tests {
         "#;
         let mix = compile_script(&parse_script(src).unwrap(), &HashMap::new()).unwrap();
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "flanger" && param == "rate")));
+        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "pitch" && param == "shift")));
+        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "phaser" && param == "mix")));
+        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "chorus" && param == "mix")));
+        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "duck" && param == "mix")));
+        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "autopan" && param == "mix")));
+        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "tremolo" && param == "mix")));
+        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "riser" && param == "mix")));
+        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "lpf" && param == "mix")));
+        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "hpf" && param == "mix")));
+        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckSend { bus, .. } if bus == "shimmer")));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::BusParam { bus, param } if bus == "reverb" && param == "size")));
 
         for bad in [

@@ -60,10 +60,25 @@ pub fn add_effect_keyframe(
     path: &str,
     value: &str,
 ) -> Result<String, DslError> {
+    add_effect_keyframe_with_mode(src, mix, deck, beat, path, value, true)
+}
+
+/// Like [`add_effect_keyframe`], when `connected` is `false` emits an isolated `point`
+/// statement rather than a connected `set`.
+pub fn add_effect_keyframe_with_mode(
+    src: &str,
+    mix: &CompiledMix,
+    deck: &str,
+    beat: f64,
+    path: &str,
+    value: &str,
+    connected: bool,
+) -> Result<String, DslError> {
+    let kw = if connected { "set" } else { "point" };
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
     let edit = if path == "tempo" {
-        timeline_insert_edit(src, &ast, &[format!("set tempo = {value} at {}", fmt_beats(beat))])
+        timeline_insert_edit(src, &ast, &[format!("{kw} tempo = {value} at {}", fmt_beats(beat))])
     } else if let Some((placement, play)) = owner_song(mix, &index, deck, beat) {
         let clamped_beat =
             beat.clamp(placement.set_start_beat, placement.set_start_beat + placement.duration_beats);
@@ -71,7 +86,7 @@ pub fn add_effect_keyframe(
         song_insert_edit(
             src,
             play,
-            &[format!("set {path} = {value} at {}", fmt_signed_beats(song_beat))],
+            &[format!("{kw} {path} = {value} at {}", fmt_signed_beats(song_beat))],
         )
     } else {
         return Err(DslError::Patch(format!(
@@ -80,6 +95,267 @@ pub fn add_effect_keyframe(
         )));
     };
     apply_edits(src, vec![edit])
+}
+
+fn leg_end(leg: &RampLeg) -> usize {
+    leg.curve.as_ref().map_or(leg.to_at.span.end, |c| c.span.end)
+}
+
+fn format_target(target: &TargetExpr) -> String {
+    match target {
+        TargetExpr::Tempo => "tempo".into(),
+        TargetExpr::Crossfader => "crossfader".into(),
+        TargetExpr::DeckField {
+            deck: ExprOrIdent::Ident(d),
+            path,
+        } => format!("deck[{d}].{}", path.join(".")),
+        TargetExpr::BusField {
+            bus: ExprOrIdent::Ident(b),
+            path,
+        } => format!("bus[{b}].{}", path.join(".")),
+        TargetExpr::SongField { path } => path.join("."),
+    }
+}
+
+fn set_param_val_at_text(src: &str, sp: &SetParamStmt) -> Result<String, DslError> {
+    let at = sp.at.as_ref().ok_or_else(|| {
+        DslError::Patch("cannot connect statement without an explicit `at` time".into())
+    })?;
+    Ok(src[sp.value.span.start..at.span.end].to_string())
+}
+
+/// Inserts a connected point `" to {val_at_time}"` inside a `ramp` after `after_node_id`.
+pub fn insert_ramp_point(
+    src: &str,
+    stmt_id: NodeId,
+    after_node_id: NodeId,
+    val_at_time: &str,
+) -> Result<String, DslError> {
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    let stmt = index.stmts.get(&stmt_id).ok_or_else(|| {
+        DslError::Patch(format!("ramp statement {stmt_id} not found"))
+    })?;
+    let TimelineStmt::Ramp(ramp) = &stmt.node else {
+        return Err(DslError::Patch(format!("statement {stmt_id} is not a `ramp`")));
+    };
+    let insert_at = if after_node_id == ramp.from_val.id {
+        ramp.from_at.span.end
+    } else if let Some(leg) = ramp.legs.iter().find(|l| l.to_val.id == after_node_id) {
+        leg_end(leg)
+    } else {
+        return Err(DslError::Patch(format!(
+            "keyframe node {after_node_id} not found inside ramp {stmt_id}"
+        )));
+    };
+    apply_edits(src, vec![Edit::insert(insert_at, format!(" to {val_at_time}"))])
+}
+
+/// Deletes a single keyframe: removes just that point from a 3+ point `ramp`, or deletes the
+/// owning statement for a `point`, `set`, or 2-point `ramp`.
+pub fn delete_keyframe(src: &str, origin: &mix_types::AstOrigin) -> Result<String, DslError> {
+    if origin.template_call_id.is_some() {
+        return Err(DslError::Patch(
+            "cannot directly delete keyframe inside an unexpanded template; unroll template first".into(),
+        ));
+    }
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    let stmt = index.stmts.get(&origin.stmt_id).ok_or_else(|| {
+        DslError::Patch(format!(
+            "statement {} not found (statements inside a template cannot be deleted on their own)",
+            origin.stmt_id
+        ))
+    })?;
+    if let TimelineStmt::Ramp(ramp) = &stmt.node {
+        if ramp.legs.len() >= 2 {
+            if origin.node_id == ramp.from_val.id {
+                let mut edits = vec![Edit::replace(
+                    Span {
+                        start: ramp.from_val.span.start,
+                        end: ramp.legs[0].to_val.span.start,
+                    },
+                    "",
+                )];
+                if let Some(c) = &ramp.legs[0].curve {
+                    edits.push(Edit::replace(
+                        Span {
+                            start: ramp.legs[0].to_at.span.end,
+                            end: c.span.end,
+                        },
+                        "",
+                    ));
+                }
+                return apply_edits(src, edits);
+            }
+            if let Some(idx) = ramp.legs.iter().position(|l| l.to_val.id == origin.node_id) {
+                let prev_end = if idx == 0 {
+                    ramp.from_at.span.end
+                } else {
+                    leg_end(&ramp.legs[idx - 1])
+                };
+                let this_end = leg_end(&ramp.legs[idx]);
+                return apply_edits(
+                    src,
+                    vec![Edit::replace(
+                        Span {
+                            start: prev_end,
+                            end: this_end,
+                        },
+                        "",
+                    )],
+                );
+            }
+        }
+    }
+    delete_statements(src, &[origin.stmt_id])
+}
+
+/// Connects two adjacent keyframes (`left` strictly earlier in time than `right`) while keeping
+/// both at their original beats and values.
+pub fn connect_keyframes(
+    src: &str,
+    left: &mix_types::AstOrigin,
+    right: &mix_types::AstOrigin,
+) -> Result<String, DslError> {
+    if left.template_call_id.is_some() || right.template_call_id.is_some() {
+        return Err(DslError::Patch(
+            "cannot connect keyframe inside an unexpanded template; unroll template first".into(),
+        ));
+    }
+    if left.stmt_id == right.stmt_id {
+        return Err(DslError::Patch("keyframes already belong to the same statement".into()));
+    }
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    let left_stmt = index.stmts.get(&left.stmt_id).ok_or_else(|| {
+        DslError::Patch(format!("left statement {} not found", left.stmt_id))
+    })?;
+    let right_stmt = index.stmts.get(&right.stmt_id).ok_or_else(|| {
+        DslError::Patch(format!("right statement {} not found", right.stmt_id))
+    })?;
+
+    if index.parent.get(&left.stmt_id) != index.parent.get(&right.stmt_id) {
+        let uses_rel = |s: &Spanned<TimelineStmt>| match &s.node {
+            TimelineStmt::SetParam(sp) => matches!(
+                sp.at.as_ref().map(|t| &t.node),
+                None | Some(TimeExpr::RelativeBeats(_))
+            ),
+            TimelineStmt::Ramp(r) => {
+                matches!(r.from_at.node, TimeExpr::RelativeBeats(_))
+                    || r.legs.iter().any(|l| matches!(l.to_at.node, TimeExpr::RelativeBeats(_)))
+            }
+            _ => false,
+        };
+        if uses_rel(left_stmt) || uses_rel(right_stmt) {
+            return Err(DslError::Patch(
+                "cannot connect keyframes across different enclosing scopes with relative times".into(),
+            ));
+        }
+    }
+
+    match (&left_stmt.node, &right_stmt.node) {
+        (TimelineStmt::SetParam(sp_l), TimelineStmt::SetParam(sp_r)) => {
+            if sp_l.isolated && sp_r.isolated {
+                let target = format_target(&sp_l.target);
+                let l_txt = set_param_val_at_text(src, sp_l)?;
+                let r_txt = set_param_val_at_text(src, sp_r)?;
+                let mut edits = vec![Edit::replace(
+                    left_stmt.span,
+                    &format!("ramp {target} from {l_txt} to {r_txt}"),
+                )];
+                edits.extend(deletion_edits(src, &index, &[right_stmt.id])?);
+                apply_edits(src, edits)
+            } else if !sp_l.isolated && sp_r.isolated {
+                let kw_span = Span {
+                    start: right_stmt.span.start,
+                    end: right_stmt.span.start + "point".len(),
+                };
+                apply_edits(src, vec![Edit::replace(kw_span, "set")])
+            } else if sp_l.isolated && !sp_r.isolated {
+                let kw_span = Span {
+                    start: left_stmt.span.start,
+                    end: left_stmt.span.start + "point".len(),
+                };
+                apply_edits(src, vec![Edit::replace(kw_span, "set")])
+            } else {
+                Ok(src.to_string())
+            }
+        }
+        (TimelineStmt::Ramp(r_l), TimelineStmt::SetParam(sp_r)) => {
+            let last_leg = r_l.legs.last().ok_or_else(|| DslError::Patch("empty ramp".into()))?;
+            if last_leg.to_val.id != left.node_id {
+                return Err(DslError::Patch(
+                    "can only append to the last point of an existing ramp".into(),
+                ));
+            }
+            let r_txt = set_param_val_at_text(src, sp_r)?;
+            let mut edits = vec![Edit::insert(left_stmt.span.end, format!(" to {r_txt}"))];
+            edits.extend(deletion_edits(src, &index, &[right_stmt.id])?);
+            apply_edits(src, edits)
+        }
+        (TimelineStmt::SetParam(sp_l), TimelineStmt::Ramp(r_r)) => {
+            if r_r.from_val.id != right.node_id {
+                return Err(DslError::Patch(
+                    "can only prepend to the first point of an existing ramp".into(),
+                ));
+            }
+            let l_txt = set_param_val_at_text(src, sp_l)?;
+            let mut edits = vec![Edit::insert(r_r.from_val.span.start, format!("{l_txt} to "))];
+            edits.extend(deletion_edits(src, &index, &[left_stmt.id])?);
+            apply_edits(src, edits)
+        }
+        _ => Err(DslError::Patch(
+            "connecting those statement types is not supported".into(),
+        )),
+    }
+}
+
+/// Connects an existing isolated point (or ramp endpoint) `anchor` to a newly placed second
+/// endpoint `replacement` (`"{val} at {time}"`), forming a connected `ramp`.
+pub fn extend_from_point(
+    src: &str,
+    anchor: &mix_types::AstOrigin,
+    replacement: &str,
+    beat_is_after: bool,
+) -> Result<String, DslError> {
+    if anchor.template_call_id.is_some() {
+        return Err(DslError::Patch(
+            "cannot extend keyframe inside an unexpanded template; unroll template first".into(),
+        ));
+    }
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    let stmt = index.stmts.get(&anchor.stmt_id).ok_or_else(|| {
+        DslError::Patch(format!("anchor statement {} not found", anchor.stmt_id))
+    })?;
+    match &stmt.node {
+        TimelineStmt::SetParam(sp) => {
+            let val_at = set_param_val_at_text(src, sp)?;
+            let target = format_target(&sp.target);
+            let text = if beat_is_after {
+                format!("ramp {target} from {val_at} to {replacement}")
+            } else {
+                format!("ramp {target} from {replacement} to {val_at}")
+            };
+            apply_edits(src, vec![Edit::replace(stmt.span, &text)])
+        }
+        TimelineStmt::Ramp(r) => {
+            if beat_is_after && r.legs.last().is_some_and(|l| l.to_val.id == anchor.node_id) {
+                apply_edits(src, vec![Edit::insert(stmt.span.end, format!(" to {replacement}"))])
+            } else if !beat_is_after && r.from_val.id == anchor.node_id {
+                apply_edits(
+                    src,
+                    vec![Edit::insert(r.from_val.span.start, format!("{replacement} to "))],
+                )
+            } else {
+                Err(DslError::Patch(
+                    "can only extend from the start or end point of a ramp".into(),
+                ))
+            }
+        }
+        _ => Err(DslError::Patch("cannot extend from this statement type".into())),
+    }
 }
 
 /// Target position for one song in a synchronized multi-song move.
@@ -210,6 +486,85 @@ pub fn set_song_target_bpm(
             }
         })
         .collect();
+    apply_edits(src, edits)
+}
+
+/// Updates a track's source `bpm` and rescales `cue_in`, `duration`, and `at` on every
+/// non-template placement of that track so downbeat alignment and audio bounds stay intact.
+pub fn set_track_bpm(
+    src: &str,
+    mix: &CompiledMix,
+    track_id: &str,
+    new_bpm: f64,
+) -> Result<String, DslError> {
+    let new_bpm = new_bpm.clamp(40.0, 240.0);
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+
+    let mut edits = Vec::new();
+    let mut found = false;
+    let mut ast_old_bpm: Option<f64> = None;
+    for item in &ast.items {
+        if let TopItem::Track(t) = &item.node {
+            if t.id == track_id {
+                found = true;
+                if let Some(b_assign) = t.props.iter().find(|a| a.key == "bpm") {
+                    if let Expr::Number(v, _) = b_assign.value.node {
+                        ast_old_bpm = Some(v);
+                    }
+                    edits.push(Edit::replace(b_assign.value.span, &format!("{new_bpm:.2}")));
+                } else {
+                    edits.push(Edit::insert(
+                        item.span.end - 1,
+                        format!("  bpm = {new_bpm:.2}\n"),
+                    ));
+                }
+                break;
+            }
+        }
+    }
+    if !found {
+        return Err(DslError::Patch(format!("track '{track_id}' not found")));
+    }
+
+    let old_bpm = mix
+        .tracks
+        .get(track_id)
+        .map(|a| a.beatgrid.bpm)
+        .or(ast_old_bpm)
+        .unwrap_or(new_bpm);
+
+    if old_bpm > 0.0 && (new_bpm - old_bpm).abs() > 1e-6 {
+        let scale = new_bpm / old_bpm;
+        for p in &mix.placements {
+            if p.track_id != track_id {
+                continue;
+            }
+            let Some(origin) = &p.origin else { continue };
+            if origin.template_call_id.is_some() {
+                continue;
+            }
+            let (play_stmt, play) = index.play_for(p)?;
+            let zero_beat = p.set_start_beat - p.track_cue_in_beat;
+            let new_cue = p.track_cue_in_beat * scale;
+            let new_dur = (p.duration_beats * scale).max(0.0625);
+            let new_start = (zero_beat + new_cue).max(0.0);
+            if (new_start - p.set_start_beat).abs() > 1e-6 {
+                edits.push(Edit::replace(play.at.span, &fmt_beats(new_start)));
+            }
+            let mut prop_updates: Vec<(&str, String)> = Vec::new();
+            if play.props.iter().any(|a| a.key == "cue_in") {
+                prop_updates.push(("cue_in", fmt_signed_beats(new_cue)));
+            }
+            if play.props.iter().any(|a| a.key == "duration") {
+                prop_updates.push(("duration", fmt_beats(new_dur)));
+            }
+            if !prop_updates.is_empty() {
+                edits.extend(prop_edits(src, play_stmt, &prop_updates));
+            }
+        }
+    }
+
     apply_edits(src, edits)
 }
 
@@ -701,22 +1056,34 @@ fn adoptable_deck_effects(
         let text = match &stmt.node {
             TimelineStmt::SetParam(sp) => match &sp.target {
                 TargetExpr::DeckField { path, .. } => beat_of(sp.value.id).map(|b| {
-                    format!("set {} = {} at {}", path.join("."), text_of(&sp.value), song_time(b))
+                    let kw = if sp.isolated { "point" } else { "set" };
+                    format!("{kw} {} = {} at {}", path.join("."), text_of(&sp.value), song_time(b))
                 }),
                 _ => None,
             },
-            TimelineStmt::Ramp(r) => match (&r.target, beat_of(r.from_val.id), beat_of(r.to_val.id)) {
-                (TargetExpr::DeckField { path, .. }, Some(b0), Some(b1)) => {
-                    let curve = r.curve.as_ref().map(|c| format!(" curve {}", c.node)).unwrap_or_default();
-                    Some(format!(
-                        "ramp {} from {} at {} to {} at {}{curve}",
+            TimelineStmt::Ramp(r) => match &r.target {
+                TargetExpr::DeckField { path, .. } => beat_of(r.from_val.id).and_then(|b0| {
+                    let mut out = format!(
+                        "ramp {} from {} at {}",
                         path.join("."),
                         text_of(&r.from_val),
                         song_time(b0),
-                        text_of(&r.to_val),
-                        song_time(b1),
-                    ))
-                }
+                    );
+                    for leg in &r.legs {
+                        let b = beat_of(leg.to_val.id)?;
+                        let curve = leg
+                            .curve
+                            .as_ref()
+                            .map(|c| format!(" curve {}", c.node))
+                            .unwrap_or_default();
+                        out.push_str(&format!(
+                            " to {} at {}{curve}",
+                            text_of(&leg.to_val),
+                            song_time(b),
+                        ));
+                    }
+                    Some(out)
+                }),
                 _ => None,
             },
             TimelineStmt::UsePreset(up) => kfs
@@ -1065,5 +1432,32 @@ timeline {
         let with_intro_fx = add_effect_keyframe(&trimmed_intro, &trimmed_mix, "A", 3.5, "fader", "50%").unwrap();
         assert!(with_intro_fx.contains("set fader = 50% at -0.5b"), "{with_intro_fx}");
         assert!((keyframes(&compile(&with_intro_fx), &ParamTarget::DeckFader { deck: "A".into() })[0].0 - 3.5).abs() < 1e-6);
+
+        // Changing a track's source BPM rescales cue_in, duration, and start across all placements
+        // (including split parts) so downbeat alignment and audio bounds remain exact.
+        let split_intro = split_song(
+            intro_src,
+            p_intro,
+            &[
+                SongPart { start: 2.5, cue_in: -1.5, duration: 9.5, effects: vec![] },
+                SongPart { start: 12.0, cue_in: 8.0, duration: 8.0, effects: vec![] },
+            ],
+        )
+        .unwrap();
+        let split_mix = compile(&split_intro);
+        let doubled = set_track_bpm(&split_intro, &split_mix, "one", 240.0).unwrap();
+        let doubled_mix = compile(&doubled);
+        assert_eq!(doubled_mix.tracks["one"].beatgrid.bpm, 240.0);
+        let p_left = &doubled_mix.placements[0];
+        let p_right = &doubled_mix.placements[1];
+        assert!((p_left.track_cue_in_beat - (-3.0)).abs() < 1e-4, "left cue={}", p_left.track_cue_in_beat);
+        assert!((p_left.set_start_beat - 1.0).abs() < 1e-4, "left start={}", p_left.set_start_beat);
+        assert!((p_left.duration_beats - 19.0).abs() < 1e-4, "left dur={}", p_left.duration_beats);
+        assert!((p_left.set_start_beat - p_left.track_cue_in_beat - 4.0).abs() < 1e-4);
+        assert!((p_right.track_cue_in_beat - 16.0).abs() < 1e-4, "right cue={}", p_right.track_cue_in_beat);
+        assert!((p_right.set_start_beat - 20.0).abs() < 1e-4, "right start={}", p_right.set_start_beat);
+        assert!((p_right.duration_beats - 16.0).abs() < 1e-4, "right dur={}", p_right.duration_beats);
+        // Right seam stays flush with left end (1 + 19 == 20).
+        assert!(((p_left.set_start_beat + p_left.duration_beats) - p_right.set_start_beat).abs() < 1e-4);
     }
 }

@@ -100,7 +100,22 @@ impl ParamTarget {
             ParamTarget::DeckInsertFx { fx_id, param, .. } => matches!(
                 (fx_id.as_str(), param.as_str()),
                 ("color_filter" | "pan", "amount")
-                    | ("gate" | "crush" | "drive" | "flanger", "mix")
+                    | ("pitch", "shift")
+                    | (
+                        "gate"
+                            | "crush"
+                            | "drive"
+                            | "flanger"
+                            | "phaser"
+                            | "chorus"
+                            | "duck"
+                            | "autopan"
+                            | "tremolo"
+                            | "riser"
+                            | "lpf"
+                            | "hpf",
+                        "mix"
+                    )
                     | ("roll", "active")
                     | ("echo", "time")
             ),
@@ -174,6 +189,7 @@ fn default_echo_beats() -> f64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FxDefaults {
     pub gate_rate_beats: f64,
     pub gate_duty: f64,
@@ -183,11 +199,24 @@ pub struct FxDefaults {
     pub drive_amount: f64,
     pub flanger_rate_hz: f64,
     pub flanger_feedback: f64,
+    pub phaser_rate_hz: f64,
+    pub phaser_feedback: f64,
+    pub chorus_rate_hz: f64,
+    pub chorus_depth_ms: f64,
+    pub duck_rate_beats: f64,
+    pub duck_release: f64,
+    pub autopan_rate_beats: f64,
+    pub tremolo_rate_beats: f64,
     pub echo_beats: f64,
     pub echo_feedback: f64,
     pub echo_damping: f64,
     pub reverb_size: f64,
     pub reverb_damping: f64,
+    pub shimmer_beats: f64,
+    pub shimmer_feedback: f64,
+    pub riser_res: f64,
+    pub lpf_res: f64,
+    pub hpf_res: f64,
 }
 
 impl Default for FxDefaults {
@@ -201,11 +230,24 @@ impl Default for FxDefaults {
             drive_amount: 4.5,
             flanger_rate_hz: 0.35,
             flanger_feedback: 0.45,
+            phaser_rate_hz: 0.40,
+            phaser_feedback: 0.45,
+            chorus_rate_hz: 0.80,
+            chorus_depth_ms: 4.5,
+            duck_rate_beats: 1.0,
+            duck_release: 0.55,
+            autopan_rate_beats: 2.0,
+            tremolo_rate_beats: 0.5,
             echo_beats: 0.75,
             echo_feedback: 0.45,
             echo_damping: 0.35,
             reverb_size: 0.89,
             reverb_damping: 0.24,
+            shimmer_beats: 0.5,
+            shimmer_feedback: 0.65,
+            riser_res: 2.2,
+            lpf_res: 1.0,
+            hpf_res: 1.0,
         }
     }
 }
@@ -247,7 +289,11 @@ impl Default for CompiledMix {
             default_echo_beats: 0.75,
             fx_defaults: FxDefaults::default(),
             decks: vec!["A".to_string(), "B".to_string()],
-            fx_buses: vec!["echo".to_string(), "reverb".to_string()],
+            fx_buses: vec![
+                "echo".to_string(),
+                "reverb".to_string(),
+                "shimmer".to_string(),
+            ],
             tracks: HashMap::new(),
             tempo_map: TempoMap::constant(124.0),
             placements: Vec::new(),
@@ -331,9 +377,64 @@ mod tests {
             assert!(!t.is_contained_effect(), "{t:?} should hold its last value");
         }
 
+        let new_contained = [
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "pitch".into(),
+                param: "shift".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "phaser".into(),
+                param: "mix".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "chorus".into(),
+                param: "mix".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "duck".into(),
+                param: "mix".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "autopan".into(),
+                param: "mix".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "tremolo".into(),
+                param: "mix".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "riser".into(),
+                param: "mix".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "lpf".into(),
+                param: "mix".into(),
+            },
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "hpf".into(),
+                param: "mix".into(),
+            },
+            ParamTarget::DeckSend {
+                deck: "A".into(),
+                bus: "shimmer".into(),
+            },
+        ];
+        for t in &new_contained {
+            assert!(t.is_contained_effect(), "{t:?} should be a contained effect");
+        }
+
         let def = CompiledMix::default();
         assert_eq!(def.decks, vec!["A", "B"]);
-        assert_eq!(def.fx_buses, vec!["echo", "reverb"]);
+        assert_eq!(def.fx_buses, vec!["echo", "reverb", "shimmer"]);
         assert!((def.fx_defaults.echo_beats - 0.75).abs() < 1e-9);
     }
 }

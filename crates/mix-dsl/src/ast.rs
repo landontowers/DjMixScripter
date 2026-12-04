@@ -89,13 +89,18 @@ pub struct AtBlock {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct RampLeg {
+    pub to_val: Spanned<Expr>,
+    pub to_at: Spanned<TimeExpr>,
+    pub curve: Option<Spanned<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RampStmt {
     pub target: TargetExpr,
     pub from_val: Spanned<Expr>,
     pub from_at: Spanned<TimeExpr>,
-    pub to_val: Spanned<Expr>,
-    pub to_at: Spanned<TimeExpr>,
-    pub curve: Option<Spanned<String>>,
+    pub legs: Vec<RampLeg>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +108,8 @@ pub struct SetParamStmt {
     pub target: TargetExpr,
     pub value: Spanned<Expr>,
     pub at: Option<Spanned<TimeExpr>>,
+    /// `true` for standalone `point target = val at time` statements (unconnected).
+    pub isolated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

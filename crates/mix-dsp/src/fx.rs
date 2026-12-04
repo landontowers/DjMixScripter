@@ -279,6 +279,122 @@ impl StereoReverb {
     }
 }
 
+/// Tempo-synced stereo ping-pong delay with an octave-up (+12 st) dual-grain shimmer loop.
+pub struct StereoShimmerDelay {
+    sample_rate: u32,
+    buf_l: Vec<f64>,
+    buf_r: Vec<f64>,
+    write_idx: usize,
+    delay_samples: OnePoleSmoother,
+    feedback: OnePoleSmoother,
+    pitch_buf_l: Vec<f64>,
+    pitch_buf_r: Vec<f64>,
+    pitch_write: usize,
+    grain_phase: f64,
+    lp_l: f64,
+    lp_r: f64,
+}
+
+impl StereoShimmerDelay {
+    pub fn new(sample_rate: u32, max_delay_sec: f64) -> Self {
+        let cap = ((sample_rate as f64 * max_delay_sec).ceil() as usize).max(16);
+        let pitch_cap = ((sample_rate as f64 * 0.09).ceil() as usize).max(256);
+        let default_delay = (sample_rate as f64 * 0.25).min(cap as f64 - 2.0);
+        Self {
+            sample_rate,
+            buf_l: vec![0.0; cap],
+            buf_r: vec![0.0; cap],
+            write_idx: 0,
+            delay_samples: OnePoleSmoother::new(default_delay, 25.0, sample_rate),
+            feedback: OnePoleSmoother::new(0.65, 10.0, sample_rate),
+            pitch_buf_l: vec![0.0; pitch_cap],
+            pitch_buf_r: vec![0.0; pitch_cap],
+            pitch_write: 0,
+            grain_phase: 0.0,
+            lp_l: 0.0,
+            lp_r: 0.0,
+        }
+    }
+
+    pub fn set_tempo_synced(&mut self, bpm: f64, beats: f64, feedback: f64) {
+        let sec = (beats.max(0.0625) * 60.0) / bpm.max(20.0);
+        let samples = (sec * self.sample_rate as f64).clamp(1.0, (self.buf_l.len() - 2) as f64);
+        self.delay_samples.set_target(samples);
+        self.feedback.set_target(feedback.clamp(0.0, 0.95));
+    }
+
+    #[inline]
+    fn read_linear(buf: &[f64], write_idx: usize, delay: f64) -> f64 {
+        let len = buf.len();
+        let d_int = delay.floor() as usize;
+        let frac = delay - d_int as f64;
+        let i0 = (write_idx + len - (d_int % len)) % len;
+        let i1 = (i0 + len - 1) % len;
+        buf[i0] * (1.0 - frac) + buf[i1] * frac
+    }
+
+    pub fn process_wet(&mut self, block: &mut StereoBlock) {
+        let len = self.buf_l.len();
+        let pitch_len = self.pitch_buf_l.len();
+        let grain_span = (pitch_len as f64 * 0.5).max(32.0);
+        let phase_inc = 1.0 / grain_span;
+        let damp = 0.25;
+
+        for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
+            let delay = self.delay_samples.next();
+            let fb = self.feedback.next();
+
+            let tap_l = Self::read_linear(&self.buf_l, self.write_idx, delay);
+            let tap_r = Self::read_linear(&self.buf_r, self.write_idx, delay);
+
+            // Feed delay taps into dual-grain +12st octave pitch shifter.
+            self.pitch_buf_l[self.pitch_write] = tap_l;
+            self.pitch_buf_r[self.pitch_write] = tap_r;
+
+            let p0 = self.grain_phase;
+            let p1 = (p0 + 0.5).fract();
+            let d0 = (1.0 - p0) * (grain_span - 2.0) + 2.0;
+            let d1 = (1.0 - p1) * (grain_span - 2.0) + 2.0;
+            let w0 = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * p0).cos());
+            let w1 = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * p1).cos());
+
+            let oct_l = w0 * Self::read_linear(&self.pitch_buf_l, self.pitch_write, d0)
+                + w1 * Self::read_linear(&self.pitch_buf_l, self.pitch_write, d1);
+            let oct_r = w0 * Self::read_linear(&self.pitch_buf_r, self.pitch_write, d0)
+                + w1 * Self::read_linear(&self.pitch_buf_r, self.pitch_write, d1);
+            self.pitch_write = (self.pitch_write + 1) % pitch_len;
+            self.grain_phase = (self.grain_phase + phase_inc).fract();
+
+            let shimmer_l = tap_l * 0.42 + oct_l * 0.58;
+            let shimmer_r = tap_r * 0.42 + oct_r * 0.58;
+            self.lp_l = shimmer_l * (1.0 - damp) + self.lp_l * damp;
+            self.lp_r = shimmer_r * (1.0 - damp) + self.lp_r * damp;
+
+            let in_l = *l;
+            let in_r = *r;
+            // Cross-feedback stereo shimmer bounce.
+            self.buf_l[self.write_idx] = (in_l + self.lp_r * fb).clamp(-4.0, 4.0);
+            self.buf_r[self.write_idx] = (in_r + self.lp_l * fb).clamp(-4.0, 4.0);
+            self.write_idx = (self.write_idx + 1) % len;
+
+            *l = shimmer_l;
+            *r = shimmer_r;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.pitch_buf_l.fill(0.0);
+        self.pitch_buf_r.fill(0.0);
+        self.write_idx = 0;
+        self.pitch_write = 0;
+        self.grain_phase = 0.0;
+        self.lp_l = 0.0;
+        self.lp_r = 0.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +434,24 @@ mod tests {
         }
         assert!(rev_energy > 0.02, "expected audible reverb tail, got {rev_energy}");
         rev.reset();
+
+        let mut shimmer = StereoShimmerDelay::new(sr, 2.0);
+        shimmer.set_tempo_synced(120.0, 0.25, 0.7); // 0.125s = 6000 samples
+        shimmer.delay_samples.snap(6_000.0);
+        let mut s_block = StereoBlock::new(1024);
+        for i in 0..1024 {
+            let s = (2.0 * std::f64::consts::PI * 220.0 * i as f64 / sr as f64).sin() * 0.5;
+            s_block.left[i] = s;
+            s_block.right[i] = s;
+        }
+        shimmer.process_wet(&mut s_block);
+        let mut shim_energy = 0.0;
+        for _ in 0..8 {
+            s_block.clear();
+            shimmer.process_wet(&mut s_block);
+            shim_energy += s_block.left.iter().map(|x| x * x).sum::<f64>();
+        }
+        assert!(shim_energy > 0.05, "expected shimmer delay tail, got {shim_energy}");
+        shimmer.reset();
     }
 }

@@ -1,10 +1,119 @@
-import type { AutomationTrack, TrackPlacement } from '../ipc/types';
+import type { AutomationTrack, Keyframe, TrackPlacement } from '../ipc/types';
 import type { ManipSpec } from './manipSpecs';
 
 export interface EffectBounds {
   minBeat: number;
   maxBeat: number;
   song?: TrackPlacement;
+}
+
+export interface ConnectCandidate {
+  kf: Keyframe;
+  kfIndex: number;
+  left: Keyframe;
+  right: Keyframe;
+}
+
+export interface KeyframeHit {
+  track: AutomationTrack;
+  kf: Keyframe;
+  kfIndex: number;
+  spec: ManipSpec;
+  dist: number;
+}
+
+/**
+ * Finds the closest keyframe node to pointer `(x, y)` within `maxDist` across `specs` on `deckId`.
+ * Picking the closest node rather than the first node avoids accidentally grabbing an earlier
+ * point (whose drag is capped at the later point) when two points sit close together on screen.
+ */
+export function findNearestKeyframeHit(
+  automations: readonly AutomationTrack[],
+  specs: readonly ManipSpec[],
+  deckId: string,
+  x: number,
+  y: number,
+  y0: number,
+  laneH: number,
+  beatToX: (beat: number) => number,
+  valToY: (laneTop: number, laneHeight: number, norm: number) => number,
+  maxDist = 12,
+): KeyframeHit | null {
+  let best: KeyframeHit | null = null;
+  for (const spec of specs) {
+    const track = automations.find((a) => spec.matches(a.target, deckId));
+    if (!track) continue;
+    for (let i = 0; i < track.keyframes.length; i++) {
+      const kf = track.keyframes[i];
+      const kx = beatToX(kf.time.beat);
+      const ky = valToY(y0, laneH, spec.toNorm(kf.value));
+      const d = Math.hypot(x - kx, y - ky);
+      if (d >= maxDist) continue;
+      const preferTie =
+        best !== null &&
+        Math.abs(d - best.dist) < 1e-6 &&
+        ((x >= kx && kf.time.beat > best.kf.time.beat) ||
+          (x < kx && kf.time.beat < best.kf.time.beat));
+      if (!best || d < best.dist - 1e-6 || preferTie) {
+        best = { track, kf, kfIndex: i, spec, dist: d };
+      }
+    }
+  }
+  return best;
+}
+
+/** Whether segment `(keyframes[idx], keyframes[idx + 1])` is connected by a line. */
+export function isSegmentConnected(track: AutomationTrack, idx: number): boolean {
+  if (idx < 0 || idx + 1 >= track.keyframes.length) return false;
+  const a = track.keyframes[idx];
+  const b = track.keyframes[idx + 1];
+  return (a.connect_next ?? true) && (b.connect_prev ?? true);
+}
+
+/** Whether keyframe `idx` is isolated (not connected to either neighbor). */
+export function isKeyframeUnconnected(track: AutomationTrack, idx: number): boolean {
+  if (idx < 0 || idx >= track.keyframes.length) return false;
+  return !isSegmentConnected(track, idx - 1) && !isSegmentConnected(track, idx);
+}
+
+/** Contiguous beat spans covered by connected multi-point effect regions on `track`. */
+export function connectedRegions(track: AutomationTrack): Array<{ start: number; end: number }> {
+  const regions: Array<{ start: number; end: number }> = [];
+  let start: number | null = null;
+  for (let i = 0; i < track.keyframes.length; i++) {
+    const connNext = isSegmentConnected(track, i);
+    if (connNext && start === null) {
+      start = track.keyframes[i].time.beat;
+    } else if (!connNext && start !== null) {
+      regions.push({ start, end: track.keyframes[i].time.beat });
+      start = null;
+    }
+  }
+  return regions;
+}
+
+/**
+ * Adjacent neighbor keyframes (`idx - 1` or `idx + 1`) that an unconnected keyframe at `idx`
+ * may connect to when dragged onto them, restricted to the same owning song (or timeline).
+ */
+export function connectableNeighbors(track: AutomationTrack, kfIndex: number): ConnectCandidate[] {
+  const kf = track.keyframes[kfIndex];
+  if (!kf || !isKeyframeUnconnected(track, kfIndex)) return [];
+  const songOf = (k: Keyframe) => k.origin?.song ?? null;
+  const out: ConnectCandidate[] = [];
+  if (kfIndex > 0) {
+    const prev = track.keyframes[kfIndex - 1];
+    if (songOf(prev) === songOf(kf)) {
+      out.push({ kf: prev, kfIndex: kfIndex - 1, left: prev, right: kf });
+    }
+  }
+  if (kfIndex + 1 < track.keyframes.length) {
+    const next = track.keyframes[kfIndex + 1];
+    if (songOf(next) === songOf(kf)) {
+      out.push({ kf: next, kfIndex: kfIndex + 1, left: kf, right: next });
+    }
+  }
+  return out;
 }
 
 /**
@@ -47,6 +156,35 @@ export function effectPlacementBounds(
 }
 
 /**
+ * Computes `[minBeat, maxBeat]` around an already-placed anchor keyframe on `song` so the second
+ * click of two-point placement stays on that song without crossing neighboring keyframes.
+ */
+export function pendingPlacementBounds(
+  track: AutomationTrack | undefined,
+  song: TrackPlacement | undefined,
+  anchorBeat: number,
+  maxBeats: number,
+): { minBeat: number; maxBeat: number } {
+  const baseMin = song ? song.set_start_beat : 0;
+  const baseMax = song ? song.set_start_beat + song.duration_beats : maxBeats;
+  if (!track) return { minBeat: baseMin, maxBeat: baseMax };
+  let prevBeat: number | undefined;
+  let nextBeat: number | undefined;
+  for (const kf of track.keyframes) {
+    const b = kf.time.beat;
+    if (Math.abs(b - anchorBeat) <= 1e-4) continue;
+    if (b < anchorBeat) {
+      if (prevBeat === undefined || b > prevBeat) prevBeat = b;
+    } else if (nextBeat === undefined || b < nextBeat) {
+      nextBeat = b;
+    }
+  }
+  const minBeat = prevBeat !== undefined ? Math.max(baseMin, prevBeat + 0.05) : baseMin;
+  const maxBeat = nextBeat !== undefined ? Math.min(baseMax, nextBeat - 0.05) : baseMax;
+  return { minBeat, maxBeat: Math.max(minBeat, maxBeat) };
+}
+
+/**
  * Computes `[minBeat, maxBeat]` when dragging an existing keyframe, keeping song-owned effects
  * inside their song's timeline span as well as ordered between neighboring keyframes.
  */
@@ -68,8 +206,9 @@ export function keyframeDragBounds(
 }
 
 /**
- * Returns placement bounds if clicking on `(deckId, rawBeat)` should start a 1st/2nd keyframe,
- * or `null` if no song covers that beat or the target song already has 2+ points.
+ * Returns placement bounds for creating a new unconnected point at `(deckId, rawBeat)` where no
+ * connected effect region covers `rawBeat`, or `null` if no song covers that beat or an active
+ * connected region already spans `rawBeat`.
  */
 export function canDrawInitialPoints(
   specKind: ManipSpec['kind'],
@@ -81,9 +220,24 @@ export function canDrawInitialPoints(
 ): EffectBounds | null {
   const bounds = effectPlacementBounds(specKind, deckId, rawBeat, placements, maxBeats);
   if (!bounds) return null;
-  const songId = bounds.song!.id;
-  const count = track?.keyframes.filter((kf) => kf.origin?.song === songId).length ?? 0;
-  return count < 2 ? bounds : null;
+  if (!track) return bounds;
+  for (const r of connectedRegions(track)) {
+    if (rawBeat >= r.start && rawBeat <= r.end) return null;
+  }
+  let prevBeat: number | undefined;
+  let nextBeat: number | undefined;
+  for (const kf of track.keyframes) {
+    const b = kf.time.beat;
+    if (b <= rawBeat) {
+      if (prevBeat === undefined || b > prevBeat) prevBeat = b;
+    } else if (nextBeat === undefined || b < nextBeat) {
+      nextBeat = b;
+    }
+  }
+  const minBeat = prevBeat !== undefined ? Math.max(bounds.minBeat, prevBeat + 0.05) : bounds.minBeat;
+  const maxBeat = nextBeat !== undefined ? Math.min(bounds.maxBeat, nextBeat - 0.05) : bounds.maxBeat;
+  if (minBeat > maxBeat) return null;
+  return { minBeat, maxBeat, song: bounds.song };
 }
 
 /**

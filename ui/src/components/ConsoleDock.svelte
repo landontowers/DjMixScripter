@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { open } from '@tauri-apps/plugin-dialog';
   import {
     EFFECT_CONTROLS,
     MANIP_CATEGORIES,
@@ -7,12 +8,77 @@
     type ManipSpec,
   } from '../lib/manipSpecs';
   import { clampBeatToSong } from '../lib/effectPlacement';
+  import {
+    selectEffectsForSongs,
+    type EffectSelection,
+  } from '../lib/effectRange';
   import { DEFAULT_SONG_COLOR, buildSongColorMap } from '../lib/songColors';
+  import type { LibraryEntry } from '../ipc/types';
   import { projectStore, type ManipulationKind } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
 
   let manualBpmInput = $state(128.0);
   let fxDraft = $state<Record<string, number>>({});
+  let libraryQuery = $state('');
+  let librarySort = $state<'title' | 'bpm' | 'key'>('title');
+
+  const decksList = $derived(projectStore.snapshot?.compiled.decks ?? ['A', 'B']);
+  const effectiveTargetDeck = $derived(
+    decksList.includes(uiStore.libraryTargetDeck) ? uiStore.libraryTargetDeck : (decksList[0] ?? 'A'),
+  );
+
+  const filteredLibraryTracks = $derived.by(() => {
+    const q = libraryQuery.trim().toLowerCase();
+    const list = projectStore.library.tracks.filter((t) => {
+      if (!q) return true;
+      const hay = `${t.title} ${t.artist ?? ''} ${t.key ?? ''} ${t.bpm ? Math.round(t.bpm) : ''} ${t.path}`.toLowerCase();
+      return hay.includes(q);
+    });
+    return [...list].sort((a, b) => {
+      if (librarySort === 'bpm') {
+        return (a.bpm ?? 9999) - (b.bpm ?? 9999) || a.title.localeCompare(b.title);
+      }
+      if (librarySort === 'key') {
+        return (a.key ?? 'zzz').localeCompare(b.key ?? 'zzz') || a.title.localeCompare(b.title);
+      }
+      return a.title.localeCompare(b.title);
+    });
+  });
+
+  function formatDuration(sec: number | null): string {
+    if (sec === null || !Number.isFinite(sec) || sec <= 0) return '--:--';
+    const whole = Math.round(sec);
+    const m = Math.floor(whole / 60);
+    const s = whole % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  async function handleImportLibraryFiles() {
+    const selected = await open({
+      multiple: true,
+      filters: [{ name: 'FLAC Audio', extensions: ['flac'] }],
+    });
+    if (!selected) return;
+    const paths = Array.isArray(selected) ? selected : [selected];
+    await projectStore.importLibraryPaths(paths);
+  }
+
+  async function handleImportLibraryFolder() {
+    const selected = await open({
+      directory: true,
+      multiple: true,
+    });
+    if (!selected) return;
+    const paths = Array.isArray(selected) ? selected : [selected];
+    await projectStore.importLibraryPaths(paths);
+  }
+
+  async function handleAddLibraryTrack(entry: LibraryEntry, deck = effectiveTargetDeck) {
+    if (!projectStore.snapshot) return;
+    const deckHasSongs = projectStore.snapshot.compiled.placements.some((p) => p.deck === deck);
+    const beat = deckHasSongs && projectStore.cursorBeat > 0 ? projectStore.cursorBeat : null;
+    await projectStore.addSongToDeck(entry.path, deck, beat);
+  }
 
   function fxValue(ctl: FxControl): number {
     const draft = fxDraft[ctl.key];
@@ -41,7 +107,7 @@
 
   const canSplitSelected = $derived.by(() => {
     const p = selectedPlacement;
-    if (!p) return false;
+    if (!p || projectStore.selectedPlacementIds.length !== 1) return false;
     const cur = projectStore.cursorBeat;
     return cur >= p.set_start_beat + 0.0625 && cur <= p.set_start_beat + p.duration_beats - 0.0625;
   });
@@ -65,6 +131,9 @@
       selectedPlacement.target_bpm !== null &&
       selectedPlacement.target_bpm !== undefined,
   );
+  const playBpm = $derived(isManualTempo ? masterBpm : selectedTargetBpm);
+  const fileBpm = $derived(selectedAsset?.beatgrid.bpm ?? masterBpm);
+  const stretchPct = $derived(fileBpm > 0 ? ((playBpm - fileBpm) / fileBpm) * 100 : 0);
 
   function keyframeCountForSpec(spec: ManipSpec): number {
     const snap = projectStore.snapshot;
@@ -92,6 +161,100 @@
     if (projectStore.activeManipulation === 'all') return null;
     return MANIP_SPECS.find((s) => s.kind === projectStore.activeManipulation) ?? null;
   });
+
+  interface SongClearEntry {
+    spec: ManipSpec;
+    selection: EffectSelection;
+  }
+
+  const songClearEntries = $derived.by((): SongClearEntry[] => {
+    const snap = projectStore.snapshot;
+    const p = selectedPlacement;
+    if (!snap || !p) return [];
+    const out: SongClearEntry[] = [];
+    for (const spec of MANIP_SPECS) {
+      const sel = selectEffectsForSongs(snap.compiled, [p], (t, song) =>
+        spec.matches(t.target, song.deck),
+      );
+      if (sel.ids.length > 0) {
+        out.push({ spec, selection: sel });
+      }
+    }
+    return out;
+  });
+
+  const songAllEffectsSel = $derived.by((): EffectSelection | null => {
+    const snap = projectStore.snapshot;
+    const p = selectedPlacement;
+    if (!snap || !p) return null;
+    const sel = selectEffectsForSongs(snap.compiled, [p], () => true);
+    return sel.ids.length > 0 ? sel : null;
+  });
+
+  let clearSongSpecKind = $state<Exclude<ManipulationKind, 'all'> | ''>('');
+
+  $effect(() => {
+    const entries = songClearEntries;
+    if (entries.length === 0) {
+      clearSongSpecKind = '';
+      return;
+    }
+    if (activeSpec && entries.some((e) => e.spec.kind === activeSpec.kind)) {
+      clearSongSpecKind = activeSpec.kind;
+      return;
+    }
+    if (!entries.some((e) => e.spec.kind === clearSongSpecKind)) {
+      clearSongSpecKind = entries[0].spec.kind;
+    }
+  });
+
+  const selectedSongClearEntry = $derived.by(() => {
+    return songClearEntries.find((e) => e.spec.kind === clearSongSpecKind) ?? songClearEntries[0] ?? null;
+  });
+
+  const activeSpecEffectSel = $derived.by((): EffectSelection | null => {
+    const snap = projectStore.snapshot;
+    const p = selectedPlacement;
+    const spec = activeSpec;
+    if (!snap || !p || !spec) return null;
+    const sel = selectEffectsForSongs(snap.compiled, [p], (t, song) =>
+      spec.matches(t.target, song.deck),
+    );
+    return sel.ids.length > 0 ? sel : null;
+  });
+
+  async function clearSelectedSongEffect() {
+    const p = selectedPlacement;
+    if (!p) return;
+    if (activeSpec) {
+      const sel = activeSpecEffectSel;
+      if (!sel) return;
+      uiStore.selectedKeyframe = null;
+      await projectStore.clearEffects(
+        sel.ids,
+        `Cleared ${activeSpec.shortLabel} on ${p.track_id} (Deck ${p.deck})`,
+      );
+      return;
+    }
+    const entry = selectedSongClearEntry;
+    if (!entry) return;
+    uiStore.selectedKeyframe = null;
+    await projectStore.clearEffects(
+      entry.selection.ids,
+      `Cleared ${entry.spec.shortLabel} on ${p.track_id} (Deck ${p.deck})`,
+    );
+  }
+
+  async function clearAllSelectedSongEffects() {
+    const p = selectedPlacement;
+    const sel = songAllEffectsSel;
+    if (!p || !sel) return;
+    uiStore.selectedKeyframe = null;
+    await projectStore.clearEffects(
+      sel.ids,
+      `Cleared all ${sel.effects} effect${sel.effects === 1 ? '' : 's'} on ${p.track_id} (Deck ${p.deck})`,
+    );
+  }
 
   const effectControls = $derived.by((): FxControl[] => {
     const spec = activeSpec;
@@ -166,7 +329,29 @@
 >
   <div class="dock-header">
     {#if !uiStore.dockCollapsed}
-      <span>Inspector</span>
+      <div class="dock-tabs" role="tablist" aria-label="Console Dock Mode">
+        <button
+          type="button"
+          role="tab"
+          class="dock-tab"
+          aria-selected={uiStore.dockTab === 'inspector'}
+          onclick={() => (uiStore.dockTab = 'inspector')}
+        >
+          Inspector
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="dock-tab tabular"
+          aria-selected={uiStore.dockTab === 'library'}
+          onclick={() => (uiStore.dockTab = 'library')}
+        >
+          Library ({projectStore.library.total})
+          {#if projectStore.library.pending > 0}
+            <span class="lib-dot" title="Analyzing in background"></span>
+          {/if}
+        </button>
+      </div>
     {/if}
     <button
       type="button"
@@ -181,15 +366,225 @@
 
   {#if uiStore.dockCollapsed}
     <div class="rail-icons">
-      <button type="button" class="rail-btn" title="Expand Selected Clip Inspector" onclick={expandAndFocus}>
+      <button
+        type="button"
+        class="rail-btn"
+        title="Expand Library"
+        onclick={() => {
+          uiStore.dockTab = 'library';
+          expandAndFocus();
+        }}
+      >
+        Lib
+      </button>
+      <button
+        type="button"
+        class="rail-btn"
+        title="Expand Selected Clip Inspector"
+        onclick={() => {
+          uiStore.dockTab = 'inspector';
+          expandAndFocus();
+        }}
+      >
         Clip
       </button>
-      <button type="button" class="rail-btn" title="Expand Tempo Mode" onclick={expandAndFocus}>
+      <button
+        type="button"
+        class="rail-btn"
+        title="Expand Tempo Mode"
+        onclick={() => {
+          uiStore.dockTab = 'inspector';
+          expandAndFocus();
+        }}
+      >
         BPM
       </button>
-      <button type="button" class="rail-btn" title="Expand Automation Matrix" onclick={expandAndFocus}>
+      <button
+        type="button"
+        class="rail-btn"
+        title="Expand Automation Matrix"
+        onclick={() => {
+          uiStore.dockTab = 'inspector';
+          expandAndFocus();
+        }}
+      >
         FX
       </button>
+    </div>
+  {:else if uiStore.dockTab === 'library'}
+    <div class="dock-body library-body">
+      <section class="section">
+        <div class="sec-title">
+          <span>Track Library</span>
+          <span class="badge tabular">
+            {projectStore.library.ready}/{projectStore.library.total} ready
+          </span>
+        </div>
+
+        <div class="action-row">
+          <button
+            type="button"
+            class="ui-btn primary half"
+            title="Import one or more FLAC files into the Library"
+            onclick={() => void handleImportLibraryFiles()}
+          >
+            + Files
+          </button>
+          <button
+            type="button"
+            class="ui-btn half"
+            title="Recursively import all FLAC tracks from a folder into the Library"
+            onclick={() => void handleImportLibraryFolder()}
+          >
+            + Folder
+          </button>
+        </div>
+
+        {#if projectStore.library.analyzing || projectStore.library.pending > 0}
+          {@const doneCount = projectStore.library.ready + projectStore.library.failed}
+          {@const pctDone =
+            projectStore.library.total > 0
+              ? Math.round((doneCount / projectStore.library.total) * 100)
+              : 0}
+          <div class="lib-progress">
+            <div class="lib-progress-head tabular">
+              <span>
+                {projectStore.library.analyzing
+                  ? `Analyzing: ${projectStore.library.analyzing}`
+                  : 'Queued for analysis'}
+              </span>
+              <span>{projectStore.library.pending} left</span>
+            </div>
+            <div class="lib-progress-bar">
+              <div class="lib-progress-fill" style:width={`${pctDone}%`}></div>
+            </div>
+          </div>
+        {/if}
+
+        <div class="row">
+          <span class="lbl">Target Deck</span>
+          <div class="seg-group" role="group" aria-label="Target deck when adding from library">
+            {#each decksList as d}
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed={effectiveTargetDeck === d}
+                onclick={() => (uiStore.libraryTargetDeck = d)}
+              >
+                {d}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="lib-filter-row">
+          <input
+            type="search"
+            class="ui-input lib-search"
+            placeholder="Filter title, artist, BPM, key..."
+            bind:value={libraryQuery}
+            aria-label="Filter library tracks"
+          />
+          <div class="lib-sort" role="group" aria-label="Sort library">
+            {#each [['title', 'A-Z'], ['bpm', 'BPM'], ['key', 'Key']] as const as [mode, label]}
+              <button
+                type="button"
+                class="all-pill"
+                aria-pressed={librarySort === mode}
+                onclick={() => (librarySort = mode)}
+              >
+                {label}
+              </button>
+            {/each}
+          </div>
+        </div>
+      </section>
+
+      <section class="section no-border lib-list-wrap">
+        {#if filteredLibraryTracks.length === 0}
+          <div class="empty-card lib-empty">
+            {#if projectStore.library.total === 0}
+              <p>
+                Import FLAC files or folders above. Tracks analyze and cache in the background so you
+                can add them to any deck anytime.
+              </p>
+            {:else}
+              <p>No library tracks match "{libraryQuery}".</p>
+            {/if}
+          </div>
+        {:else}
+          <div class="lib-list" role="list">
+            {#each filteredLibraryTracks as entry (entry.path)}
+              <div
+                class="lib-item"
+                role="listitem"
+                draggable={true}
+                ondragstart={(e) => {
+                  if (e.dataTransfer) {
+                    e.dataTransfer.setData('application/x-djmix-track-path', entry.path);
+                    e.dataTransfer.effectAllowed = 'copy';
+                  }
+                }}
+                title={`${entry.path}\nDrag onto timeline or click + ${effectiveTargetDeck} to add`}
+              >
+                <div class="lib-meta">
+                  <div class="lib-title-row">
+                    <span class="lib-title">{entry.title}</span>
+                    <button
+                      type="button"
+                      class="lib-rm"
+                      aria-label={`Remove ${entry.title} from library`}
+                      title="Remove from Library (keeps file on disk)"
+                      onclick={() => void projectStore.removeLibraryTrack(entry.path)}
+                    >
+                      &times;
+                    </button>
+                  </div>
+                  {#if entry.artist}
+                    <div class="lib-artist">{entry.artist}</div>
+                  {/if}
+                  <div class="lib-badges tabular">
+                    {#if entry.status === 'Ready'}
+                      {#if entry.bpm !== null}
+                        <span class="badge">{entry.bpm.toFixed(1)} BPM</span>
+                      {/if}
+                      {#if entry.key}
+                        <span class="badge key">{entry.key}</span>
+                      {/if}
+                      <span class="badge">{formatDuration(entry.duration_sec)}</span>
+                    {:else if entry.status === 'Analyzing'}
+                      <span class="badge status-busy">Analyzing&hellip;</span>
+                      {#if entry.duration_sec}
+                        <span class="badge">{formatDuration(entry.duration_sec)}</span>
+                      {/if}
+                    {:else if entry.status === 'Pending'}
+                      <span class="badge">Queued</span>
+                      {#if entry.duration_sec}
+                        <span class="badge">{formatDuration(entry.duration_sec)}</span>
+                      {/if}
+                    {:else}
+                      <span class="badge status-err" title={entry.error ?? 'Analysis failed'}>
+                        Failed
+                      </span>
+                    {/if}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="lib-add-btn tabular"
+                  disabled={!projectStore.snapshot}
+                  title={projectStore.snapshot
+                    ? `Add to Deck ${effectiveTargetDeck}`
+                    : 'Create or open a .mix project first'}
+                  onclick={() => void handleAddLibraryTrack(entry)}
+                >
+                  +{effectiveTargetDeck}
+                </button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </section>
     </div>
   {:else}
     <div class="dock-body">
@@ -297,15 +692,23 @@
             </div>
 
             <div class="row">
-              <span class="lbl">
-                Target BPM
-                <span class="badge tabular">{hasTargetOverride ? 'Override' : 'Master'}</span>
+              <span
+                class="lbl"
+                title="Playback tempo in the mix (time-stretches this song from its File BPM)"
+              >
+                Play BPM
+                <span class="badge tabular">
+                  {isManualTempo ? 'Locked' : hasTargetOverride ? 'Override' : 'Master'}
+                </span>
               </span>
               <div class="bpm-ctrl">
                 <button
                   type="button"
                   class="step-btn tabular"
-                  title="Shift target BPM down by 1"
+                  disabled={isManualTempo}
+                  title={isManualTempo
+                    ? 'Switch Master Tempo to Auto Transitions to vary BPM per song'
+                    : 'Shift play BPM down by 1'}
                   onclick={() =>
                     void projectStore.setPlacementTargetBpm(
                       selectedPlacement.id,
@@ -320,8 +723,9 @@
                   min="40"
                   max="240"
                   step="0.5"
-                  value={Number(selectedTargetBpm.toFixed(2))}
-                  aria-label="Selected song target BPM"
+                  disabled={isManualTempo}
+                  value={Number(playBpm.toFixed(2))}
+                  aria-label="Selected song playback BPM"
                   onchange={(e) =>
                     void projectStore.setPlacementTargetBpm(
                       selectedPlacement.id,
@@ -331,7 +735,10 @@
                 <button
                   type="button"
                   class="step-btn tabular"
-                  title="Shift target BPM up by 1"
+                  disabled={isManualTempo}
+                  title={isManualTempo
+                    ? 'Switch Master Tempo to Auto Transitions to vary BPM per song'
+                    : 'Shift play BPM up by 1'}
                   onclick={() =>
                     void projectStore.setPlacementTargetBpm(
                       selectedPlacement.id,
@@ -340,39 +747,18 @@
                 >
                   +1
                 </button>
-              </div>
-            </div>
-
-            <div class="row">
-              <span class="lbl">Source BPM</span>
-              <div class="bpm-ctrl">
-                <input
-                  type="number"
-                  class="ui-input bpm-input tabular"
-                  min="40"
-                  max="240"
-                  step="0.5"
-                  value={Number(selectedAsset.beatgrid.bpm.toFixed(2))}
-                  aria-label="Selected song analyzed source BPM"
-                  onchange={(e) =>
-                    projectStore.setTrackBpm(
-                      selectedPlacement.track_id,
-                      Number((e.currentTarget as HTMLInputElement).value),
-                    )}
-                />
-                <button
-                  type="button"
-                  class="all-pill tabular"
-                  title="Set target BPM to match this song's native BPM"
-                  onclick={() =>
-                    void projectStore.setPlacementTargetBpm(
-                      selectedPlacement.id,
-                      selectedAsset.beatgrid.bpm,
-                    )}
-                >
-                  Match
-                </button>
-                {#if hasTargetOverride}
+                {#if !isManualTempo && Math.abs(stretchPct) >= 0.05}
+                  <button
+                    type="button"
+                    class="all-pill tabular"
+                    title="Set Play BPM to match this file's native BPM (1:1 speed)"
+                    onclick={() =>
+                      void projectStore.setPlacementTargetBpm(selectedPlacement.id, fileBpm)}
+                  >
+                    Native
+                  </button>
+                {/if}
+                {#if !isManualTempo && hasTargetOverride}
                   <button
                     type="button"
                     class="all-pill"
@@ -383,6 +769,62 @@
                     Master
                   </button>
                 {/if}
+              </div>
+            </div>
+
+            <div class="row">
+              <span
+                class="lbl"
+                title="Native tempo recorded in the audio file (edit only to fix beat detection; use Play BPM or Master BPM to speed up or slow down)"
+              >
+                File BPM
+                <span class="badge tabular">
+                  {Math.abs(stretchPct) < 0.05
+                    ? '1:1'
+                    : `${stretchPct > 0 ? '+' : ''}${stretchPct.toFixed(1)}%`}
+                </span>
+              </span>
+              <div class="bpm-ctrl">
+                <button
+                  type="button"
+                  class="step-btn tabular"
+                  title="Halve detected File BPM (fix double-time detection)"
+                  onclick={() =>
+                    void projectStore.setTrackBpm(selectedPlacement.track_id, fileBpm * 0.5)}
+                >
+                  &times;&frac12;
+                </button>
+                <input
+                  type="number"
+                  class="ui-input bpm-input tabular"
+                  min="40"
+                  max="240"
+                  step="0.5"
+                  value={Number(fileBpm.toFixed(2))}
+                  aria-label="Selected song native file BPM"
+                  onchange={(e) =>
+                    void projectStore.setTrackBpm(
+                      selectedPlacement.track_id,
+                      Number((e.currentTarget as HTMLInputElement).value),
+                    )}
+                />
+                <button
+                  type="button"
+                  class="step-btn tabular"
+                  title="Double detected File BPM (fix half-time detection)"
+                  onclick={() =>
+                    void projectStore.setTrackBpm(selectedPlacement.track_id, fileBpm * 2)}
+                >
+                  &times;2
+                </button>
+                <button
+                  type="button"
+                  class="all-pill"
+                  title="Restore analyzer-detected native File BPM"
+                  onclick={() => void projectStore.resetTrackBpm(selectedPlacement.track_id)}
+                >
+                  Auto
+                </button>
               </div>
             </div>
 
@@ -416,25 +858,29 @@
                 class="ui-btn half"
                 disabled={!canSplitSelected}
                 title={canSplitSelected
-                  ? `Split at ${projectStore.cursorBeat.toFixed(2)}b (S)`
-                  : 'Place playhead inside selected clip to split (S)'}
-                onclick={() => projectStore.splitSelectedAtCursor()}
+                  ? `Split selected song at playhead (${projectStore.cursorBeat.toFixed(2)}b)`
+                  : 'Place playhead inside a single selected clip to split'}
+                onclick={(e) => {
+                  (e.currentTarget as HTMLButtonElement).blur();
+                  void projectStore.splitSelectedAtCursor();
+                }}
               >
-                Split (S)
+                Split
               </button>
               <button
                 type="button"
                 class="ui-btn amber half"
                 aria-pressed={projectStore.loopSelectMode}
-                title="Drag across clip waveform to select a region to loop (R)"
-                onclick={() => {
+                title="Drag across clip waveform to select a region to loop"
+                onclick={(e) => {
+                  (e.currentTarget as HTMLButtonElement).blur();
                   projectStore.loopSelectMode = !projectStore.loopSelectMode;
                   if (!projectStore.loopSelectMode) {
                     projectStore.loopRegion = null;
                   }
                 }}
               >
-                Loop Reg (R)
+                Loop Reg
               </button>
             </div>
 
@@ -474,8 +920,11 @@
                     type="button"
                     class="ui-btn primary"
                     disabled={!projectStore.loopRegion}
-                    title="Cut and paste selected region N times (Enter)"
-                    onclick={() => projectStore.applyLoopRegion()}
+                    title="Cut and repeat selected region N times"
+                    onclick={(e) => {
+                      (e.currentTarget as HTMLButtonElement).blur();
+                      void projectStore.applyLoopRegion();
+                    }}
                   >
                     Apply
                   </button>
@@ -507,9 +956,12 @@
                 class="ui-btn amber"
                 disabled={!projectStore.snapshot}
                 aria-pressed={projectStore.loopSelectMode}
-                onclick={() => (projectStore.loopSelectMode = true)}
+                onclick={(e) => {
+                  (e.currentTarget as HTMLButtonElement).blur();
+                  projectStore.loopSelectMode = true;
+                }}
               >
-                Loop Region Tool (R)
+                Loop Region Tool
               </button>
             {/if}
           </div>
@@ -661,6 +1113,74 @@
               </div>
             {/each}
           {/if}
+
+          <div class="fx-clear-box">
+            {#if selectedPlacement}
+              <div class="fx-clear-track" title={`Target track: ${selectedPlacement.track_id} (Deck ${selectedPlacement.deck})`}>
+                {#if selectedSongColor}
+                  <span class="clip-swatch" style:background={selectedSongColor.hex}></span>
+                {/if}
+                <span class="clip-title-text">{selectedPlacement.track_id}</span>
+                <span class="badge tabular">Deck {selectedPlacement.deck}</span>
+              </div>
+              <div class="fx-clear-row">
+                {#if activeSpec}
+                  <button
+                    type="button"
+                    class="del-btn half"
+                    disabled={!activeSpecEffectSel}
+                    title={activeSpecEffectSel
+                      ? `Clear all ${activeSpec.label} keyframes on ${selectedPlacement.track_id} only`
+                      : `No ${activeSpec.label} on ${selectedPlacement.track_id}`}
+                    onclick={() => void clearSelectedSongEffect()}
+                  >
+                    Clear {activeSpec.shortLabel}
+                  </button>
+                {:else}
+                  <select
+                    class="ui-input fx-select"
+                    aria-label="Effect to clear from selected track"
+                    disabled={songClearEntries.length === 0}
+                    bind:value={clearSongSpecKind}
+                  >
+                    {#if songClearEntries.length === 0}
+                      <option value="">No FX on track</option>
+                    {:else}
+                      {#each songClearEntries as entry (entry.spec.kind)}
+                        <option value={entry.spec.kind}>
+                          {entry.spec.shortLabel} ({entry.selection.keyframes.size})
+                        </option>
+                      {/each}
+                    {/if}
+                  </select>
+                  <button
+                    type="button"
+                    class="del-btn"
+                    disabled={!selectedSongClearEntry}
+                    title={selectedSongClearEntry
+                      ? `Clear all ${selectedSongClearEntry.spec.label} keyframes on ${selectedPlacement.track_id} only`
+                      : 'No matching effect on this track'}
+                    onclick={() => void clearSelectedSongEffect()}
+                  >
+                    Clear FX
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="del-btn"
+                  disabled={!songAllEffectsSel}
+                  title={songAllEffectsSel
+                    ? `Clear all effects on ${selectedPlacement.track_id} (Deck ${selectedPlacement.deck}) only`
+                    : 'This track has no effects'}
+                  onclick={() => void clearAllSelectedSongEffects()}
+                >
+                  Clear All
+                </button>
+              </div>
+            {:else}
+              <span class="fx-clear-hint">Select a track to clear its effects.</span>
+            {/if}
+          </div>
         </div>
 
         {#each MANIP_CATEGORIES as cat}
@@ -1033,6 +1553,61 @@
     gap: 5px;
   }
 
+  .fx-clear-box {
+    margin-top: 2px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .fx-clear-track {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .fx-clear-track .badge {
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+
+  .fx-clear-hint {
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .fx-clear-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .fx-select {
+    flex: 1;
+    min-width: 0;
+    height: 21px;
+    padding: 0 4px;
+    font-size: 10px;
+  }
+
+  .del-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  @media (hover: hover) {
+    .del-btn:disabled:hover {
+      border-color: var(--border-strong);
+      color: var(--text-secondary);
+    }
+  }
+
   .half {
     flex: 1;
     font-size: 11px;
@@ -1257,5 +1832,229 @@
     padding: 0 4px;
     font-size: 10px;
     text-align: right;
+  }
+
+  .dock-tabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .dock-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 3px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
+
+  .dock-tab[aria-selected='true'] {
+    background: var(--bg-control);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .lib-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--accent-primary);
+  }
+
+  .lib-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 7px;
+    border-radius: 4px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .lib-progress-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 10px;
+    color: var(--text-secondary);
+  }
+
+  .lib-progress-head > span:first-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lib-progress-bar {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--bg-control);
+    overflow: hidden;
+  }
+
+  .lib-progress-fill {
+    height: 100%;
+    background: var(--accent-primary);
+    transition: width 150ms ease;
+  }
+
+  .lib-filter-row {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .lib-search {
+    width: 100%;
+    height: 24px;
+    font-size: 11px;
+  }
+
+  .lib-sort {
+    display: flex;
+    gap: 4px;
+  }
+
+  .lib-sort .all-pill[aria-pressed='true'] {
+    background: var(--accent-primary);
+    border-color: var(--accent-primary);
+    color: #fff;
+  }
+
+  .lib-list-wrap {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .lib-empty {
+    min-height: 96px;
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+
+  .lib-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .lib-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 7px;
+    border-radius: 4px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    cursor: grab;
+  }
+
+  .lib-item:hover {
+    border-color: var(--border-strong);
+  }
+
+  .lib-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .lib-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+  }
+
+  .lib-title {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lib-artist {
+    font-size: 10px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lib-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+    margin-top: 2px;
+  }
+
+  .badge.status-busy {
+    color: var(--accent-primary);
+    border-color: rgba(59, 130, 246, 0.4);
+  }
+
+  .badge.status-err {
+    color: var(--accent-danger);
+    border-color: rgba(248, 113, 113, 0.4);
+  }
+
+  .lib-rm {
+    opacity: 0;
+    padding: 0 3px;
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .lib-item:hover .lib-rm,
+  .lib-rm:focus-visible {
+    opacity: 1;
+  }
+
+  .lib-rm:hover {
+    color: var(--accent-danger);
+  }
+
+  .lib-add-btn {
+    flex-shrink: 0;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 4px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-control);
+    color: var(--text-primary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .lib-add-btn:hover:not(:disabled) {
+    background: var(--accent-primary);
+    border-color: var(--accent-primary);
+    color: #fff;
+  }
+
+  .lib-add-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
   }
 </style>

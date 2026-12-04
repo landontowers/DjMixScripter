@@ -322,6 +322,403 @@ impl BeatRepeatRoll {
     }
 }
 
+/// 6-stage LFO-modulated stereo phaser with allpass cascade and feedback.
+pub struct StereoPhaser {
+    sample_rate: u32,
+    phase: f64,
+    mix: OnePoleSmoother,
+    rate_hz: f64,
+    feedback: f64,
+    x_prev_l: [f64; 6],
+    y_prev_l: [f64; 6],
+    x_prev_r: [f64; 6],
+    y_prev_r: [f64; 6],
+    fb_l: f64,
+    fb_r: f64,
+}
+
+impl StereoPhaser {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            phase: 0.0,
+            mix: OnePoleSmoother::new(0.0, 10.0, sample_rate),
+            rate_hz: 0.40,
+            feedback: 0.45,
+            x_prev_l: [0.0; 6],
+            y_prev_l: [0.0; 6],
+            x_prev_r: [0.0; 6],
+            y_prev_r: [0.0; 6],
+            fb_l: 0.0,
+            fb_r: 0.0,
+        }
+    }
+
+    pub fn set_params(&mut self, mix: f64, rate_hz: f64, feedback: f64) {
+        self.mix.set_target(mix.clamp(0.0, 1.0));
+        self.rate_hz = rate_hz.clamp(0.05, 5.0);
+        self.feedback = feedback.clamp(-0.85, 0.85);
+    }
+
+    #[inline]
+    fn allpass_cascade(x_in: f64, a: f64, x_prev: &mut [f64; 6], y_prev: &mut [f64; 6]) -> f64 {
+        let mut x = x_in;
+        for s in 0..6 {
+            let y = a * x + x_prev[s] - a * y_prev[s];
+            x_prev[s] = x;
+            y_prev[s] = y;
+            x = y;
+        }
+        x
+    }
+
+    pub fn process(&mut self, block: &mut StereoBlock) {
+        let sr = self.sample_rate as f64;
+        let phase_inc = self.rate_hz / sr;
+        let min_hz = 220.0_f64;
+        let max_hz = 3600.0_f64;
+
+        for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
+            let m = self.mix.next();
+            let lfo_l = 0.5 + 0.5 * (2.0 * std::f64::consts::PI * self.phase).sin();
+            let lfo_r = 0.5 + 0.5 * (2.0 * std::f64::consts::PI * (self.phase + 0.25)).sin();
+            self.phase = (self.phase + phase_inc).fract();
+
+            let fc_l = min_hz * (max_hz / min_hz).powf(lfo_l);
+            let fc_r = min_hz * (max_hz / min_hz).powf(lfo_r);
+            let t_l = (std::f64::consts::PI * fc_l / sr).clamp(0.005, 1.4).tan();
+            let t_r = (std::f64::consts::PI * fc_r / sr).clamp(0.005, 1.4).tan();
+            let a_l = (t_l - 1.0) / (t_l + 1.0);
+            let a_r = (t_r - 1.0) / (t_r + 1.0);
+
+            let dry_l = *l;
+            let dry_r = *r;
+            let wet_l = Self::allpass_cascade(
+                dry_l + self.fb_l * self.feedback,
+                a_l,
+                &mut self.x_prev_l,
+                &mut self.y_prev_l,
+            );
+            let wet_r = Self::allpass_cascade(
+                dry_r + self.fb_r * self.feedback,
+                a_r,
+                &mut self.x_prev_r,
+                &mut self.y_prev_r,
+            );
+            self.fb_l = wet_l.clamp(-4.0, 4.0);
+            self.fb_r = wet_r.clamp(-4.0, 4.0);
+
+            if m > 1e-5 {
+                *l = dry_l * (1.0 - m * 0.5) + wet_l * (m * 0.5);
+                *r = dry_r * (1.0 - m * 0.5) + wet_r * (m * 0.5);
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = 0.0;
+        self.x_prev_l = [0.0; 6];
+        self.y_prev_l = [0.0; 6];
+        self.x_prev_r = [0.0; 6];
+        self.y_prev_r = [0.0; 6];
+        self.fb_l = 0.0;
+        self.fb_r = 0.0;
+    }
+}
+
+/// Quadrature LFO stereo chorus.
+pub struct StereoChorus {
+    sample_rate: u32,
+    buf_l: Vec<f64>,
+    buf_r: Vec<f64>,
+    write_idx: usize,
+    phase: f64,
+    mix: OnePoleSmoother,
+    rate_hz: f64,
+    depth_ms: f64,
+}
+
+impl StereoChorus {
+    pub fn new(sample_rate: u32) -> Self {
+        let cap = ((sample_rate as f64 * 0.05).ceil() as usize).max(128);
+        Self {
+            sample_rate,
+            buf_l: vec![0.0; cap],
+            buf_r: vec![0.0; cap],
+            write_idx: 0,
+            phase: 0.0,
+            mix: OnePoleSmoother::new(0.0, 10.0, sample_rate),
+            rate_hz: 0.80,
+            depth_ms: 4.5,
+        }
+    }
+
+    pub fn set_params(&mut self, mix: f64, rate_hz: f64, depth_ms: f64) {
+        self.mix.set_target(mix.clamp(0.0, 1.0));
+        self.rate_hz = rate_hz.clamp(0.05, 5.0);
+        self.depth_ms = depth_ms.clamp(0.5, 12.0);
+    }
+
+    pub fn process(&mut self, block: &mut StereoBlock) {
+        let sr = self.sample_rate as f64;
+        let len = self.buf_l.len();
+        let phase_inc = self.rate_hz / sr;
+        let base_delay = 0.012 * sr;
+        let mod_depth = (self.depth_ms * 0.001) * sr;
+
+        for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
+            let m = self.mix.next();
+            let lfo_l = 0.5 + 0.5 * (2.0 * std::f64::consts::PI * self.phase).sin();
+            let lfo_r = 0.5 + 0.5 * (2.0 * std::f64::consts::PI * (self.phase + 0.25)).sin();
+            self.phase = (self.phase + phase_inc).fract();
+
+            let dry_l = *l;
+            let dry_r = *r;
+            self.buf_l[self.write_idx] = dry_l;
+            self.buf_r[self.write_idx] = dry_r;
+
+            let tap_l = read_frac(&self.buf_l, self.write_idx, base_delay + lfo_l * mod_depth);
+            let tap_r = read_frac(&self.buf_r, self.write_idx, base_delay + lfo_r * mod_depth);
+            self.write_idx = (self.write_idx + 1) % len;
+
+            if m > 1e-5 {
+                *l = dry_l * (1.0 - m * 0.5) + tap_l * (m * 0.5);
+                *r = dry_r * (1.0 - m * 0.5) + tap_r * (m * 0.5);
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.write_idx = 0;
+        self.phase = 0.0;
+    }
+}
+
+/// Beat-grid-synced rhythmic sidechain ducking envelope.
+pub struct SidechainDuck {
+    sample_rate: u32,
+    mix: OnePoleSmoother,
+    env: OnePoleSmoother,
+    rate_beats: f64,
+    release: f64,
+}
+
+impl SidechainDuck {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            mix: OnePoleSmoother::new(0.0, 10.0, sample_rate),
+            env: OnePoleSmoother::new(1.0, 2.0, sample_rate),
+            rate_beats: 1.0,
+            release: 0.55,
+        }
+    }
+
+    pub fn set_params(&mut self, mix: f64, rate_beats: f64, release: f64) {
+        self.mix.set_target(mix.clamp(0.0, 1.0));
+        self.rate_beats = rate_beats.clamp(0.25, 4.0);
+        self.release = release.clamp(0.15, 0.95);
+    }
+
+    pub fn process(&mut self, block: &mut StereoBlock, bpm: f64, block_start_beat: f64) {
+        let beats_per_sample = (bpm.max(20.0) / 60.0) / self.sample_rate as f64;
+        for (i, (l, r)) in block.left.iter_mut().zip(block.right.iter_mut()).enumerate() {
+            let m = self.mix.next();
+            let beat = block_start_beat + i as f64 * beats_per_sample;
+            let phase = (beat / self.rate_beats).rem_euclid(1.0);
+            let target_env = if phase < self.release {
+                let u = (phase / self.release).clamp(0.0, 1.0);
+                // Smooth logarithmic-like recovery from ducked floor back up to unity.
+                u * (2.0 - u)
+            } else {
+                1.0
+            };
+            self.env.set_target(target_env);
+            let e = self.env.next();
+            if m > 1e-5 {
+                let gain = (1.0 - m) + m * e;
+                *l *= gain;
+                *r *= gain;
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.env.snap(1.0);
+    }
+}
+
+/// Tempo-synced sinusoidal stereo auto-panner.
+pub struct TempoAutoPan {
+    sample_rate: u32,
+    mix: OnePoleSmoother,
+    rate_beats: f64,
+}
+
+impl TempoAutoPan {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            mix: OnePoleSmoother::new(0.0, 10.0, sample_rate),
+            rate_beats: 2.0,
+        }
+    }
+
+    pub fn set_params(&mut self, mix: f64, rate_beats: f64) {
+        self.mix.set_target(mix.clamp(0.0, 1.0));
+        self.rate_beats = rate_beats.clamp(0.25, 8.0);
+    }
+
+    pub fn process(&mut self, block: &mut StereoBlock, bpm: f64, block_start_beat: f64) {
+        let beats_per_sample = (bpm.max(20.0) / 60.0) / self.sample_rate as f64;
+        for (i, (l, r)) in block.left.iter_mut().zip(block.right.iter_mut()).enumerate() {
+            let m = self.mix.next();
+            if m <= 1e-5 {
+                continue;
+            }
+            let beat = block_start_beat + i as f64 * beats_per_sample;
+            let pan = m * (2.0 * std::f64::consts::PI * (beat / self.rate_beats)).sin();
+            let p = ((pan + 1.0) * 0.5).clamp(0.0, 1.0);
+            let angle = p * std::f64::consts::FRAC_PI_2;
+            *l *= angle.cos() * std::f64::consts::SQRT_2;
+            *r *= angle.sin() * std::f64::consts::SQRT_2;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.mix.snap(0.0);
+    }
+}
+
+/// Tempo-synced smooth sinusoidal amplitude tremolo.
+pub struct TempoTremolo {
+    sample_rate: u32,
+    mix: OnePoleSmoother,
+    rate_beats: f64,
+}
+
+impl TempoTremolo {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            mix: OnePoleSmoother::new(0.0, 10.0, sample_rate),
+            rate_beats: 0.5,
+        }
+    }
+
+    pub fn set_params(&mut self, mix: f64, rate_beats: f64) {
+        self.mix.set_target(mix.clamp(0.0, 1.0));
+        self.rate_beats = rate_beats.clamp(0.125, 4.0);
+    }
+
+    pub fn process(&mut self, block: &mut StereoBlock, bpm: f64, block_start_beat: f64) {
+        let beats_per_sample = (bpm.max(20.0) / 60.0) / self.sample_rate as f64;
+        for (i, (l, r)) in block.left.iter_mut().zip(block.right.iter_mut()).enumerate() {
+            let m = self.mix.next();
+            if m <= 1e-5 {
+                continue;
+            }
+            let beat = block_start_beat + i as f64 * beats_per_sample;
+            let lfo = 0.5 * (1.0 + (2.0 * std::f64::consts::PI * (beat / self.rate_beats)).cos());
+            let gain = 1.0 - m * (1.0 - lfo);
+            *l *= gain;
+            *r *= gain;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.mix.snap(0.0);
+    }
+}
+
+/// Resonant sweeping stereo noise riser whose filter opens with its mix curve (`0% -> 100%`).
+pub struct NoiseRiser {
+    sample_rate: u32,
+    mix: OnePoleSmoother,
+    res: f64,
+    rng_state: u64,
+    ic1_l: f64,
+    ic2_l: f64,
+    ic1_r: f64,
+    ic2_r: f64,
+}
+
+impl NoiseRiser {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            mix: OnePoleSmoother::new(0.0, 12.0, sample_rate),
+            res: 2.2,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+            ic1_l: 0.0,
+            ic2_l: 0.0,
+            ic1_r: 0.0,
+            ic2_r: 0.0,
+        }
+    }
+
+    pub fn set_params(&mut self, mix: f64, res: f64) {
+        self.mix.set_target(mix.clamp(0.0, 1.0));
+        self.res = res.clamp(0.5, 8.0);
+    }
+
+    #[inline]
+    fn next_white(&mut self) -> f64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        // Scale to [-1, 1]
+        ((x >> 11) as f64 / ((1_u64 << 53) as f64)) * 2.0 - 1.0
+    }
+
+    pub fn process(&mut self, block: &mut StereoBlock) {
+        let sr = self.sample_rate as f64;
+        let k = 1.0 / self.res.max(0.5);
+
+        for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
+            let m = self.mix.next();
+            if m <= 1e-5 {
+                continue;
+            }
+            let fc = (180.0 * (10_000.0_f64 / 180.0).powf(m)).min(sr * 0.42);
+            let g = (std::f64::consts::PI * fc / sr).tan();
+            let a1 = 1.0 / (1.0 + g * (g + k));
+            let a2 = g * a1;
+            let a3 = g * a2;
+
+            let n_l = self.next_white();
+            let v3_l = n_l - self.ic2_l;
+            let v1_l = a1 * self.ic1_l + a2 * v3_l;
+            let v2_l = self.ic2_l + a2 * self.ic1_l + a3 * v3_l;
+            self.ic1_l = 2.0 * v1_l - self.ic1_l;
+            self.ic2_l = 2.0 * v2_l - self.ic2_l;
+
+            let n_r = self.next_white();
+            let v3_r = n_r - self.ic2_r;
+            let v1_r = a1 * self.ic1_r + a2 * v3_r;
+            let v2_r = self.ic2_r + a2 * self.ic1_r + a3 * v3_r;
+            self.ic1_r = 2.0 * v1_r - self.ic1_r;
+            self.ic2_r = 2.0 * v2_r - self.ic2_r;
+
+            let sweep_l = (v1_l * 0.7 + (n_l - k * v1_l - v2_l) * 0.3) * (0.32 * m);
+            let sweep_r = (v1_r * 0.7 + (n_r - k * v1_r - v2_r) * 0.3) * (0.32 * m);
+            *l += sweep_l;
+            *r += sweep_r;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.ic1_l = 0.0;
+        self.ic2_l = 0.0;
+        self.ic1_r = 0.0;
+        self.ic2_r = 0.0;
+    }
+}
+
 #[inline]
 fn read_frac(buf: &[f64], write_idx: usize, delay: f64) -> f64 {
     let len = buf.len();
@@ -441,5 +838,75 @@ mod tests {
         dry.right.fill(0.33);
         roll.process(&mut dry);
         assert!((dry.left[900] - 0.33).abs() < 0.05);
+    }
+
+    #[test]
+    fn phaser_chorus_duck_autopan_tremolo_and_riser_process_cleanly() {
+        let sr = 48_000;
+        let bpm = 120.0; // 24_000 samples/beat
+
+        let mut phaser = StereoPhaser::new(sr);
+        phaser.mix.snap(1.0);
+        phaser.set_params(1.0, 0.8, 0.5);
+        let mut b = StereoBlock::new(1024);
+        for i in 0..1024 {
+            let s = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / sr as f64).sin() * 0.5;
+            b.left[i] = s;
+            b.right[i] = s;
+        }
+        phaser.process(&mut b);
+        assert!(b.left.iter().all(|v| v.is_finite()));
+        phaser.reset();
+
+        let mut chorus = StereoChorus::new(sr);
+        chorus.mix.snap(1.0);
+        chorus.set_params(1.0, 1.0, 6.0);
+        chorus.process(&mut b);
+        assert!(b.left.iter().any(|&v| v.abs() > 0.01));
+        chorus.reset();
+
+        // SidechainDuck: beat 0 dips gain low; later in beat recovers toward unity
+        let mut duck = SidechainDuck::new(sr);
+        duck.mix.snap(1.0);
+        duck.set_params(1.0, 1.0, 0.5);
+        let mut duck_block = StereoBlock::new(24_000);
+        duck_block.left.fill(1.0);
+        duck_block.right.fill(1.0);
+        duck.process(&mut duck_block, bpm, 0.0);
+        assert!(duck_block.left[300] < 0.3, "expected beat start dip, got {}", duck_block.left[300]);
+        assert!(duck_block.left[18_000] > 0.9, "expected beat recovery, got {}", duck_block.left[18_000]);
+
+        // TempoAutoPan: at phase 1/4 beat of rate=4b -> sin(pi/2)=+1 (pans right)
+        let mut ap = TempoAutoPan::new(sr);
+        ap.mix.snap(1.0);
+        ap.set_params(1.0, 4.0);
+        let mut ap_block = StereoBlock::new(512);
+        ap_block.left.fill(0.5);
+        ap_block.right.fill(0.5);
+        ap.process(&mut ap_block, bpm, 1.0);
+        assert!(ap_block.right[64] > ap_block.left[64] + 0.5);
+
+        // TempoTremolo: at phase 0.25 beats of rate=0.5b -> cos(pi)=-1 -> dips smoothly
+        let mut trem = TempoTremolo::new(sr);
+        trem.mix.snap(1.0);
+        trem.set_params(1.0, 0.5);
+        let mut t_block = StereoBlock::new(512);
+        t_block.left.fill(0.8);
+        t_block.right.fill(0.8);
+        trem.process(&mut t_block, bpm, 0.25);
+        assert!(t_block.left[0].abs() < 0.05);
+
+        // NoiseRiser: silent at 0, energetic sweep at 1.0
+        let mut riser = NoiseRiser::new(sr);
+        riser.set_params(0.0, 2.5);
+        let mut r_block = StereoBlock::new(512);
+        riser.process(&mut r_block);
+        assert!(r_block.left.iter().all(|&v| v == 0.0));
+        riser.mix.snap(1.0);
+        riser.set_params(1.0, 2.5);
+        riser.process(&mut r_block);
+        let energy: f64 = r_block.left.iter().map(|v| v * v).sum();
+        assert!(energy > 0.01, "expected riser sweep noise energy, got {energy}");
+        riser.reset();
     }
 }

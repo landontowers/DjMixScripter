@@ -24,6 +24,15 @@ pub struct DecodedFlac {
     pub right: Vec<f64>,
 }
 
+/// Header and Vorbis comment metadata extracted without decoding audio samples.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlacMetadata {
+    pub info: FlacInfo,
+    pub duration_sec: Option<f64>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+}
+
 pub fn read_flac_info(path: &Path) -> Result<FlacInfo, MixError> {
     let reader = claxon::FlacReader::open(path)
         .map_err(|e| MixError::DspInit(format!("failed to open FLAC {}: {e}", path.display())))?;
@@ -33,6 +42,42 @@ pub fn read_flac_info(path: &Path) -> Result<FlacInfo, MixError> {
         channels: si.channels,
         bits_per_sample: si.bits_per_sample,
         total_samples: si.samples,
+    })
+}
+
+/// Reads stream duration and optional `TITLE`/`ARTIST` tags from a FLAC header without decoding.
+pub fn read_flac_metadata(path: &Path) -> Result<FlacMetadata, MixError> {
+    let reader = claxon::FlacReader::open(path)
+        .map_err(|e| MixError::DspInit(format!("failed to open FLAC {}: {e}", path.display())))?;
+    let si = reader.streaminfo();
+    let info = FlacInfo {
+        sample_rate: si.sample_rate,
+        channels: si.channels,
+        bits_per_sample: si.bits_per_sample,
+        total_samples: si.samples,
+    };
+    let duration_sec = si
+        .samples
+        .filter(|_| si.sample_rate > 0)
+        .map(|s| s as f64 / si.sample_rate as f64);
+    let mut title = None;
+    let mut artist = None;
+    for (k, v) in reader.tags() {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("TITLE") && title.is_none() {
+            title = Some(trimmed.to_string());
+        } else if k.eq_ignore_ascii_case("ARTIST") && artist.is_none() {
+            artist = Some(trimmed.to_string());
+        }
+    }
+    Ok(FlacMetadata {
+        info,
+        duration_sec,
+        title,
+        artist,
     })
 }
 

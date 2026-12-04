@@ -11,13 +11,24 @@ import {
   draggedDeckHeight,
   hitDeckBoundary,
 } from '../src/lib/deckLayout.ts';
-import { effectRuns, selectEffectsInRange, targetDeck } from '../src/lib/effectRange.ts';
+import {
+  effectRuns,
+  selectEffectsForSongs,
+  selectEffectsInRange,
+  targetDeck,
+} from '../src/lib/effectRange.ts';
 import {
   canDrawInitialPoints,
   clampBeatToSong,
+  connectableNeighbors,
+  connectedRegions,
   effectPlacementBounds,
   findCoveringPlacement,
+  findNearestKeyframeHit,
+  isKeyframeUnconnected,
+  isSegmentConnected,
   keyframeDragBounds,
+  pendingPlacementBounds,
 } from '../src/lib/effectPlacement.ts';
 import { computeSyncedMoves, toggleSelectionId } from '../src/lib/placementSelection.ts';
 import { encodePeakTexel, packedTextureDimensions } from '../src/lib/glWaveform.ts';
@@ -137,6 +148,100 @@ test('effectRuns splits runs at resting stretches and selectEffectsInRange respe
   assert.equal(reversed.effects, 1);
 });
 
+test('selectEffectsForSongs targets a specific song and optionally a specific effect', () => {
+  const songKf = (
+    beat: number,
+    value: number,
+    stmt_id: number,
+    song: number | null,
+    template_call_id: number | null = null,
+  ) => ({
+    time: { beat, seconds: beat * 0.5, sample: Math.round(beat * 24000) },
+    value,
+    curve: 'Linear' as const,
+    origin: { node_id: stmt_id, byte_start: 0, byte_end: 1, template_call_id, stmt_id, song },
+  });
+
+  const placement = (id: number, deck: string, set_start_beat: number, duration_beats: number) => ({
+    id,
+    track_id: `song_${id}`,
+    deck,
+    set_start_beat,
+    track_cue_in_beat: 0,
+    duration_beats,
+    target_bpm: null,
+    pitch_mode: 'KeyLock' as const,
+    sync_mode: 'Beatmatched' as const,
+    gain_trim_db: 0,
+    origin: null,
+  });
+
+  const song1 = placement(1, 'A', 0, 64);
+  const song2SameDeck = placement(2, 'A', 48, 48); // Overlaps tail of song 1 on Deck A
+  const song3OtherDeck = placement(3, 'B', 0, 64);
+
+  const eqA = {
+    target: { DeckEq: { deck: 'A', band: 'Low' as const } },
+    default_value: 1,
+    keyframes: [
+      songKf(8, 0, 101, 1), // song 1 eq.low (region 1)
+      songKf(16, 1, 101, 1),
+      songKf(32, 0.2, 102, 1), // song 1 eq.low (region 2)
+      songKf(52, 0.4, 103, null), // deck-level eq inside BOTH song 1 & song 2 span -> song 1 & 2 if wholly inside
+      songKf(56, 0.5, 201, 2), // song 2 eq.low (even though < 64b, owned strictly by song 2!)
+    ],
+  };
+  const echoA = {
+    target: { DeckSend: { deck: 'A', bus: 'echo' } },
+    default_value: 0,
+    keyframes: [
+      songKf(24, 0.5, 104, 1), // song 1 echo
+      songKf(60, 0.7, 202, 2), // song 2 echo
+    ],
+  };
+  const sharedTplA = {
+    target: { DeckFader: { deck: 'A' } },
+    default_value: 1,
+    keyframes: [songKf(10, 0.5, 301, null, 99), songKf(70, 1.0, 302, null, 99)], // cross-song template
+  };
+  const eqB = {
+    target: { DeckEq: { deck: 'B', band: 'Low' as const } },
+    default_value: 1,
+    keyframes: [songKf(8, 0, 401, 3)],
+  };
+
+  const mix = {
+    sample_rate: 48000,
+    target_lufs: -14,
+    true_peak_ceiling_db: -1,
+    tempo_mode: 'Manual' as const,
+    default_echo_beats: 0.75,
+    fx_defaults: {} as any,
+    decks: ['A', 'B'],
+    fx_buses: ['echo', 'reverb', 'shimmer'],
+    tracks: {},
+    tempo_map: { segments: [] },
+    placements: [song1, song2SameDeck, song3OtherDeck],
+    automations: [eqA, echoA, sharedTplA, eqB],
+    markers: [],
+  };
+
+  const eqSpec = MANIP_SPECS.find((s) => s.kind === 'eq.low')!;
+  const song1EqOnly = selectEffectsForSongs(mix, [song1], (t, s) => eqSpec.matches(t.target, s.deck));
+  assert.deepEqual(song1EqOnly.ids, [101, 102, 103]);
+
+  const song1All = selectEffectsForSongs(mix, [song1], () => true);
+  assert.deepEqual(song1All.ids, [101, 102, 103, 104]);
+
+  const song2EqOnly = selectEffectsForSongs(mix, [song2SameDeck], (t, s) =>
+    eqSpec.matches(t.target, s.deck),
+  );
+  assert.deepEqual(song2EqOnly.ids, [103, 201]);
+
+  const song3All = selectEffectsForSongs(mix, [song3OtherDeck], () => true);
+  assert.deepEqual(song3All.ids, [401]);
+});
+
 test('wheelDeltaPx converts pixel/line/page modes and WheelPanner handles notches vs trackpad streams', () => {
   assert.equal(wheelDeltaPx(5, 0, 800), 5);
   assert.equal(wheelDeltaPx(2, 1, 800), 2 * LINE_PX);
@@ -168,6 +273,14 @@ test('MANIP_SPECS normalization round-trips, EFFECT_CONTROLS presets, and time f
   assert.equal(echoSpec.formatDisplay(0.333), '0.33b');
   assert.ok(EFFECT_CONTROLS['gate.mix']?.length === 2);
   assert.ok(EFFECT_CONTROLS['echo.time']?.some((c) => c.presets?.some((p) => p.label === '3/4')));
+  const lpfSpec = MANIP_SPECS.find((s) => s.kind === 'lpf.mix')!;
+  const hpfSpec = MANIP_SPECS.find((s) => s.kind === 'hpf.mix')!;
+  assert.equal(lpfSpec.formatDisplay(0), '0% (Off)');
+  assert.ok(lpfSpec.formatDisplay(0.5).includes('693 Hz'));
+  assert.equal(hpfSpec.formatDisplay(0), '0% (Off)');
+  assert.ok(hpfSpec.formatDisplay(0.5).includes('529 Hz'));
+  assert.equal(EFFECT_CONTROLS['lpf.mix']?.[0]?.key, 'lpf_res');
+  assert.equal(EFFECT_CONTROLS['hpf.mix']?.[0]?.key, 'hpf_res');
 
   assert.equal(formatTimecode(0), '00:00.00');
   assert.equal(formatTimecode(65.25), '01:05.25');
@@ -309,12 +422,74 @@ test('effectPlacement requires a covering song for deck effects and bounds drags
     default_value: 1,
     keyframes: [mkKf(20, 1), mkKf(50, 1)],
   };
+  // Inside existing connected region [20, 50]: must click the line, not empty space
   assert.equal(canDrawInitialPoints('eq.low', eqTrack, placements, 'A', 30, 160), null);
+  // Beyond existing connected region on the SAME song [16, 64]: starts a new unconnected point
+  assert.deepEqual(canDrawInitialPoints('eq.low', eqTrack, placements, 'A', 56, 160), {
+    minBeat: 50.05,
+    maxBeat: 64,
+    song: placements[0],
+  });
+  assert.deepEqual(canDrawInitialPoints('eq.low', eqTrack, placements, 'A', 17, 160), {
+    minBeat: 16,
+    maxBeat: 19.95,
+    song: placements[0],
+  });
   assert.equal(canDrawInitialPoints('eq.low', eqTrack, placements, 'A', 70, 160), null);
   assert.deepEqual(canDrawInitialPoints('eq.low', eqTrack, placements, 'A', 90, 160), {
     minBeat: 80,
     maxBeat: 112,
     song: placements[1],
+  });
+
+  // Two disconnected regions + an isolated point in the middle
+  const mkFlagKf = (beat: number, song: number | null, prev: boolean, next: boolean) => ({
+    ...mkKf(beat, song),
+    connect_prev: prev,
+    connect_next: next,
+  });
+  const multiTrack = {
+    target: { DeckEq: { deck: 'A', band: 'Low' as const } },
+    default_value: 1,
+    keyframes: [
+      mkFlagKf(18, 1, false, true),
+      mkFlagKf(24, 1, true, false),
+      mkFlagKf(32, 1, false, false),
+      mkFlagKf(44, 1, false, true),
+      mkFlagKf(52, 1, true, false),
+    ],
+  };
+  assert.deepEqual(connectedRegions(multiTrack), [
+    { start: 18, end: 24 },
+    { start: 44, end: 52 },
+  ]);
+  assert.equal(isSegmentConnected(multiTrack, 0), true);
+  assert.equal(isSegmentConnected(multiTrack, 1), false);
+  assert.equal(isSegmentConnected(multiTrack, 2), false);
+  assert.equal(isSegmentConnected(multiTrack, 3), true);
+  assert.equal(isKeyframeUnconnected(multiTrack, 2), true);
+  assert.equal(isKeyframeUnconnected(multiTrack, 1), false);
+  // Isolated point at 32 (index 2) can connect to 24 (left) or 44 (right) on the same song
+  const cands = connectableNeighbors(multiTrack, 2);
+  assert.deepEqual(
+    cands.map((c) => [c.left.time.beat, c.right.time.beat]),
+    [
+      [24, 32],
+      [32, 44],
+    ],
+  );
+  // Inside gap [24, 44] around 32 -> allowed; inside [44, 52] -> rejected
+  assert.deepEqual(canDrawInitialPoints('eq.low', multiTrack, placements, 'A', 36, 160), {
+    minBeat: 32.05,
+    maxBeat: 43.95,
+    song: placements[0],
+  });
+  assert.equal(canDrawInitialPoints('eq.low', multiTrack, placements, 'A', 48, 160), null);
+  assert.equal(effectRuns(multiTrack).length, 3);
+  // Two-click anchor at 32 can move across [24.05, 43.95] without crossing neighboring regions
+  assert.deepEqual(pendingPlacementBounds(multiTrack, placements[0], 32, 160), {
+    minBeat: 24.05,
+    maxBeat: 43.95,
   });
 
   assert.equal(clampBeatToSong(placements[0], 4), 16);
@@ -369,4 +544,105 @@ test('placementSelection toggles ids and keeps multi-song moves rigidly in sync'
     { placementId: 1, newDeck: 'A', newStartBeat: 16 },
     { placementId: 2, newDeck: 'B', newStartBeat: 48 },
   ]);
+});
+
+test('findNearestKeyframeHit selects the closest point even when points sit within 12px', () => {
+  const song = {
+    id: 1,
+    track_id: 'track_a',
+    deck: 'A',
+    set_start_beat: 16,
+    track_cue_in_beat: 0,
+    duration_beats: 48,
+    target_bpm: null,
+    pitch_mode: 'KeyLock' as const,
+    sync_mode: 'Beatmatched' as const,
+    gain_trim_db: 0,
+    origin: null,
+  };
+  const eqLowSpec = MANIP_SPECS.find((s) => s.kind === 'eq.low')!;
+  const track = {
+    target: { DeckEq: { deck: 'A', band: 'Low' as const } },
+    default_value: 1,
+    keyframes: [
+      {
+        time: { beat: 20, seconds: 10, sample: 480000 },
+        value: 1,
+        curve: 'Linear' as const,
+        origin: { node_id: 1, byte_start: 0, byte_end: 1, template_call_id: null, stmt_id: 1, song: 1 },
+      },
+      {
+        time: { beat: 24, seconds: 12, sample: 576000 },
+        value: 0,
+        curve: 'Linear' as const,
+        origin: { node_id: 2, byte_start: 0, byte_end: 1, template_call_id: null, stmt_id: 2, song: 1 },
+      },
+    ],
+  };
+
+  // At 2 px/beat, points at beat 20 (x=40) and beat 24 (x=48) are only 8px apart (< 12px hit radius).
+  const pxPerBeat = 2;
+  const beatToX = (b: number) => b * pxPerBeat;
+  const valToY = (y0: number, h: number, norm: number) => y0 + (1 - norm) * h;
+
+  // Clicking near the final point (x=50, bottom of lane where norm=0) must pick k1 (index 1), not k0.
+  const hit = findNearestKeyframeHit(
+    [track],
+    [eqLowSpec],
+    'A',
+    beatToX(24) + 2,
+    valToY(0, 100, eqLowSpec.toNorm(0)),
+    0,
+    100,
+    beatToX,
+    valToY,
+  );
+  assert.ok(hit);
+  assert.equal(hit.kfIndex, 1);
+
+  const bounds = keyframeDragBounds(
+    song,
+    hit.kfIndex > 0 ? track.keyframes[hit.kfIndex - 1].time.beat : undefined,
+    hit.kfIndex + 1 < track.keyframes.length
+      ? track.keyframes[hit.kfIndex + 1].time.beat
+      : undefined,
+    160,
+  );
+  assert.deepEqual(bounds, { minBeat: 20.05, maxBeat: 64 });
+
+  // Clicking on the same y level at x=47 (1px from k1, 7px from k0) also picks k1.
+  const sameRowTrack = {
+    ...track,
+    keyframes: [
+      { ...track.keyframes[0], value: 0.5 },
+      { ...track.keyframes[1], value: 0.5 },
+    ],
+  };
+  const closeHit = findNearestKeyframeHit(
+    [sameRowTrack],
+    [eqLowSpec],
+    'A',
+    beatToX(23.5),
+    valToY(0, 100, eqLowSpec.toNorm(0.5)),
+    0,
+    100,
+    beatToX,
+    valToY,
+  );
+  assert.ok(closeHit);
+  assert.equal(closeHit.kfIndex, 1);
+
+  // Farther than maxDist (12px) returns null.
+  const miss = findNearestKeyframeHit(
+    [sameRowTrack],
+    [eqLowSpec],
+    'A',
+    beatToX(24) + 15,
+    valToY(0, 100, eqLowSpec.toNorm(0.5)),
+    0,
+    100,
+    beatToX,
+    valToY,
+  );
+  assert.equal(miss, null);
 });

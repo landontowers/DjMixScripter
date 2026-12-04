@@ -43,6 +43,8 @@ class UiStore {
   visibleBeats = $state(64); // Default 16-bar window
   followPlayhead = $state(false);
   dockCollapsed = $state(false);
+  dockTab = $state<'inspector' | 'library'>('inspector');
+  libraryTargetDeck = $state<string>('A');
   dockWidth = $state(savedDockWidth());
   dockResizing = $state(false);
   laneHeight = $state(savedLaneHeight() ?? DECK_DEFAULT_HEIGHT);
@@ -181,6 +183,12 @@ class UiStore {
 
   triggerCancelDrag() {
     this.cancelDragToken += 1;
+  }
+
+  openLibraryForDeck(deck: string) {
+    this.dockCollapsed = false;
+    this.dockTab = 'library';
+    this.libraryTargetDeck = deck;
   }
 }
 

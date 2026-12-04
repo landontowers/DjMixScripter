@@ -187,18 +187,6 @@
     } else if (keyLower === 'o') {
       e.preventDefault();
       projectStore.setOutPointAtCursor();
-    } else if (keyLower === 'r') {
-      e.preventDefault();
-      projectStore.loopSelectMode = !projectStore.loopSelectMode;
-      if (!projectStore.loopSelectMode) {
-        projectStore.loopRegion = null;
-      }
-    } else if (e.key === 'Enter' && projectStore.loopRegion) {
-      e.preventDefault();
-      void projectStore.applyLoopRegion();
-    } else if (keyLower === 's' && !mod && projectStore.selectedPlacementId !== null) {
-      e.preventDefault();
-      void projectStore.splitSelectedAtCursor();
     } else if (e.key === '0') {
       void projectStore.toggleSoloDeck(null);
     } else if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {
@@ -235,6 +223,7 @@
     window.addEventListener('keyup', handleKeyUp);
     window.addEventListener('blur', handleWindowBlur);
     void projectStore.openLastProject();
+    void projectStore.initLibrary();
 
     let unlisten: (() => void) | undefined;
     backendIpc
@@ -253,6 +242,7 @@
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleWindowBlur);
       unlisten?.();
+      projectStore.disposeLibraryListener();
     };
   });
 </script>

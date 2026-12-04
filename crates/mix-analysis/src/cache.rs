@@ -17,20 +17,30 @@ impl AnalysisCache {
         Ok(Self { dir })
     }
 
+    /// Returns the cached analysis if already present and current, without running analysis.
+    pub fn try_load_cached(&self, id: TrackId, path: &Path) -> Result<Option<AnalyzedTrack>, MixError> {
+        let key = fingerprint_file(path)?;
+        let cache_file = self.dir.join(format!("{key}.json"));
+        if !cache_file.exists() {
+            return Ok(None);
+        }
+        if let Ok(bytes) = std::fs::read(&cache_file) {
+            if let Ok(mut cached) = serde_json::from_slice::<AnalyzedTrack>(&bytes) {
+                if cached.analysis_version == ANALYSIS_VERSION {
+                    cached.asset.id = id;
+                    cached.asset.path = path.to_path_buf();
+                    return Ok(Some(cached));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn load_or_analyze(&self, id: TrackId, path: &Path) -> Result<AnalyzedTrack, MixError> {
         let key = fingerprint_file(path)?;
         let cache_file = self.dir.join(format!("{key}.json"));
-
-        if cache_file.exists() {
-            if let Ok(bytes) = std::fs::read(&cache_file) {
-                if let Ok(mut cached) = serde_json::from_slice::<AnalyzedTrack>(&bytes) {
-                    if cached.analysis_version == ANALYSIS_VERSION {
-                        cached.asset.id = id;
-                        cached.asset.path = path.to_path_buf();
-                        return Ok(cached);
-                    }
-                }
-            }
+        if let Some(cached) = self.try_load_cached(id.clone(), path)? {
+            return Ok(cached);
         }
 
         let analyzed = analyze_flac_track(id, path)?;

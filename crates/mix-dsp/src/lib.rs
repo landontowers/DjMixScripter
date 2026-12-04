@@ -12,7 +12,7 @@ pub mod smoother;
 
 pub use buffer::StereoBlock;
 pub use eq::IsolatorEq3;
-pub use filter::{BipolarColorFilter, DjFilter};
+pub use filter::{BipolarColorFilter, DjFilter, SweepFilter};
 pub use fx::{StereoPingPongDelay, StereoReverb};
 pub use graph::{AudioGraph, CrossfaderAssign, DeckChannel, DeckParams, FxBus, FxProcessor};
 pub use insert_fx::{

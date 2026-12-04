@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::metadata::export_metadata;
 use crate::player::play_audio_blocking;
-use crate::renderer::{MixPlaybackEngine, RenderOptions, decode_mix_tracks, render_mix_range};
+use crate::renderer::{
+    MixPlaybackEngine, RenderOptions, ensure_placed_tracks_decoded, render_mix_range,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectSnapshot {
@@ -45,6 +47,17 @@ impl EngineService {
     /// Clears all cached track analysis entries (beatmarkers, BPM, peaks, metadata).
     pub fn clear_analysis_cache(&self) -> Result<usize, MixError> {
         self.cache.clear()
+    }
+
+    /// Returns the analyzer's detected native BPM for `track_id` (ignoring script overrides).
+    pub fn detected_track_bpm(&self, track_id: &str) -> Result<f64, MixError> {
+        let mix = self.compiled()?;
+        let asset = mix
+            .tracks
+            .get(track_id)
+            .ok_or_else(|| MixError::DspProcess(format!("track '{track_id}' not found")))?;
+        let analyzed = self.cache.load_or_analyze(track_id.to_string(), &asset.path)?;
+        Ok(analyzed.asset.beatgrid.bpm)
     }
 
     pub fn live_mix_handle(&self) -> Arc<std::sync::RwLock<(u64, CompiledMix)>> {
@@ -143,9 +156,7 @@ impl EngineService {
         opts: RenderOptions,
     ) -> Result<MixPlaybackEngine, MixError> {
         let mix = self.compiled()?.clone();
-        if self.decoded_tracks.len() < mix.tracks.len() {
-            self.decoded_tracks = decode_mix_tracks(&mix)?;
-        }
+        ensure_placed_tracks_decoded(&mix, &mut self.decoded_tracks)?;
         let rev = self.live_mix.read().map(|g| g.0).unwrap_or(0);
         let engine =
             MixPlaybackEngine::new(mix, self.decoded_tracks.clone(), start_sec, end_sec, opts)?

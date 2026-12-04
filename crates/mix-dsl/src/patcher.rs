@@ -16,9 +16,27 @@ pub enum AstPatch {
         origin: AstOrigin,
         replacement: String,
     },
-    /// Deletes the statement owning this keyframe (a whole `ramp` for either of its points).
+    /// Deletes a single keyframe (one point from a 3+ point `ramp`, or the owning statement).
     DeleteKeyframe {
         origin: AstOrigin,
+    },
+    /// Inserts an intermediate `"to {val} at {time}"` point inside a `ramp` after `after_node_id`.
+    InsertRampPoint {
+        stmt_id: u64,
+        after_node_id: u64,
+        replacement: String,
+    },
+    /// Connects two adjacent keyframes (`left` earlier in time than `right`) while preserving
+    /// their positions.
+    ConnectKeyframes {
+        left: AstOrigin,
+        right: AstOrigin,
+    },
+    /// Connects an existing isolated point / ramp endpoint `anchor` to a newly clicked point.
+    ExtendFromPoint {
+        anchor: AstOrigin,
+        replacement: String,
+        beat_is_after: bool,
     },
     /// Deletes timeline statements by id, at any depth (song effects, `at` blocks, template
     /// calls). `at` blocks left empty go too.
@@ -37,13 +55,34 @@ pub fn apply_patch(src: &str, patch: &AstPatch) -> Result<String, DslError> {
         AstPatch::UnrollTemplate { call_id } => return unroll_template_in_source(src, *call_id),
         AstPatch::DeleteStatements { ids } => return crate::song_edit::delete_statements(src, ids),
         AstPatch::DeleteKeyframe { origin } if origin.template_call_id.is_none() && origin.stmt_id != 0 => {
-            return crate::song_edit::delete_statements(src, &[origin.stmt_id]);
+            return crate::song_edit::delete_keyframe(src, origin);
+        }
+        AstPatch::InsertRampPoint {
+            stmt_id,
+            after_node_id,
+            replacement,
+        } => {
+            return crate::song_edit::insert_ramp_point(src, *stmt_id, *after_node_id, replacement);
+        }
+        AstPatch::ConnectKeyframes { left, right } => {
+            return crate::song_edit::connect_keyframes(src, left, right);
+        }
+        AstPatch::ExtendFromPoint {
+            anchor,
+            replacement,
+            beat_is_after,
+        } => {
+            return crate::song_edit::extend_from_point(src, anchor, replacement, *beat_is_after);
         }
         _ => {}
     }
 
     let (start, end, replacement) = match patch {
-        AstPatch::UnrollTemplate { .. } | AstPatch::DeleteStatements { .. } => unreachable!(),
+        AstPatch::UnrollTemplate { .. }
+        | AstPatch::DeleteStatements { .. }
+        | AstPatch::InsertRampPoint { .. }
+        | AstPatch::ConnectKeyframes { .. }
+        | AstPatch::ExtendFromPoint { .. } => unreachable!(),
         AstPatch::ReplaceSpan {
             byte_start,
             byte_end,
@@ -508,5 +547,141 @@ timeline {
         .unwrap();
         assert!(!deleted.contains("eq.low"));
         assert!(deleted.contains("ramp fader"));
+    }
+
+    #[test]
+    fn points_connect_insert_and_delete_across_multiple_regions() {
+        use crate::song_edit::add_effect_keyframe_with_mode;
+        let base = r#"
+track t1 "a.flac" { bpm = 120.0 }
+timeline {
+  play t1 on deck A at 0b {
+    duration = 64b
+  }
+}
+"#;
+        let mix0 = compile_script(&parse_script(base).unwrap(), &HashMap::new()).unwrap();
+        // Add two unconnected points on deck A eq.low at 8b and 16b
+        let s1 = add_effect_keyframe_with_mode(base, &mix0, "A", 8.0, "eq.low", "100%", false).unwrap();
+        assert!(s1.contains("point eq.low = 100% at 8b"), "{s1}");
+        let mix1 = compile_script(&parse_script(&s1).unwrap(), &HashMap::new()).unwrap();
+        let s2 = add_effect_keyframe_with_mode(&s1, &mix1, "A", 16.0, "eq.low", "0%", false).unwrap();
+        assert!(s2.contains("point eq.low = 0% at 16b"), "{s2}");
+
+        let mix2 = compile_script(&parse_script(&s2).unwrap(), &HashMap::new()).unwrap();
+        let low2 = &mix2.automations[0];
+        assert_eq!(low2.keyframes.len(), 2);
+        assert!(!low2.is_connected_segment(0));
+
+        // Connect 8b and 16b while keeping both in their original locations
+        let connected = apply_patch(
+            &s2,
+            &AstPatch::ConnectKeyframes {
+                left: low2.keyframes[0].origin.clone().unwrap(),
+                right: low2.keyframes[1].origin.clone().unwrap(),
+            },
+        )
+        .unwrap();
+        assert!(connected.contains("ramp eq.low from 100% at 8b to 0% at 16b"), "{connected}");
+        assert!(!connected.contains("point "), "{connected}");
+
+        // Insert intermediate point on the ramp line -> multi-leg ramp
+        let mix_conn = compile_script(&parse_script(&connected).unwrap(), &HashMap::new()).unwrap();
+        let o0 = mix_conn.automations[0].keyframes[0].origin.clone().unwrap();
+        let inserted = apply_patch(
+            &connected,
+            &AstPatch::InsertRampPoint {
+                stmt_id: o0.stmt_id,
+                after_node_id: o0.node_id,
+                replacement: "50% at 12b".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            inserted.contains("ramp eq.low from 100% at 8b to 50% at 12b to 0% at 16b"),
+            "{inserted}"
+        );
+
+        // Add an unconnected point beyond the region at 32b and a 4th point at 48b, connect -> 2 separate regions
+        let mix_ins = compile_script(&parse_script(&inserted).unwrap(), &HashMap::new()).unwrap();
+        let s3 = add_effect_keyframe_with_mode(&inserted, &mix_ins, "A", 32.0, "eq.low", "80%", false).unwrap();
+        let mix3 = compile_script(&parse_script(&s3).unwrap(), &HashMap::new()).unwrap();
+        let s4 = add_effect_keyframe_with_mode(&s3, &mix3, "A", 48.0, "eq.low", "20%", false).unwrap();
+        let mix4 = compile_script(&parse_script(&s4).unwrap(), &HashMap::new()).unwrap();
+        let low4 = &mix4.automations[0];
+        assert_eq!(low4.keyframes.len(), 5);
+        assert!(low4.is_connected_segment(0));
+        assert!(low4.is_connected_segment(1));
+        assert!(!low4.is_connected_segment(2)); // gap between 16b and 32b!
+        assert!(!low4.is_connected_segment(3)); // unconnected 32b and 48b
+
+        // Dragging unconnected 48b onto 32b connects region 2 while keeping 32b..48b at their positions
+        let two_regions = apply_patch(
+            &s4,
+            &AstPatch::ConnectKeyframes {
+                left: low4.keyframes[3].origin.clone().unwrap(),
+                right: low4.keyframes[4].origin.clone().unwrap(),
+            },
+        )
+        .unwrap();
+        let mix_two = compile_script(&parse_script(&two_regions).unwrap(), &HashMap::new()).unwrap();
+        let low_two = &mix_two.automations[0];
+        assert_eq!(low_two.keyframes.len(), 5);
+        assert!(low_two.is_connected_segment(0));
+        assert!(low_two.is_connected_segment(1));
+        assert!(!low_two.is_connected_segment(2)); // gap 16b..32b remains disconnected
+        assert!(low_two.is_connected_segment(3)); // region 2 32b..48b connected
+        // Beat 24b is in the gap -> neutral default (1.0)
+        assert!((low_two.evaluate_at_sample(24 * 24_000) - 1.0).abs() < 1e-9);
+
+        // Deleting just the middle point (12b) of the 3-point ramp leaves 8b..16b intact
+        let del_mid = apply_patch(
+            &two_regions,
+            &AstPatch::DeleteKeyframe {
+                origin: low_two.keyframes[1].origin.clone().unwrap(),
+            },
+        )
+        .unwrap();
+        assert!(del_mid.contains("ramp eq.low from 100% at 8b to 0% at 16b"), "{del_mid}");
+        assert!(del_mid.contains("ramp eq.low from 80% at 32b to 20% at 48b"), "{del_mid}");
+
+        // Extending from an isolated point forms a ramp in one step (either after or before anchor)
+        let p_after = add_effect_keyframe_with_mode(base, &mix0, "A", 10.0, "eq.low", "90%", false).unwrap();
+        let o_after = compile_script(&parse_script(&p_after).unwrap(), &HashMap::new())
+            .unwrap()
+            .automations[0]
+            .keyframes[0]
+            .origin
+            .clone()
+            .unwrap();
+        let ext_right = apply_patch(
+            &p_after,
+            &AstPatch::ExtendFromPoint {
+                anchor: o_after,
+                replacement: "20% at 20b".into(),
+                beat_is_after: true,
+            },
+        )
+        .unwrap();
+        assert!(ext_right.contains("ramp eq.low from 90% at 10b to 20% at 20b"), "{ext_right}");
+
+        let p_before = add_effect_keyframe_with_mode(base, &mix0, "A", 30.0, "fader", "100%", false).unwrap();
+        let o_before = compile_script(&parse_script(&p_before).unwrap(), &HashMap::new())
+            .unwrap()
+            .automations[0]
+            .keyframes[0]
+            .origin
+            .clone()
+            .unwrap();
+        let ext_left = apply_patch(
+            &p_before,
+            &AstPatch::ExtendFromPoint {
+                anchor: o_before,
+                replacement: "0% at 18b".into(),
+                beat_is_after: false,
+            },
+        )
+        .unwrap();
+        assert!(ext_left.contains("ramp fader from 0% at 18b to 100% at 30b"), "{ext_left}");
     }
 }

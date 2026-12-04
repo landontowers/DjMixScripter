@@ -4,10 +4,11 @@ use mix_types::{BusId, DeckId, FilterMode, MixError};
 
 use crate::buffer::StereoBlock;
 use crate::eq::IsolatorEq3;
-use crate::filter::{BipolarColorFilter, DjFilter};
-use crate::fx::{StereoPingPongDelay, StereoReverb};
+use crate::filter::{BipolarColorFilter, DjFilter, SweepFilter};
+use crate::fx::{StereoPingPongDelay, StereoReverb, StereoShimmerDelay};
 use crate::insert_fx::{
-    BeatRepeatRoll, Bitcrusher, Saturator, StereoFlanger, StereoPanner, TempoGate,
+    BeatRepeatRoll, Bitcrusher, NoiseRiser, Saturator, SidechainDuck, StereoChorus, StereoFlanger,
+    StereoPanner, StereoPhaser, TempoAutoPan, TempoGate, TempoTremolo,
 };
 use crate::limiter::{TruePeakLimiter, db_to_lin};
 use crate::smoother::OnePoleSmoother;
@@ -44,11 +45,33 @@ pub struct DeckParams {
     pub flanger_mix: f64,
     pub flanger_rate_hz: f64,
     pub flanger_feedback: f64,
+    pub pitch_semitones: f64,
+    pub phaser_mix: f64,
+    pub phaser_rate_hz: f64,
+    pub phaser_feedback: f64,
+    pub chorus_mix: f64,
+    pub chorus_rate_hz: f64,
+    pub chorus_depth_ms: f64,
+    pub duck_mix: f64,
+    pub duck_rate_beats: f64,
+    pub duck_release: f64,
+    pub autopan_mix: f64,
+    pub autopan_rate_beats: f64,
+    pub tremolo_mix: f64,
+    pub tremolo_rate_beats: f64,
+    pub riser_mix: f64,
+    pub riser_res: f64,
+    pub lpf_mix: f64,
+    pub lpf_res: f64,
+    pub hpf_mix: f64,
+    pub hpf_res: f64,
     pub roll_active: bool,
     pub roll_beats: f64,
     pub echo_time_beats: Option<f64>,
     pub echo_feedback: Option<f64>,
     pub echo_damping: Option<f64>,
+    pub shimmer_beats: Option<f64>,
+    pub shimmer_feedback: Option<f64>,
     pub crossfader_assign: CrossfaderAssign,
 }
 
@@ -77,27 +100,57 @@ impl Default for DeckParams {
             flanger_mix: 0.0,
             flanger_rate_hz: 0.35,
             flanger_feedback: 0.45,
+            pitch_semitones: 0.0,
+            phaser_mix: 0.0,
+            phaser_rate_hz: 0.40,
+            phaser_feedback: 0.45,
+            chorus_mix: 0.0,
+            chorus_rate_hz: 0.80,
+            chorus_depth_ms: 4.5,
+            duck_mix: 0.0,
+            duck_rate_beats: 1.0,
+            duck_release: 0.55,
+            autopan_mix: 0.0,
+            autopan_rate_beats: 2.0,
+            tremolo_mix: 0.0,
+            tremolo_rate_beats: 0.5,
+            riser_mix: 0.0,
+            riser_res: 2.2,
+            lpf_mix: 0.0,
+            lpf_res: 1.0,
+            hpf_mix: 0.0,
+            hpf_res: 1.0,
             roll_active: false,
             roll_beats: 0.5,
             echo_time_beats: None,
             echo_feedback: None,
             echo_damping: None,
+            shimmer_beats: None,
+            shimmer_feedback: None,
             crossfader_assign: CrossfaderAssign::Thru,
         }
     }
 }
 
-/// Per-deck DSP channel strip (Roll -> EQ -> Filter -> ColorFilter -> Insert FX -> Panner -> Gain/Fader -> Post-Fader Sends).
+/// Per-deck DSP channel strip.
 pub struct DeckChannel {
     pub id: DeckId,
     pub eq: IsolatorEq3,
     pub filter: DjFilter,
     pub color_filter: BipolarColorFilter,
+    pub lpf: SweepFilter,
+    pub hpf: SweepFilter,
     pub roll: BeatRepeatRoll,
     pub gate: TempoGate,
     pub crusher: Bitcrusher,
     pub saturator: Saturator,
     pub flanger: StereoFlanger,
+    pub phaser: StereoPhaser,
+    pub chorus: StereoChorus,
+    pub duck: SidechainDuck,
+    pub autopan: TempoAutoPan,
+    pub tremolo: TempoTremolo,
+    pub riser: NoiseRiser,
     pub panner: StereoPanner,
     pub params: DeckParams,
     gain_smoother: OnePoleSmoother,
@@ -113,11 +166,19 @@ impl DeckChannel {
             eq: IsolatorEq3::new(sample_rate),
             filter: DjFilter::new(sample_rate),
             color_filter: BipolarColorFilter::new(sample_rate),
+            lpf: SweepFilter::low_pass(sample_rate),
+            hpf: SweepFilter::high_pass(sample_rate),
             roll: BeatRepeatRoll::new(sample_rate),
             gate: TempoGate::new(sample_rate),
             crusher: Bitcrusher::new(sample_rate),
             saturator: Saturator::new(sample_rate),
             flanger: StereoFlanger::new(sample_rate),
+            phaser: StereoPhaser::new(sample_rate),
+            chorus: StereoChorus::new(sample_rate),
+            duck: SidechainDuck::new(sample_rate),
+            autopan: TempoAutoPan::new(sample_rate),
+            tremolo: TempoTremolo::new(sample_rate),
+            riser: NoiseRiser::new(sample_rate),
             panner: StereoPanner::new(sample_rate),
             params: DeckParams::default(),
             gain_smoother: OnePoleSmoother::new(1.0, 8.0, sample_rate),
@@ -127,7 +188,7 @@ impl DeckChannel {
         }
     }
 
-    pub fn process_in_place(&mut self, crossfader_gain: f64, bpm: f64) {
+    pub fn process_in_place(&mut self, crossfader_gain: f64, bpm: f64, block_start_beat: f64) {
         self.roll
             .set_params(self.params.roll_active, self.params.roll_beats, bpm);
         self.roll.process(&mut self.work_block);
@@ -147,6 +208,12 @@ impl DeckChannel {
         self.color_filter.set_color(self.params.color_filter);
         self.color_filter.process(&mut self.work_block);
 
+        self.lpf.set_params(self.params.lpf_mix, self.params.lpf_res);
+        self.lpf.process(&mut self.work_block);
+
+        self.hpf.set_params(self.params.hpf_mix, self.params.hpf_res);
+        self.hpf.process(&mut self.work_block);
+
         self.saturator
             .set_params(self.params.drive_mix, self.params.drive_amount);
         self.saturator.process(&mut self.work_block);
@@ -158,12 +225,26 @@ impl DeckChannel {
         );
         self.crusher.process(&mut self.work_block);
 
+        self.chorus.set_params(
+            self.params.chorus_mix,
+            self.params.chorus_rate_hz,
+            self.params.chorus_depth_ms,
+        );
+        self.chorus.process(&mut self.work_block);
+
         self.flanger.set_params(
             self.params.flanger_mix,
             self.params.flanger_rate_hz,
             self.params.flanger_feedback,
         );
         self.flanger.process(&mut self.work_block);
+
+        self.phaser.set_params(
+            self.params.phaser_mix,
+            self.params.phaser_rate_hz,
+            self.params.phaser_feedback,
+        );
+        self.phaser.process(&mut self.work_block);
 
         self.gate.set_params(
             self.params.gate_mix,
@@ -172,8 +253,30 @@ impl DeckChannel {
         );
         self.gate.process(&mut self.work_block, bpm);
 
+        self.tremolo
+            .set_params(self.params.tremolo_mix, self.params.tremolo_rate_beats);
+        self.tremolo
+            .process(&mut self.work_block, bpm, block_start_beat);
+
+        self.duck.set_params(
+            self.params.duck_mix,
+            self.params.duck_rate_beats,
+            self.params.duck_release,
+        );
+        self.duck
+            .process(&mut self.work_block, bpm, block_start_beat);
+
         self.panner.set_pan(self.params.pan);
         self.panner.process(&mut self.work_block);
+
+        self.autopan
+            .set_params(self.params.autopan_mix, self.params.autopan_rate_beats);
+        self.autopan
+            .process(&mut self.work_block, bpm, block_start_beat);
+
+        self.riser
+            .set_params(self.params.riser_mix, self.params.riser_res);
+        self.riser.process(&mut self.work_block);
 
         self.gain_smoother.set_target(db_to_lin(self.params.gain_db));
         self.fader_smoother
@@ -195,11 +298,19 @@ impl DeckChannel {
         self.eq.reset();
         self.filter.reset();
         self.color_filter.reset();
+        self.lpf.reset();
+        self.hpf.reset();
         self.roll.reset();
         self.gate.reset();
         self.crusher.reset();
         self.saturator.reset();
         self.flanger.reset();
+        self.phaser.reset();
+        self.chorus.reset();
+        self.duck.reset();
+        self.autopan.reset();
+        self.tremolo.reset();
+        self.riser.reset();
         self.work_block.clear();
     }
 }
@@ -207,6 +318,7 @@ impl DeckChannel {
 pub enum FxProcessor {
     Echo(StereoPingPongDelay),
     Reverb(StereoReverb),
+    Shimmer(StereoShimmerDelay),
 }
 
 pub struct FxBus {
@@ -226,6 +338,15 @@ impl FxBus {
         }
     }
 
+    pub fn new_shimmer(id: BusId, sample_rate: u32, block_size: usize) -> Self {
+        Self {
+            id,
+            processor: FxProcessor::Shimmer(StereoShimmerDelay::new(sample_rate, 4.0)),
+            return_gain: 1.0,
+            accum_block: StereoBlock::new(block_size),
+        }
+    }
+
     pub fn new_reverb(id: BusId, sample_rate: u32, block_size: usize) -> Self {
         Self {
             id,
@@ -239,6 +360,7 @@ impl FxBus {
         match &mut self.processor {
             FxProcessor::Echo(delay) => delay.process_wet(&mut self.accum_block),
             FxProcessor::Reverb(rev) => rev.process_wet(&mut self.accum_block),
+            FxProcessor::Shimmer(shim) => shim.process_wet(&mut self.accum_block),
         }
         master.accumulate_scaled(&self.accum_block, self.return_gain);
         self.accum_block.clear();
@@ -251,14 +373,18 @@ pub struct AudioGraph {
     pub block_size: usize,
     pub decks: HashMap<DeckId, DeckChannel>,
     pub deck_echoes: HashMap<DeckId, FxBus>,
+    pub deck_shimmers: HashMap<DeckId, FxBus>,
     pub fx_buses: HashMap<BusId, FxBus>,
     pub crossfader: f64, // -1.0 (Side A) .. 0.0 (Center) .. +1.0 (Side B)
     pub bpm: f64,
+    pub block_start_beat: f64,
     pub echo_beats: f64,
     pub echo_feedback: f64,
     pub echo_damping: f64,
     pub reverb_size: f64,
     pub reverb_damping: f64,
+    pub shimmer_beats: f64,
+    pub shimmer_feedback: f64,
     pub master_block: StereoBlock,
     pub limiter: TruePeakLimiter,
 }
@@ -272,11 +398,16 @@ impl AudioGraph {
     ) -> Result<Self, MixError> {
         let mut decks = HashMap::new();
         let mut deck_echoes = HashMap::new();
+        let mut deck_shimmers = HashMap::new();
         for id in deck_ids {
             decks.insert(id.clone(), DeckChannel::new(id.clone(), sample_rate, block_size));
             deck_echoes.insert(
                 id.clone(),
                 FxBus::new_echo(format!("echo:{id}"), sample_rate, block_size),
+            );
+            deck_shimmers.insert(
+                id.clone(),
+                FxBus::new_shimmer(format!("shimmer:{id}"), sample_rate, block_size),
             );
         }
 
@@ -289,20 +420,28 @@ impl AudioGraph {
             "reverb".to_string(),
             FxBus::new_reverb("reverb".to_string(), sample_rate, block_size),
         );
+        fx_buses.insert(
+            "shimmer".to_string(),
+            FxBus::new_shimmer("shimmer".to_string(), sample_rate, block_size),
+        );
 
         Ok(Self {
             sample_rate,
             block_size,
             decks,
             deck_echoes,
+            deck_shimmers,
             fx_buses,
             crossfader: 0.0,
             bpm: 124.0,
+            block_start_beat: 0.0,
             echo_beats: 0.75,
             echo_feedback: 0.45,
             echo_damping: 0.35,
             reverb_size: 0.89,
             reverb_damping: 0.24,
+            shimmer_beats: 0.5,
+            shimmer_feedback: 0.65,
             master_block: StereoBlock::new(block_size),
             limiter: TruePeakLimiter::new(sample_rate, ceiling_dbtp),
         })
@@ -326,9 +465,12 @@ impl AudioGraph {
         let xf_b = self.crossfader_gain(CrossfaderAssign::SideB);
 
         let bpm = self.bpm;
+        let block_start_beat = self.block_start_beat;
         let default_echo_beats = self.echo_beats;
         let echo_fb = self.echo_feedback;
         let echo_damp = self.echo_damping;
+        let default_shimmer_beats = self.shimmer_beats;
+        let default_shimmer_fb = self.shimmer_feedback;
 
         for (deck_id, deck) in &mut self.decks {
             let xf = match deck.params.crossfader_assign {
@@ -336,7 +478,7 @@ impl AudioGraph {
                 CrossfaderAssign::SideB => xf_b,
                 CrossfaderAssign::Thru => 1.0,
             };
-            deck.process_in_place(xf, bpm);
+            deck.process_in_place(xf, bpm, block_start_beat);
 
             let deck_echo_beats = deck.params.echo_time_beats.unwrap_or(default_echo_beats);
             let deck_echo_fb = deck.params.echo_feedback.unwrap_or(echo_fb);
@@ -347,12 +489,26 @@ impl AudioGraph {
                 }
             }
 
-            // Accumulate post-fader sends into FX buses (echo is routed per-deck so each deck can have independent echo timing)
+            let deck_shim_beats = deck.params.shimmer_beats.unwrap_or(default_shimmer_beats);
+            let deck_shim_fb = deck.params.shimmer_feedback.unwrap_or(default_shimmer_fb);
+            if let Some(shim_bus) = self.deck_shimmers.get_mut(deck_id) {
+                if let FxProcessor::Shimmer(shim) = &mut shim_bus.processor {
+                    shim.set_tempo_synced(bpm, deck_shim_beats, deck_shim_fb);
+                }
+            }
+
+            // Accumulate post-fader sends into FX buses
             for (bus_id, &send_level) in &deck.sends {
                 if send_level > 1e-6 {
                     if bus_id == "echo" {
                         if let Some(echo_bus) = self.deck_echoes.get_mut(deck_id) {
                             echo_bus
+                                .accum_block
+                                .accumulate_scaled(&deck.work_block, send_level);
+                        }
+                    } else if bus_id == "shimmer" {
+                        if let Some(shim_bus) = self.deck_shimmers.get_mut(deck_id) {
+                            shim_bus
                                 .accum_block
                                 .accumulate_scaled(&deck.work_block, send_level);
                         }
@@ -374,6 +530,10 @@ impl AudioGraph {
 
         for echo_bus in self.deck_echoes.values_mut() {
             echo_bus.process_into(&mut self.master_block);
+        }
+
+        for shim_bus in self.deck_shimmers.values_mut() {
+            shim_bus.process_into(&mut self.master_block);
         }
 
         for bus in self.fx_buses.values_mut() {

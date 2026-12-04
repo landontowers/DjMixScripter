@@ -20,6 +20,12 @@
   </div>
 
   <div class="telemetry tabular">
+    {#if projectStore.library.analyzing || projectStore.library.pending > 0}
+      <span class="lib-busy" title={projectStore.library.analyzing ?? 'Queued for background analysis'}>
+        Library: {projectStore.library.ready}/{projectStore.library.total}
+        {projectStore.library.analyzing ? ` (${projectStore.library.analyzing})` : ''}
+      </span>
+    {/if}
     {#if uiStore.hoverBeat !== null}
       <span>
         Hover: {formatBarBeat(uiStore.hoverBeat)} ({uiStore.hoverBeat.toFixed(2)}b)
@@ -82,5 +88,13 @@
   .free-snap {
     color: var(--accent-bright);
     font-weight: 600;
+  }
+
+  .lib-busy {
+    color: var(--accent-primary);
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

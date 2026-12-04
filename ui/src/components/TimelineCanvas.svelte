@@ -8,8 +8,14 @@
   import { draggedDeckHeight, hitDeckBoundary } from '../lib/deckLayout';
   import {
     canDrawInitialPoints,
+    connectableNeighbors,
     effectPlacementBounds,
+    findNearestKeyframeHit,
+    isKeyframeUnconnected,
+    isSegmentConnected,
     keyframeDragBounds,
+    pendingPlacementBounds,
+    type ConnectCandidate,
   } from '../lib/effectPlacement';
   import { computeSyncedMoves, type SyncedMoveResult } from '../lib/placementSelection';
   import { selectEffectsInRange, targetDeck, type EffectSelection } from '../lib/effectRange';
@@ -17,7 +23,7 @@
   import { buildSongColorMap, songColorByIndex } from '../lib/songColors';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
-  import type { AutomationTrack, Keyframe, TrackPlacement } from '../ipc/types';
+  import type { AstOrigin, AutomationTrack, Keyframe, TrackPlacement } from '../ipc/types';
 
   const RULER_H = 26;
   const TEMPO_H = 22;
@@ -117,9 +123,26 @@
         startX: number;
         startY: number;
         hasDragged: boolean;
+        insertSegment: { left: Keyframe; right: Keyframe };
       }
     | null
   >(null);
+
+  /** Two-click effect placement state: after click 1 places a point, tracks click 2 live. */
+  let pendingAnchor = $state<{
+    deckId: string;
+    spec: ManipSpec;
+    songId: number | null;
+    songZeroBeat: number;
+    minBeat: number;
+    maxBeat: number;
+    anchorOrigin: AstOrigin;
+    anchorBeat: number;
+    anchorValue: number;
+    previewBeat: number;
+    previewNorm: number;
+    snapTarget: ConnectCandidate | null;
+  } | null>(null);
 
   function visibleSpecs(): ManipSpec[] {
     if (projectStore.activeManipulation === 'all') return MANIP_SPECS;
@@ -259,7 +282,12 @@
         }
       }
     }
-    const firstPlacement = snap.compiled.placements[0];
+    const firstPlacement =
+      snap.compiled.placements.length > 0
+        ? snap.compiled.placements.reduce((earliest, p) =>
+            p.set_start_beat < earliest.set_start_beat ? p : earliest,
+          )
+        : undefined;
     if (snap.compiled.tempo_mode === 'AutoCrossfade' && firstPlacement?.target_bpm != null) {
       return firstPlacement.target_bpm;
     }
@@ -839,15 +867,16 @@
             }
           }
 
-          // Clip title pill badge with live tempo stretch %
+          // Clip title pill badge with live playback BPM and native stretch %
           const trackBpm = asset?.beatgrid.bpm;
           let label = p.track_id;
           if (trackBpm && trackBpm > 0) {
             const mixBpmAtStart = evalMixBpmAtBeat(startBeat);
             const pct = ((mixBpmAtStart - trackBpm) / trackBpm) * 100;
-            const stretchTag =
-              Math.abs(pct) >= 0.1 ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(1)}%)` : '';
-            label = `${p.track_id} • ${trackBpm.toFixed(1)} BPM${stretchTag}`;
+            label =
+              Math.abs(pct) >= 0.1
+                ? `${p.track_id} • ${mixBpmAtStart.toFixed(1)} BPM (file ${trackBpm.toFixed(1)}, ${pct > 0 ? '+' : ''}${pct.toFixed(1)}%)`
+                : `${p.track_id} • ${mixBpmAtStart.toFixed(1)} BPM`;
           }
           const pillX = Math.max(6, x0 + 6);
           if (pillX < x0 + w - 24) {
@@ -892,9 +921,7 @@
           const track = snap.compiled.automations.find((a) => spec.matches(a.target, deckId));
           if (!track || track.keyframes.length === 0) continue;
 
-          // An effect runs from its first point to its last: no line before the first point
-          // or after the last, where the deck plays with no effect. Segments are drawn in the
-          // shape the audio follows (S-curve, exp, log, step), not as straight lines.
+          // Connected curve segments only (disconnected points/gaps leave no line and no effect).
           const pts = track.keyframes.map((kf) => {
             const isDragged = draggingKf?.mode === 'keyframe' && draggingKf.kf === kf;
             return {
@@ -908,6 +935,7 @@
           ctx.lineWidth = 2;
           ctx.beginPath();
           for (let i = 0; i + 1 < pts.length; i++) {
+            if (!isSegmentConnected(track, i)) continue;
             const a = pts[i];
             const b = pts[i + 1];
             const xa = beatToX(a.beat, pxPerBeat);
@@ -927,10 +955,10 @@
             }
           }
           ctx.stroke();
-          ctx.lineWidth = 1;
 
-          // Keyframe nodes (with white outer selection ring when selected)
-          for (const kf of track.keyframes) {
+          // Keyframe nodes (unconnected points use a hollow ring; connected nodes are solid)
+          for (let ki = 0; ki < track.keyframes.length; ki++) {
+            const kf = track.keyframes[ki];
             const isDragged = draggingKf?.mode === 'keyframe' && draggingKf.kf === kf;
             const b = isDragged ? draggingKf!.beat : kf.time.beat;
             const norm = isDragged ? draggingKf!.norm : spec.toNorm(kf.value);
@@ -943,12 +971,18 @@
               kf.origin &&
               uiStore.selectedKeyframe.origin.byte_start === kf.origin.byte_start &&
               uiStore.selectedKeyframe.origin.byte_end === kf.origin.byte_end;
+            const isPendingSnap =
+              pendingAnchor?.snapTarget?.kf === kf ||
+              (pendingAnchor &&
+                kf.origin &&
+                pendingAnchor.anchorOrigin.byte_start === kf.origin.byte_start &&
+                pendingAnchor.anchorOrigin.byte_end === kf.origin.byte_end);
 
-            if (isSelectedKf || isDragged) {
+            if (isSelectedKf || isDragged || isPendingSnap) {
               ctx.strokeStyle = '#ffffff';
-              ctx.lineWidth = 1.5;
+              ctx.lineWidth = isPendingSnap ? 2 : 1.5;
               ctx.beginPath();
-              ctx.arc(kx, ky, 7.5, 0, Math.PI * 2);
+              ctx.arc(kx, ky, isPendingSnap ? 8.5 : 7.5, 0, Math.PI * 2);
               ctx.stroke();
               ctx.lineWidth = 1;
             }
@@ -961,12 +995,24 @@
               ctx.lineWidth = 1;
             }
 
-            ctx.fillStyle = spec.pointColor;
-            ctx.beginPath();
-            ctx.arc(kx, ky, 4.5, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.strokeStyle = '#09090b';
-            ctx.stroke();
+            const unconnected = isKeyframeUnconnected(track, ki);
+            if (unconnected) {
+              ctx.fillStyle = '#18181b';
+              ctx.beginPath();
+              ctx.arc(kx, ky, 5, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.strokeStyle = spec.pointColor;
+              ctx.lineWidth = 2;
+              ctx.stroke();
+              ctx.lineWidth = 1;
+            } else {
+              ctx.fillStyle = spec.pointColor;
+              ctx.beginPath();
+              ctx.arc(kx, ky, 4.5, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.strokeStyle = '#09090b';
+              ctx.stroke();
+            }
           }
 
           if (
@@ -1079,6 +1125,55 @@
       ctx.fillText(label, lx + 5, wy0 + 16);
     }
 
+    // Two-click rubber-band line preview from Click 1 to live snapped pointer spot
+    if (pendingAnchor) {
+      const idx = Math.max(0, decks.indexOf(pendingAnchor.deckId));
+      const y0 = idx * laneH;
+      const ax = beatToX(pendingAnchor.anchorBeat, pxPerBeat);
+      const ay = valToY(y0, laneH, pendingAnchor.spec.toNorm(pendingAnchor.anchorValue));
+      const bx = beatToX(pendingAnchor.previewBeat, pxPerBeat);
+      const by = valToY(y0, laneH, pendingAnchor.previewNorm);
+
+      ctx.save();
+      ctx.strokeStyle = pendingAnchor.spec.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+      ctx.stroke();
+
+      // Anchor highlight ring & snapped 2nd point preview
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(ax, ay, 7.5, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = pendingAnchor.spec.pointColor;
+      ctx.beginPath();
+      ctx.arc(bx, by, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      const valText = pendingAnchor.snapTarget
+        ? `Connect ${pendingAnchor.anchorBeat.toFixed(2)}b ↔ ${pendingAnchor.snapTarget.kf.time.beat.toFixed(2)}b`
+        : `${pendingAnchor.spec.formatDisplay(pendingAnchor.spec.fromNorm(pendingAnchor.previewNorm))} @ ${pendingAnchor.previewBeat.toFixed(2)}b`;
+      ctx.font = '10px ui-monospace, monospace';
+      const tw = ctx.measureText(valText).width + 10;
+      const tipX = Math.max(4, Math.min(width - tw - 4, bx - tw * 0.5));
+      const tipY = Math.max(y0 + 4, by - 24);
+      ctx.fillStyle = '#1e1e24';
+      ctx.strokeStyle = pendingAnchor.spec.color;
+      ctx.lineWidth = 1;
+      ctx.fillRect(tipX, tipY, tw, 17);
+      ctx.strokeRect(tipX, tipY, tw, 17);
+      ctx.fillStyle = '#f4f4f5';
+      ctx.fillText(valText, tipX + 5, tipY + 12);
+      ctx.restore();
+    }
+
     // Floating value @ beat tooltip during active keyframe drag
     if (draggingKf) {
       const idx = Math.max(0, decks.indexOf(draggingKf.deckId));
@@ -1147,10 +1242,36 @@
       draggingKf = null;
       draggingClear = null;
       draggingDeckHeight = null;
+      pendingAnchor = null;
     }
   });
 
-  // Lets Escape cancel a drag first, before it deselects anything.
+  // Cancel pending placement if user changes effect, opens loop select tool, or removes anchor.
+  $effect(() => {
+    if (!pendingAnchor) return;
+    if (
+      !projectStore.snapshot ||
+      projectStore.activeManipulation !== pendingAnchor.spec.kind ||
+      projectStore.loopSelectMode
+    ) {
+      pendingAnchor = null;
+      return;
+    }
+    const track = projectStore.snapshot.compiled.automations.find((a) =>
+      pendingAnchor!.spec.matches(a.target, pendingAnchor!.deckId),
+    );
+    const stillExists = track?.keyframes.some(
+      (k) =>
+        k.origin &&
+        k.origin.byte_start === pendingAnchor!.anchorOrigin.byte_start &&
+        k.origin.byte_end === pendingAnchor!.anchorOrigin.byte_end,
+    );
+    if (!stillExists) {
+      pendingAnchor = null;
+    }
+  });
+
+  // Lets Escape cancel a drag or pending two-click placement first, before deselecting anything.
   $effect(() => {
     uiStore.canvasDragActive = !!(
       draggingRuler ||
@@ -1159,7 +1280,8 @@
       draggingTrim ||
       draggingKf ||
       draggingClear ||
-      draggingDeckHeight
+      draggingDeckHeight ||
+      pendingAnchor
     );
   });
 
@@ -1199,6 +1321,7 @@
     void uiStore.laneHeight;
     void uiStore.selectedKeyframe;
     void draggingKf;
+    void pendingAnchor;
     void draggingPlacement;
     void draggingTrim;
     void draggingLoop;
@@ -1221,6 +1344,7 @@
     void uiStore.laneHeight;
     void draggingClear;
     void draggingKf;
+    void pendingAnchor;
     drawHeaderPlayhead();
     drawOverlayCanvas();
   });
@@ -1343,10 +1467,77 @@
     }
   }
 
+  function resolvePendingPreview(
+    anchor: NonNullable<typeof pendingAnchor>,
+    x: number,
+    y: number,
+    pxPerBeat: number,
+    altKey: boolean,
+  ): NonNullable<typeof pendingAnchor> {
+    const decks = projectStore.snapshot?.compiled.decks ?? [];
+    const idx = Math.max(0, decks.indexOf(anchor.deckId));
+    const laneH = uiStore.laneHeight;
+    const y0 = idx * laneH;
+
+    const track = projectStore.snapshot?.compiled.automations.find((a) =>
+      anchor.spec.matches(a.target, anchor.deckId),
+    );
+    if (track) {
+      const anchorIdx = track.keyframes.findIndex(
+        (k) =>
+          k.origin &&
+          k.origin.byte_start === anchor.anchorOrigin.byte_start &&
+          k.origin.byte_end === anchor.anchorOrigin.byte_end,
+      );
+      if (anchorIdx >= 0) {
+        let hitTarget: ConnectCandidate | null = null;
+        let bestDist = 16;
+        for (const cand of connectableNeighbors(track, anchorIdx)) {
+          const cx = beatToX(cand.kf.time.beat, pxPerBeat);
+          const cy = valToY(y0, laneH, anchor.spec.toNorm(cand.kf.value));
+          const d = Math.hypot(x - cx, y - cy);
+          if (d < bestDist) {
+            bestDist = d;
+            hitTarget = cand;
+          }
+        }
+        if (hitTarget) {
+          return {
+            ...anchor,
+            snapTarget: hitTarget,
+            previewBeat: hitTarget.kf.time.beat,
+            previewNorm: anchor.spec.toNorm(hitTarget.kf.value),
+          };
+        }
+      }
+    }
+
+    const raw = xToBeat(x, pxPerBeat);
+    const snapped = uiStore.snapBeat(raw, altKey);
+    let previewBeat = Math.max(anchor.minBeat, Math.min(anchor.maxBeat, snapped));
+    const ax = beatToX(anchor.anchorBeat, pxPerBeat);
+    const ay = valToY(y0, laneH, anchor.spec.toNorm(anchor.anchorValue));
+    // When clicking/hovering away from the anchor, avoid snapping cleanly back onto anchorBeat.
+    if (Math.hypot(x - ax, y - ay) >= 10 && Math.abs(previewBeat - anchor.anchorBeat) < 0.05) {
+      const nudge = Math.max(0.05, uiStore.currentSnapStep());
+      const altBeat = raw >= anchor.anchorBeat ? anchor.anchorBeat + nudge : anchor.anchorBeat - nudge;
+      const clampedAlt = Math.max(anchor.minBeat, Math.min(anchor.maxBeat, altBeat));
+      if (Math.abs(clampedAlt - anchor.anchorBeat) >= 0.05) {
+        previewBeat = clampedAlt;
+      }
+    }
+    return {
+      ...anchor,
+      snapTarget: null,
+      previewBeat,
+      previewNorm: yToNorm(y0, laneH, y),
+    };
+  }
+
   // Lanes Canvas Pointer Handlers
   async function handleLanesPointerDown(e: PointerEvent) {
     if (!lanesCanvasEl || !projectStore.snapshot || e.button !== 0) return;
-    lanesCanvasEl.setPointerCapture(e.pointerId);
+    e.preventDefault();
     const rect = lanesCanvasEl.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
@@ -1360,70 +1551,136 @@
     const mod = e.ctrlKey || e.metaKey;
 
     if (e.shiftKey) {
+      pendingAnchor = null;
+      lanesCanvasEl.setPointerCapture(e.pointerId);
       const deck = Math.max(0, Math.min(decks.length - 1, Math.floor(y / laneH)));
       const beat = Math.max(0, Math.min(maxBeats, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
       draggingClear = { anchorBeat: beat, beat, anchorDeck: deck, deck };
       return;
     }
 
+    // Second click of two-click placement: connect anchor point to this snapped spot cleanly.
+    if (pendingAnchor && !mod && !projectStore.loopSelectMode) {
+      const preview = resolvePendingPreview(pendingAnchor, x, y, pxPerBeat, e.altKey);
+      if (preview.snapTarget) {
+        let leftOrigin = preview.snapTarget.left.origin;
+        let rightOrigin = preview.snapTarget.right.origin;
+        const targetTplId = preview.snapTarget.kf.origin?.template_call_id;
+        pendingAnchor = null;
+        if (targetTplId !== null && targetTplId !== undefined) {
+          await projectStore.patchAst({ kind: 'UnrollTemplate', call_id: targetTplId });
+          const refreshed = projectStore.snapshot?.compiled.automations.find((a) =>
+            preview.spec.matches(a.target, preview.deckId),
+          );
+          leftOrigin =
+            refreshed?.keyframes.find(
+              (k) => Math.abs(k.time.beat - preview.snapTarget!.left.time.beat) < 1e-4,
+            )?.origin ?? null;
+          rightOrigin =
+            refreshed?.keyframes.find(
+              (k) => Math.abs(k.time.beat - preview.snapTarget!.right.time.beat) < 1e-4,
+            )?.origin ?? null;
+        }
+        uiStore.selectedKeyframe = null;
+        if (leftOrigin && rightOrigin) {
+          await projectStore.patchAst({
+            kind: 'ConnectKeyframes',
+            left: leftOrigin,
+            right: rightOrigin,
+          });
+        }
+        return;
+      }
+
+      if (Math.abs(preview.previewBeat - preview.anchorBeat) < 0.05) {
+        // Clicked essentially on the anchor itself; stay in placement mode until a new beat is picked.
+        pendingAnchor = preview;
+        return;
+      }
+
+      const valStr = preview.spec.formatDsl(preview.spec.fromNorm(preview.previewNorm));
+      const time =
+        preview.songId !== null
+          ? fmtBeats(preview.previewBeat - preview.songZeroBeat)
+          : `${preview.previewBeat.toFixed(4)}b`;
+      const beatIsAfter = preview.previewBeat > preview.anchorBeat;
+      pendingAnchor = null;
+      uiStore.selectedKeyframe = null;
+      await projectStore.patchAst({
+        kind: 'ExtendFromPoint',
+        anchor: preview.anchorOrigin,
+        replacement: `${valStr} at ${time}`,
+        beat_is_after: beatIsAfter,
+      });
+      return;
+    }
+
+    lanesCanvasEl.setPointerCapture(e.pointerId);
+
     for (let idx = 0; idx < decks.length; idx++) {
       const deckId = decks[idx];
       const y0 = idx * laneH;
       if (y < y0 || y > y0 + laneH) continue;
 
-      // 1. Hit-test existing keyframe nodes (Click = Select, Drag = Move)
-      for (const spec of !mod ? specs : []) {
-        let track = projectStore.snapshot?.compiled.automations.find((a) =>
-          spec.matches(a.target, deckId),
-        );
-        if (!track) continue;
-
-        for (let i = 0; i < track.keyframes.length; i++) {
-          const kf = track.keyframes[i];
-          const kx = beatToX(kf.time.beat, pxPerBeat);
-          const ky = valToY(y0, laneH, spec.toNorm(kf.value));
-          if (Math.hypot(x - kx, y - ky) < 12) {
-            if (kf.origin?.template_call_id !== null && kf.origin?.template_call_id !== undefined) {
-              await projectStore.patchAst({
-                kind: 'UnrollTemplate',
-                call_id: kf.origin.template_call_id,
-              });
-              track = projectStore.snapshot?.compiled.automations.find((a) =>
-                spec.matches(a.target, deckId),
-              );
-              if (!track || !track.keyframes[i]) return;
-            }
-            const activeKf = track.keyframes[i];
-            const song = owningSong(activeKf);
-            const { minBeat, maxBeat } = keyframeDragBounds(
-              song,
-              i > 0 ? track.keyframes[i - 1].time.beat : undefined,
-              i + 1 < track.keyframes.length ? track.keyframes[i + 1].time.beat : undefined,
-              maxBeats,
-            );
-
-            draggingKf = {
-              mode: 'keyframe',
-              deckId,
-              spec,
-              track,
-              kf: activeKf,
-              kfIndex: i,
-              minBeat,
-              maxBeat,
-              beat: activeKf.time.beat,
-              norm: spec.toNorm(activeKf.value),
-              startX: x,
-              startY: y,
-              hasDragged: false,
-            };
-            return;
-          }
+      // 1. Hit-test existing keyframe nodes (nearest node within radius: Click = Select, Drag = Move)
+      const kfHit = !mod
+        ? findNearestKeyframeHit(
+            projectStore.snapshot.compiled.automations,
+            specs,
+            deckId,
+            x,
+            y,
+            y0,
+            laneH,
+            (b) => beatToX(b, pxPerBeat),
+            valToY,
+          )
+        : null;
+      if (kfHit) {
+        let track = kfHit.track;
+        let activeKf = kfHit.kf;
+        const i = kfHit.kfIndex;
+        if (
+          activeKf.origin?.template_call_id !== null &&
+          activeKf.origin?.template_call_id !== undefined
+        ) {
+          await projectStore.patchAst({
+            kind: 'UnrollTemplate',
+            call_id: activeKf.origin.template_call_id,
+          });
+          track = projectStore.snapshot?.compiled.automations.find((a) =>
+            kfHit.spec.matches(a.target, deckId),
+          )!;
+          if (!track || !track.keyframes[i]) return;
+          activeKf = track.keyframes[i];
         }
+        const song = owningSong(activeKf);
+        const { minBeat, maxBeat } = keyframeDragBounds(
+          song,
+          i > 0 ? track.keyframes[i - 1].time.beat : undefined,
+          i + 1 < track.keyframes.length ? track.keyframes[i + 1].time.beat : undefined,
+          maxBeats,
+        );
+
+        draggingKf = {
+          mode: 'keyframe',
+          deckId,
+          spec: kfHit.spec,
+          track,
+          kf: activeKf,
+          kfIndex: i,
+          minBeat,
+          maxBeat,
+          beat: activeKf.time.beat,
+          norm: kfHit.spec.toNorm(activeKf.value),
+          startX: x,
+          startY: y,
+          hasDragged: false,
+        };
+        return;
       }
 
-      // 2. Hit-test curve segments to insert an intermediate keyframe. Only with an effect
-      // selected: with none, a click on a song whose curves cross it selects the song.
+      // 2. Hit-test connected curve segments to insert an intermediate keyframe into an existing region.
       for (const spec of !mod && projectStore.activeManipulation !== 'all' ? specs : []) {
         const track = projectStore.snapshot.compiled.automations.find((a) =>
           spec.matches(a.target, deckId),
@@ -1431,6 +1688,7 @@
         if (!track || track.keyframes.length < 2) continue;
 
         for (let i = 0; i < track.keyframes.length - 1; i++) {
+          if (!isSegmentConnected(track, i)) continue;
           const k0 = track.keyframes[i];
           const k1 = track.keyframes[i + 1];
 
@@ -1454,6 +1712,7 @@
               startX: x,
               startY: y,
               hasDragged: false,
+              insertSegment: { left: k0, right: k1 },
             };
             return;
           }
@@ -1479,7 +1738,7 @@
       const y0 = idx * laneH;
       if (y < y0 || y > y0 + laneH) continue;
 
-      // 3. Create 1st or 2nd point on a song (or anywhere for tempo) when an effect is selected
+      // 3. Create 1st point on click where no effect covers `rawBeat`, then stay in two-click placement mode.
       if (!mod && projectStore.activeManipulation !== 'all' && !projectStore.loopSelectMode) {
         const spec = specs[0];
         const existing = spec
@@ -1489,23 +1748,48 @@
           ? canDrawInitialPoints(spec.kind, existing, placements, deckId, rawBeat, maxBeats)
           : null;
         if (spec && bounds) {
+          if (lanesCanvasEl.hasPointerCapture(e.pointerId)) {
+            lanesCanvasEl.releasePointerCapture(e.pointerId);
+          }
           const beat = Math.max(
             bounds.minBeat,
             Math.min(bounds.maxBeat, uiStore.snapBeat(rawBeat, e.altKey)),
           );
           const norm = yToNorm(y0, laneH, y);
-          draggingKf = {
-            mode: 'line',
-            deckId,
-            spec,
-            minBeat: bounds.minBeat,
-            maxBeat: bounds.maxBeat,
-            beat,
-            norm,
-            startX: x,
-            startY: y,
-            hasDragged: false,
-          };
+          const physicalVal = spec.fromNorm(norm);
+          const valStr = spec.formatDsl(physicalVal);
+          uiStore.selectedKeyframe = null;
+          await projectStore.addEffectKeyframe(deckId, beat, spec.kind, valStr, false);
+          if (!projectStore.error && projectStore.snapshot) {
+            const refreshedTrack = projectStore.snapshot.compiled.automations.find((a) =>
+              spec.matches(a.target, deckId),
+            );
+            const placed = refreshedTrack?.keyframes.find(
+              (k) => k.origin && Math.abs(k.time.beat - beat) < 1e-4,
+            );
+            if (placed && placed.origin) {
+              const spanBounds = pendingPlacementBounds(
+                refreshedTrack,
+                bounds.song,
+                placed.time.beat,
+                maxBeats,
+              );
+              pendingAnchor = {
+                deckId,
+                spec,
+                songId: bounds.song?.id ?? null,
+                songZeroBeat: bounds.song ? songZeroBeat(bounds.song) : 0,
+                minBeat: spanBounds.minBeat,
+                maxBeat: spanBounds.maxBeat,
+                anchorOrigin: placed.origin,
+                anchorBeat: placed.time.beat,
+                anchorValue: placed.value,
+                previewBeat: placed.time.beat,
+                previewNorm: norm,
+                snapTarget: null,
+              };
+            }
+          }
           return;
         }
       }
@@ -1738,8 +2022,11 @@
       const decks = projectStore.snapshot.compiled.decks;
       const laneIdx = Math.max(0, Math.min(decks.length - 1, Math.floor(y / laneH)));
       const targetDeck = decks[laneIdx];
+      const cueIn = draggingPlacement.placement.track_cue_in_beat;
       const rawBeat = Math.max(0, xToBeat(x, pxPerBeat) - draggingPlacement.grabOffsetBeats);
-      const beat = uiStore.snapBeat(rawBeat, e.altKey);
+      // Snap the song's first downbeat (`set_start_beat - cue_in`) to the beat grid so intros stay aligned.
+      const snappedZero = uiStore.snapBeat(rawBeat - cueIn, e.altKey);
+      const beat = Math.max(0, snappedZero + cueIn);
       const moved = Math.hypot(x - draggingPlacement.startX, y - draggingPlacement.startY) >= 4;
       draggingPlacement = {
         ...draggingPlacement,
@@ -1751,6 +2038,11 @@
     }
 
     if (!draggingKf) {
+      if (pendingAnchor) {
+        pendingAnchor = resolvePendingPreview(pendingAnchor, x, y, pxPerBeat, e.altKey);
+        hoverCursor = 'crosshair';
+        return;
+      }
       // A crosshair means a click draws (over a song for deck effects, anywhere for tempo).
       const effectSelected = projectStore.activeManipulation !== 'all';
       const base: typeof hoverCursor = 'default';
@@ -1777,6 +2069,7 @@
           }
           if (nextCursor !== base) break;
           for (let i = 0; effectSelected && i < track.keyframes.length - 1; i++) {
+            if (!isSegmentConnected(track, i)) continue;
             const k0 = track.keyframes[i];
             const k1 = track.keyframes[i + 1];
             if (
@@ -1843,14 +2136,19 @@
     const decks = projectStore.snapshot.compiled.decks;
     const idx = Math.max(0, decks.indexOf(draggingKf.deckId));
     const y0 = idx * laneH;
+    const moved = Math.hypot(x - draggingKf.startX, y - draggingKf.startY) >= 4;
     const norm = yToNorm(y0, laneH, y);
     const beat = Math.max(
       draggingKf.minBeat,
       Math.min(draggingKf.maxBeat, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)),
     );
 
-    const moved = Math.hypot(x - draggingKf.startX, y - draggingKf.startY) >= 4;
-    draggingKf = { ...draggingKf, beat, norm, hasDragged: draggingKf.hasDragged || moved };
+    draggingKf = {
+      ...draggingKf,
+      beat,
+      norm,
+      hasDragged: draggingKf.hasDragged || moved,
+    };
   }
 
   async function handleLanesPointerUp(e: PointerEvent) {
@@ -1976,17 +2274,41 @@
         });
       }
     } else if (committed.mode === 'line' && projectStore.snapshot) {
-      // Joins the song under it on this deck (tempo is mix-wide).
-      await projectStore.addEffectKeyframe(
-        committed.deckId,
-        committed.beat,
-        committed.spec.kind,
-        valStr,
-      );
+      const { left, right } = committed.insertSegment;
+      if (
+        left.origin &&
+        right.origin &&
+        left.origin.stmt_id === right.origin.stmt_id &&
+        left.origin.template_call_id === null
+      ) {
+        const song = owningSong(left);
+        const time = song
+          ? fmtBeats(committed.beat - songZeroBeat(song))
+          : `${committed.beat.toFixed(4)}b`;
+        await projectStore.patchAst({
+          kind: 'InsertRampPoint',
+          stmt_id: left.origin.stmt_id,
+          after_node_id: left.origin.node_id,
+          replacement: `${valStr} at ${time}`,
+        });
+      } else {
+        await projectStore.addEffectKeyframe(
+          committed.deckId,
+          committed.beat,
+          committed.spec.kind,
+          valStr,
+          true,
+        );
+      }
     }
   }
 
   async function deleteKeyframeAtPointer(e: MouseEvent) {
+    if (e.type === 'contextmenu' && pendingAnchor) {
+      e.preventDefault();
+      pendingAnchor = null;
+      return;
+    }
     if (!lanesCanvasEl || !projectStore.snapshot) return;
     const rect = lanesCanvasEl.getBoundingClientRect();
     const x = e.clientX - rect.left;
@@ -1998,29 +2320,30 @@
     for (let idx = 0; idx < decks.length; idx++) {
       const y0 = idx * laneH;
       if (y < y0 || y > y0 + laneH) continue;
-      for (const spec of visibleSpecs()) {
-        const track = projectStore.snapshot.compiled.automations.find((a) =>
-          spec.matches(a.target, decks[idx]),
-        );
-        if (!track) continue;
-        for (const kf of track.keyframes) {
-          const kx = beatToX(kf.time.beat, pxPerBeat);
-          const ky = valToY(y0, laneH, spec.toNorm(kf.value));
-          if (Math.hypot(x - kx, y - ky) < 12 && kf.origin) {
-            e.preventDefault();
-            if (
-              uiStore.selectedKeyframe &&
-              uiStore.selectedKeyframe.origin.byte_start === kf.origin.byte_start
-            ) {
-              uiStore.selectedKeyframe = null;
-            }
-            await projectStore.patchAst({
-              kind: 'DeleteKeyframe',
-              origin: kf.origin,
-            });
-            return;
-          }
+      const kfHit = findNearestKeyframeHit(
+        projectStore.snapshot.compiled.automations,
+        visibleSpecs(),
+        decks[idx],
+        x,
+        y,
+        y0,
+        laneH,
+        (b) => beatToX(b, pxPerBeat),
+        valToY,
+      );
+      if (kfHit?.kf.origin) {
+        e.preventDefault();
+        if (
+          uiStore.selectedKeyframe &&
+          uiStore.selectedKeyframe.origin.byte_start === kfHit.kf.origin.byte_start
+        ) {
+          uiStore.selectedKeyframe = null;
         }
+        await projectStore.patchAst({
+          kind: 'DeleteKeyframe',
+          origin: kfHit.kf.origin,
+        });
+        return;
       }
     }
 
@@ -2028,6 +2351,21 @@
       e.preventDefault();
       uiStore.resetLaneHeight(scrollWrapEl?.clientHeight, decks.length);
     }
+  }
+
+  function handleLibraryDrop(e: DragEvent) {
+    const flacPath = e.dataTransfer?.getData('application/x-djmix-track-path');
+    if (!flacPath || !lanesCanvasEl || !projectStore.snapshot) return;
+    e.preventDefault();
+    const rect = lanesCanvasEl.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const decks = projectStore.snapshot.compiled.decks;
+    const laneIdx = Math.max(0, Math.min(decks.length - 1, Math.floor(y / uiStore.laneHeight)));
+    const deck = decks[laneIdx];
+    const pxPerBeat = rect.width / uiStore.visibleBeats;
+    const beat = Math.max(0, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey));
+    void projectStore.addSongToDeck(flacPath, deck, beat);
   }
 
   async function handleColdNew() {
@@ -2092,6 +2430,13 @@
         onpointerleave={() => (uiStore.hoverBeat = null)}
         oncontextmenu={deleteKeyframeAtPointer}
         ondblclick={deleteKeyframeAtPointer}
+        ondragover={(e) => {
+          if (e.dataTransfer?.types.includes('application/x-djmix-track-path') && projectStore.snapshot) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+          }
+        }}
+        ondrop={handleLibraryDrop}
       ></canvas>
       <canvas bind:this={overlayCanvasEl} class="lanes-overlay-canvas" aria-hidden="true"></canvas>
 
@@ -2212,6 +2557,10 @@
     width: 100%;
     display: block;
     z-index: 1;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-user-drag: none;
   }
 
   .lanes-overlay-canvas {

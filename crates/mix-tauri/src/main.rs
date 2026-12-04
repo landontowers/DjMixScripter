@@ -2,21 +2,144 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use mix_analysis::PeakBucket;
 use mix_dsl::song_edit::{self, SongPart};
 use mix_dsl::{AstPatch, DslError};
-use mix_engine::{EngineService, PreviewTransport, ProjectSnapshot, RenderOptions};
+use mix_engine::{
+    EngineService, LibraryIndex, LibrarySnapshot, PreviewTransport, ProjectSnapshot, RenderOptions,
+};
 use mix_types::{AstOrigin, CompiledMix, TrackPlacement};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{Emitter, State};
+
+struct LibraryWorker {
+    cache_dir: PathBuf,
+    index: Mutex<LibraryIndex>,
+    wake: Condvar,
+    app: Mutex<Option<tauri::AppHandle>>,
+}
+
+impl LibraryWorker {
+    fn new(cache_dir: PathBuf) -> Result<Arc<Self>, String> {
+        let cache = mix_analysis::AnalysisCache::new(cache_dir.clone()).map_err(|e| e.to_string())?;
+        let index_path = cache_dir.join("library").join("index.json");
+        let index = LibraryIndex::load_or_new(index_path, &cache);
+        Ok(Arc::new(Self {
+            cache_dir,
+            index: Mutex::new(index),
+            wake: Condvar::new(),
+            app: Mutex::new(None),
+        }))
+    }
+
+    fn emit_snapshot(&self, snap: &LibrarySnapshot) {
+        if let Ok(guard) = self.app.lock() {
+            if let Some(app) = guard.as_ref() {
+                let _ = app.emit("library-updated", snap);
+            }
+        }
+    }
+
+    fn start(self: &Arc<Self>, app_handle: tauri::AppHandle) {
+        if let Ok(mut guard) = self.app.lock() {
+            *guard = Some(app_handle);
+        }
+        let worker = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("mix-library-analyzer".into())
+            .spawn(move || {
+                let Ok(cache) = mix_analysis::AnalysisCache::new(worker.cache_dir.clone()) else {
+                    return;
+                };
+                loop {
+                    let (path, active_snap) = {
+                        let Ok(mut guard) = worker.index.lock() else {
+                            return;
+                        };
+                        let next = loop {
+                            if let Some(p) = guard.next_pending() {
+                                break p;
+                            }
+                            guard = match worker.wake.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        };
+                        (next, guard.snapshot())
+                    };
+                    worker.emit_snapshot(&active_snap);
+
+                    let result = cache.load_or_analyze("library".into(), Path::new(&path));
+                    let done_snap = {
+                        let Ok(mut guard) = worker.index.lock() else {
+                            return;
+                        };
+                        match result {
+                            Ok(analyzed) => guard.mark_ready(&path, &analyzed),
+                            Err(e) => guard.mark_failed(&path, e.to_string()),
+                        }
+                        guard.snapshot()
+                    };
+                    worker.emit_snapshot(&done_snap);
+                }
+            });
+    }
+
+    fn snapshot(&self) -> Result<LibrarySnapshot, String> {
+        let guard = self.index.lock().map_err(|e| e.to_string())?;
+        Ok(guard.snapshot())
+    }
+
+    fn import_paths(&self, inputs: &[PathBuf]) -> Result<LibrarySnapshot, String> {
+        let cache =
+            mix_analysis::AnalysisCache::new(self.cache_dir.clone()).map_err(|e| e.to_string())?;
+        let (queued, snap) = {
+            let mut guard = self.index.lock().map_err(|e| e.to_string())?;
+            let queued = guard.import_paths(&cache, inputs);
+            (queued, guard.snapshot())
+        };
+        if queued > 0 {
+            self.wake.notify_all();
+        }
+        self.emit_snapshot(&snap);
+        Ok(snap)
+    }
+
+    fn remove_track(&self, path: &str) -> Result<LibrarySnapshot, String> {
+        let snap = {
+            let mut guard = self.index.lock().map_err(|e| e.to_string())?;
+            guard.remove_track(path);
+            guard.snapshot()
+        };
+        self.emit_snapshot(&snap);
+        Ok(snap)
+    }
+
+    fn refresh_after_cache_clear(&self) {
+        if let Ok(cache) = mix_analysis::AnalysisCache::new(self.cache_dir.clone()) {
+            let (queued, snap) = {
+                let Ok(mut guard) = self.index.lock() else {
+                    return;
+                };
+                let queued = guard.refresh_cache_status(&cache);
+                (queued, guard.snapshot())
+            };
+            if queued > 0 {
+                self.wake.notify_all();
+            }
+            self.emit_snapshot(&snap);
+        }
+    }
+}
 
 struct AppState {
     engine: Arc<Mutex<EngineService>>,
     live_mix: Arc<std::sync::RwLock<(u64, CompiledMix)>>,
     transport: Arc<Mutex<Option<PreviewTransport>>>,
     playback_offset_sec: Arc<Mutex<f64>>,
+    library: Arc<LibraryWorker>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +177,20 @@ enum AstPatchDto {
     DeleteKeyframe {
         origin: AstOrigin,
     },
+    InsertRampPoint {
+        stmt_id: u64,
+        after_node_id: u64,
+        replacement: String,
+    },
+    ConnectKeyframes {
+        left: AstOrigin,
+        right: AstOrigin,
+    },
+    ExtendFromPoint {
+        anchor: AstOrigin,
+        replacement: String,
+        beat_is_after: bool,
+    },
     DeleteStatements {
         ids: Vec<u64>,
     },
@@ -82,6 +219,27 @@ impl From<AstPatchDto> for AstPatch {
                 replacement,
             },
             AstPatchDto::DeleteKeyframe { origin } => AstPatch::DeleteKeyframe { origin },
+            AstPatchDto::InsertRampPoint {
+                stmt_id,
+                after_node_id,
+                replacement,
+            } => AstPatch::InsertRampPoint {
+                stmt_id,
+                after_node_id,
+                replacement,
+            },
+            AstPatchDto::ConnectKeyframes { left, right } => {
+                AstPatch::ConnectKeyframes { left, right }
+            }
+            AstPatchDto::ExtendFromPoint {
+                anchor,
+                replacement,
+                beat_is_after,
+            } => AstPatch::ExtendFromPoint {
+                anchor,
+                replacement,
+                beat_is_after,
+            },
             AstPatchDto::DeleteStatements { ids } => AstPatch::DeleteStatements { ids },
             AstPatchDto::UnrollTemplate { call_id } => AstPatch::UnrollTemplate { call_id },
         }
@@ -220,6 +378,19 @@ fn set_fx_default(
         ("drive_amount", 1.0, 10.0, ""),
         ("flanger_rate", 0.05, 5.0, ""),
         ("flanger_feedback", -0.85, 0.85, ""),
+        ("phaser_rate", 0.05, 5.0, ""),
+        ("phaser_feedback", -0.85, 0.85, ""),
+        ("chorus_rate", 0.05, 5.0, ""),
+        ("chorus_depth", 0.5, 12.0, ""),
+        ("duck_rate", 0.25, 4.0, ""),
+        ("duck_release", 0.15, 0.95, ""),
+        ("autopan_rate", 0.25, 8.0, ""),
+        ("tremolo_rate", 0.125, 4.0, ""),
+        ("shimmer_beats", 0.0625, 4.0, ""),
+        ("shimmer_feedback", 0.0, 0.95, ""),
+        ("riser_res", 0.5, 8.0, ""),
+        ("lpf_res", 0.5, 8.0, ""),
+        ("hpf_res", 0.5, 8.0, ""),
     ];
     let &(_, lo, hi, suffix) = KEYS
         .iter()
@@ -539,36 +710,20 @@ fn set_track_bpm(
     track_id: String,
     bpm: f64,
 ) -> Result<ProjectSnapshot, String> {
-    let bpm = bpm.clamp(40.0, 240.0);
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
-    let snap = eng.snapshot().map_err(|e| e.to_string())?;
-    let text = snap.script_text;
-    let ast = mix_dsl::parse_script(&text).map_err(|e| e.to_string())?;
+    edit_script(&state, |src, mix| {
+        song_edit::set_track_bpm(src, mix, &track_id, bpm)
+    })
+}
 
-    let mut patch = None;
-    for item in &ast.items {
-        if let mix_dsl::ast::TopItem::Track(t) = &item.node {
-            if t.id == track_id {
-                if let Some(b_assign) = t.props.iter().find(|a| a.key == "bpm") {
-                    patch = Some(AstPatch::ReplaceSpan {
-                        byte_start: b_assign.value.span.start,
-                        byte_end: b_assign.value.span.end,
-                        replacement: format!("{bpm:.2}"),
-                    });
-                } else {
-                    patch = Some(AstPatch::ReplaceSpan {
-                        byte_start: item.span.end - 1,
-                        byte_end: item.span.end - 1,
-                        replacement: format!("  bpm = {bpm:.2}\n"),
-                    });
-                }
-                break;
-            }
-        }
-    }
-
-    let patch = patch.ok_or_else(|| format!("track '{track_id}' not found"))?;
-    eng.apply_ast_patch(patch).map_err(|e| e.to_string())
+#[tauri::command]
+fn reset_track_bpm(state: State<'_, AppState>, track_id: String) -> Result<ProjectSnapshot, String> {
+    let detected = {
+        let eng = state.engine.lock().map_err(|e| e.to_string())?;
+        eng.detected_track_bpm(&track_id).map_err(|e| e.to_string())?
+    };
+    edit_script(&state, |src, mix| {
+        song_edit::set_track_bpm(src, mix, &track_id, detected)
+    })
 }
 
 fn update_set_tempo(
@@ -847,16 +1002,53 @@ fn add_effect_keyframe(
     beat: f64,
     path: String,
     value: String,
+    connected: Option<bool>,
 ) -> Result<ProjectSnapshot, String> {
     edit_script(&state, |src, mix| {
-        song_edit::add_effect_keyframe(src, mix, &deck, beat.max(0.0), &path, &value)
+        song_edit::add_effect_keyframe_with_mode(
+            src,
+            mix,
+            &deck,
+            beat.max(0.0),
+            &path,
+            &value,
+            connected.unwrap_or(true),
+        )
     })
 }
 
 #[tauri::command]
 fn clear_analysis_cache(state: State<'_, AppState>) -> Result<usize, String> {
-    let eng = state.engine.lock().map_err(|e| e.to_string())?;
-    eng.clear_analysis_cache().map_err(|e| e.to_string())
+    let cleared = {
+        let eng = state.engine.lock().map_err(|e| e.to_string())?;
+        eng.clear_analysis_cache().map_err(|e| e.to_string())?
+    };
+    state.library.refresh_after_cache_clear();
+    Ok(cleared)
+}
+
+#[tauri::command]
+fn get_library(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
+    state.library.snapshot()
+}
+
+#[tauri::command]
+async fn import_library_paths(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<LibrarySnapshot, String> {
+    let lib = Arc::clone(&state.library);
+    tauri::async_runtime::spawn_blocking(move || {
+        let inputs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        lib.import_paths(&inputs)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn remove_library_track(state: State<'_, AppState>, path: String) -> Result<LibrarySnapshot, String> {
+    state.library.remove_track(&path)
 }
 
 #[tauri::command]
@@ -1042,15 +1234,23 @@ fn default_cache_dir() -> PathBuf {
 }
 
 fn main() {
-    let engine = EngineService::new(default_cache_dir()).expect("init EngineService");
+    let cache_dir = default_cache_dir();
+    let engine = EngineService::new(cache_dir.clone()).expect("init EngineService");
     let live_mix = engine.live_mix_handle();
+    let library = LibraryWorker::new(cache_dir).expect("init LibraryWorker");
+    let lib_for_setup = Arc::clone(&library);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            lib_for_setup.start(app.handle().clone());
+            Ok(())
+        })
         .manage(AppState {
             engine: Arc::new(Mutex::new(engine)),
             live_mix,
             transport: Arc::new(Mutex::new(None)),
             playback_offset_sec: Arc::new(Mutex::new(0.0)),
+            library,
         })
         .invoke_handler(tauri::generate_handler![
             open_project,
@@ -1060,6 +1260,9 @@ fn main() {
             set_echo_time,
             set_fx_default,
             add_song_to_deck,
+            get_library,
+            import_library_paths,
+            remove_library_track,
             move_song_placement,
             move_song_placements,
             remove_song_placement,
@@ -1070,6 +1273,7 @@ fn main() {
             set_placement_pitch_mode,
             add_effect_keyframe,
             set_track_bpm,
+            reset_track_bpm,
             set_master_bpm,
             set_placement_target_bpm,
             set_tempo_mode,

@@ -62,12 +62,35 @@ impl CurveType {
     }
 }
 
+fn default_connected() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Keyframe {
     pub time: TimelineTime,
     pub value: f64,
     pub curve: CurveType,
     pub origin: Option<AstOrigin>,
+    /// Whether this keyframe connects backward from the preceding keyframe on the lane.
+    #[serde(default = "default_connected")]
+    pub connect_prev: bool,
+    /// Whether this keyframe connects forward to the next keyframe on the lane.
+    #[serde(default = "default_connected")]
+    pub connect_next: bool,
+}
+
+impl Keyframe {
+    pub fn connected(time: TimelineTime, value: f64, curve: CurveType, origin: Option<AstOrigin>) -> Self {
+        Self {
+            time,
+            value,
+            curve,
+            origin,
+            connect_prev: true,
+            connect_next: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,20 +109,34 @@ impl AutomationTrack {
         }
     }
 
-    /// Whether `sample` lies between the first and last keyframe (inclusive): where an effect
-    /// is in force. Always false for a track with no keyframes.
+    /// Whether segment `(keyframes[idx], keyframes[idx + 1])` is connected by a curve.
+    pub fn is_connected_segment(&self, idx: usize) -> bool {
+        idx + 1 < self.keyframes.len()
+            && self.keyframes[idx].connect_next
+            && self.keyframes[idx + 1].connect_prev
+    }
+
+    /// Whether `sample` lies inside any connected effect region or equals a keyframe sample.
+    /// Always false for a track with no keyframes, and false inside disconnected gaps.
     pub fn spans_sample(&self, sample: u64) -> bool {
-        match (self.keyframes.first(), self.keyframes.last()) {
-            (Some(first), Some(last)) => first.time.sample <= sample && sample <= last.time.sample,
-            _ => false,
+        if self.keyframes.is_empty() {
+            return false;
         }
+        let p = self.keyframes.partition_point(|k| k.time.sample <= sample);
+        if p == 0 {
+            return false;
+        }
+        if self.keyframes[p - 1].time.sample == sample {
+            return true;
+        }
+        p < self.keyframes.len() && self.is_connected_segment(p - 1)
     }
 
     /// Evaluates the curve at an exact sample index.
     ///
-    /// Before the first keyframe the value is the default. After the last it is the default
-    /// again for an effect ([`ParamTarget::is_contained_effect`]: an effect lasts from its first
-    /// point to its last), and the last value for a setting, which holds.
+    /// Before the first keyframe the value is the default. Inside a disconnected gap or after the
+    /// last keyframe it returns the default again for an effect
+    /// ([`ParamTarget::is_contained_effect`]), and holds the last value for a setting.
     pub fn evaluate_at_sample(&self, sample: u64) -> f64 {
         if self.keyframes.is_empty() {
             return self.default_value;
@@ -123,6 +160,16 @@ impl AutomationTrack {
             .partition_point(|k| k.time.sample <= sample)
             .saturating_sub(1);
         let k0 = &self.keyframes[idx];
+        if sample == k0.time.sample {
+            return k0.value;
+        }
+        if !self.is_connected_segment(idx) {
+            return if self.target.is_contained_effect() {
+                self.default_value
+            } else {
+                k0.value
+            };
+        }
         let k1 = &self.keyframes[idx + 1];
 
         let span = k1.time.sample.saturating_sub(k0.time.sample);
@@ -151,24 +198,24 @@ mod tests {
             1.0,
         );
         track.keyframes = vec![
-            Keyframe {
-                time: TimelineTime::from_beat(0.0, &tm, 48_000),
-                value: 0.5,
-                curve: CurveType::Linear,
-                origin: None,
-            },
-            Keyframe {
-                time: TimelineTime::from_beat(2.0, &tm, 48_000),
-                value: 1.0,
-                curve: CurveType::SCurve,
-                origin: None,
-            },
-            Keyframe {
-                time: TimelineTime::from_beat(4.0, &tm, 48_000),
-                value: 0.0,
-                curve: CurveType::Linear,
-                origin: None,
-            },
+            Keyframe::connected(
+                TimelineTime::from_beat(0.0, &tm, 48_000),
+                0.5,
+                CurveType::Linear,
+                None,
+            ),
+            Keyframe::connected(
+                TimelineTime::from_beat(2.0, &tm, 48_000),
+                1.0,
+                CurveType::SCurve,
+                None,
+            ),
+            Keyframe::connected(
+                TimelineTime::from_beat(4.0, &tm, 48_000),
+                0.0,
+                CurveType::Linear,
+                None,
+            ),
         ];
 
         assert!((track.evaluate_at_sample(0) - 0.5).abs() < 1e-9);
@@ -184,12 +231,12 @@ mod tests {
         let points = |values: &[(f64, f64)]| -> Vec<Keyframe> {
             values
                 .iter()
-                .map(|&(beat, value)| Keyframe {
-                    time: TimelineTime::from_beat(beat, &tm, 48_000),
+                .map(|&(beat, value)| Keyframe::connected(
+                    TimelineTime::from_beat(beat, &tm, 48_000),
                     value,
-                    curve: CurveType::Linear,
-                    origin: None,
-                })
+                    CurveType::Linear,
+                    None,
+                ))
                 .collect()
         };
 
@@ -260,24 +307,24 @@ mod tests {
         );
         // Step-like instant jump at beat 2 followed by exponential fade back to 0 at beat 4
         track.keyframes = vec![
-            Keyframe {
-                time: TimelineTime::from_beat(2.0, &tm, 48_000),
-                value: 0.2,
-                curve: CurveType::Linear,
-                origin: None,
-            },
-            Keyframe {
-                time: TimelineTime::from_beat(2.0, &tm, 48_000),
-                value: 1.0,
-                curve: CurveType::Exponential { tension: 2.0 },
-                origin: None,
-            },
-            Keyframe {
-                time: TimelineTime::from_beat(4.0, &tm, 48_000),
-                value: 0.0,
-                curve: CurveType::Linear,
-                origin: None,
-            },
+            Keyframe::connected(
+                TimelineTime::from_beat(2.0, &tm, 48_000),
+                0.2,
+                CurveType::Linear,
+                None,
+            ),
+            Keyframe::connected(
+                TimelineTime::from_beat(2.0, &tm, 48_000),
+                1.0,
+                CurveType::Exponential { tension: 2.0 },
+                None,
+            ),
+            Keyframe::connected(
+                TimelineTime::from_beat(4.0, &tm, 48_000),
+                0.0,
+                CurveType::Linear,
+                None,
+            ),
         ];
 
         // First keyframe value applies at exact start sample; after beat 2, second keyframe governs
@@ -286,5 +333,48 @@ mod tests {
         assert!((track.evaluate_at_sample(72_000) - 0.75).abs() < 1e-9);
         assert!((track.evaluate_at_sample(96_000) - 0.0).abs() < 1e-9);
         assert!((track.evaluate_at_sample(96_001) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn disconnected_regions_and_unconnected_points_leave_gaps_neutral() {
+        let tm = TempoMap::constant(120.0); // 24000 samples / beat at 48kHz
+        let pt = |beat: f64, value: f64, connect_prev: bool, connect_next: bool| Keyframe {
+            time: TimelineTime::from_beat(beat, &tm, 48_000),
+            value,
+            curve: CurveType::Linear,
+            origin: None,
+            connect_prev,
+            connect_next,
+        };
+        let mut track = AutomationTrack::new(
+            ParamTarget::DeckEq {
+                deck: "A".into(),
+                band: crate::ir::EqBand::Low,
+            },
+            1.0,
+        );
+        // Region 1: 2b..4b (1 -> 0), isolated point at 6b (0.3), Region 2: 8b..10b (0 -> 0.5)
+        track.keyframes = vec![
+            pt(2.0, 1.0, false, true),
+            pt(4.0, 0.0, true, false),
+            pt(6.0, 0.3, false, false),
+            pt(8.0, 0.0, false, true),
+            pt(10.0, 0.5, true, false),
+        ];
+        assert_eq!(track.evaluate_at_sample(24_000), 1.0); // before Region 1
+        assert!((track.evaluate_at_sample(72_000) - 0.5).abs() < 1e-9); // inside Region 1
+        assert_eq!(track.evaluate_at_sample(96_000), 0.0); // exact end of Region 1
+        assert_eq!(track.evaluate_at_sample(120_000), 1.0); // gap after Region 1 -> neutral default
+        assert_eq!(track.evaluate_at_sample(144_000), 0.3); // exact sample of unconnected point
+        assert_eq!(track.evaluate_at_sample(168_000), 1.0); // gap before Region 2 -> neutral default
+        assert!((track.evaluate_at_sample(216_000) - 0.25).abs() < 1e-9); // inside Region 2
+        assert_eq!(track.evaluate_at_sample(240_001), 1.0); // after Region 2
+
+        assert!(track.spans_sample(72_000));
+        assert!(track.spans_sample(96_000));
+        assert!(!track.spans_sample(120_000));
+        assert!(track.spans_sample(144_000));
+        assert!(!track.spans_sample(168_000));
+        assert!(track.spans_sample(216_000));
     }
 }

@@ -95,6 +95,7 @@ impl ActivePlacement {
         native_bpm: f64,
         first_downbeat_sec: f64,
         ratio: f64,
+        pitch_scale: f64,
     ) -> Result<(), MixError> {
         let sec = first_downbeat_sec + (source_beat * 60.0 / native_bpm.max(1.0));
         let target_sample = (sec * self.source.info.sample_rate as f64).round().max(0.0) as i64;
@@ -106,6 +107,7 @@ impl ActivePlacement {
             DeckStretcher::KeyLock(rb) => {
                 rb.reset();
                 rb.set_time_ratio(ratio);
+                rb.set_pitch_scale(pitch_scale);
                 let start_pad = rb.preferred_start_pad() as i64;
                 let mut to_discard = rb.start_delay();
                 // Pre-roll from `start_pad` samples before `target_sample` (zero-padded if < 0)
@@ -223,6 +225,7 @@ impl ActivePlacement {
     fn pull_block(
         &mut self,
         ratio: f64,
+        pitch_scale: f64,
         out_l: &mut [f64],
         out_r: &mut [f64],
     ) -> Result<(), MixError> {
@@ -240,6 +243,7 @@ impl ActivePlacement {
         match &mut self.stretcher {
             DeckStretcher::KeyLock(rb) => {
                 rb.set_time_ratio(ratio);
+                rb.set_pitch_scale(pitch_scale);
 
                 while produced < frames {
                     let avail = rb.available();
@@ -351,11 +355,24 @@ pub fn total_mix_beats(mix: &CompiledMix) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
-/// Decodes and sample-rate converts all tracks in `mix` into `mix.sample_rate`.
-pub fn decode_mix_tracks(mix: &CompiledMix) -> Result<HashMap<String, Arc<DecodedFlac>>, MixError> {
+/// Decodes and sample-rate converts tracks referenced by placements in `mix` into
+/// `mix.sample_rate`, reusing any tracks already cached in `cache`.
+pub fn ensure_placed_tracks_decoded(
+    mix: &CompiledMix,
+    cache: &mut HashMap<String, Arc<DecodedFlac>>,
+) -> Result<(), MixError> {
     let sr = mix.sample_rate;
-    let mut cache = HashMap::new();
-    for (id, asset) in &mix.tracks {
+    let mut needed: Vec<String> = Vec::new();
+    for p in &mix.placements {
+        if !cache.contains_key(&p.track_id) && !needed.contains(&p.track_id) {
+            needed.push(p.track_id.clone());
+        }
+    }
+    for id in needed {
+        let asset = mix
+            .tracks
+            .get(&id)
+            .ok_or_else(|| MixError::DspProcess(format!("missing track '{id}'")))?;
         let mut decoded = decode_flac_stereo(&asset.path)?;
         if decoded.info.sample_rate != sr {
             let (rl, rr) =
@@ -365,8 +382,15 @@ pub fn decode_mix_tracks(mix: &CompiledMix) -> Result<HashMap<String, Arc<Decode
             decoded.info.sample_rate = sr;
             decoded.info.total_samples = Some(decoded.left.len() as u64);
         }
-        cache.insert(id.clone(), Arc::new(decoded));
+        cache.insert(id, Arc::new(decoded));
     }
+    Ok(())
+}
+
+/// Decodes and sample-rate converts placed tracks in `mix` into `mix.sample_rate`.
+pub fn decode_mix_tracks(mix: &CompiledMix) -> Result<HashMap<String, Arc<DecodedFlac>>, MixError> {
+    let mut cache = HashMap::new();
+    ensure_placed_tracks_decoded(mix, &mut cache)?;
     Ok(cache)
 }
 
@@ -463,7 +487,29 @@ impl MixPlaybackEngine {
             if let Ok(guard) = live.try_read() {
                 if guard.0 != self.mix_rev && guard.1.sample_rate == self.mix.sample_rate {
                     self.mix_rev = guard.0;
-                    self.mix = guard.1.clone();
+                    let new_mix = &guard.1;
+                    if new_mix.tempo_map != self.mix.tempo_map {
+                        self.active.clear();
+                    } else {
+                        self.active.retain(|id, _| {
+                            let Some(old_p) = self.mix.placements.iter().find(|p| p.id == *id) else {
+                                return false;
+                            };
+                            let Some(new_p) = new_mix.placements.iter().find(|p| p.id == *id) else {
+                                return false;
+                            };
+                            let same_placement = old_p.track_id == new_p.track_id
+                                && (old_p.set_start_beat - new_p.set_start_beat).abs() <= 1e-6
+                                && (old_p.track_cue_in_beat - new_p.track_cue_in_beat).abs() <= 1e-6
+                                && (old_p.duration_beats - new_p.duration_beats).abs() <= 1e-6
+                                && old_p.pitch_mode == new_p.pitch_mode
+                                && old_p.sync_mode == new_p.sync_mode;
+                            let same_grid = self.mix.tracks.get(&old_p.track_id).map(|t| &t.beatgrid)
+                                == new_mix.tracks.get(&new_p.track_id).map(|t| &t.beatgrid);
+                            same_placement && same_grid
+                        });
+                    }
+                    self.mix = new_mix.clone();
                     if self.explicit_end_sec.is_none() {
                         let end_beat = total_mix_beats(&self.mix);
                         let full_end_sec = self.mix.tempo_map.beat_to_seconds(end_beat);
@@ -489,12 +535,15 @@ impl MixPlaybackEngine {
         let mid_beat = self.mix.tempo_map.sample_to_beat(mid_sample as f64, sr);
         let inst_bpm = self.mix.tempo_map.bpm_at_beat(mid_beat);
         self.graph.bpm = inst_bpm;
+        self.graph.block_start_beat = b0;
         let fx = &self.mix.fx_defaults;
         self.graph.echo_beats = fx.echo_beats;
         self.graph.echo_feedback = fx.echo_feedback;
         self.graph.echo_damping = fx.echo_damping;
         self.graph.reverb_size = fx.reverb_size;
         self.graph.reverb_damping = fx.reverb_damping;
+        self.graph.shimmer_beats = fx.shimmer_beats;
+        self.graph.shimmer_feedback = fx.shimmer_feedback;
         for deck in self.graph.decks.values_mut() {
             deck.params.gate_rate_beats = fx.gate_rate_beats;
             deck.params.gate_duty = fx.gate_duty;
@@ -504,9 +553,23 @@ impl MixPlaybackEngine {
             deck.params.drive_amount = fx.drive_amount;
             deck.params.flanger_rate_hz = fx.flanger_rate_hz;
             deck.params.flanger_feedback = fx.flanger_feedback;
+            deck.params.pitch_semitones = 0.0;
+            deck.params.phaser_rate_hz = fx.phaser_rate_hz;
+            deck.params.phaser_feedback = fx.phaser_feedback;
+            deck.params.chorus_rate_hz = fx.chorus_rate_hz;
+            deck.params.chorus_depth_ms = fx.chorus_depth_ms;
+            deck.params.duck_rate_beats = fx.duck_rate_beats;
+            deck.params.duck_release = fx.duck_release;
+            deck.params.autopan_rate_beats = fx.autopan_rate_beats;
+            deck.params.tremolo_rate_beats = fx.tremolo_rate_beats;
+            deck.params.riser_res = fx.riser_res;
+            deck.params.lpf_res = fx.lpf_res;
+            deck.params.hpf_res = fx.hpf_res;
             deck.params.echo_time_beats = None;
             deck.params.echo_feedback = None;
             deck.params.echo_damping = None;
+            deck.params.shimmer_beats = None;
+            deck.params.shimmer_feedback = None;
         }
 
         apply_automations(&self.mix, mid_sample, &mut self.graph);
@@ -549,6 +612,12 @@ impl MixPlaybackEngine {
                 SyncMode::Beatmatched => asset.beatgrid.bpm / inst_bpm.max(1.0),
                 SyncMode::FreeRun => 1.0,
             };
+            let pitch_scale = self
+                .graph
+                .decks
+                .get(&p.deck)
+                .map(|d| 2.0_f64.powf(d.params.pitch_semitones.clamp(-12.0, 12.0) / 12.0))
+                .unwrap_or(1.0);
 
             if !self.active.contains_key(&p.id) {
                 let src = self
@@ -573,6 +642,7 @@ impl MixPlaybackEngine {
                     asset.beatgrid.bpm,
                     asset.beatgrid.first_downbeat_sec,
                     ratio,
+                    pitch_scale,
                 )?;
                 self.active.insert(p.id, ap);
             }
@@ -580,6 +650,7 @@ impl MixPlaybackEngine {
             let ap = self.active.get_mut(&p.id).unwrap();
             ap.pull_block(
                 ratio,
+                pitch_scale,
                 &mut self.scratch_l[..valid_frames],
                 &mut self.scratch_r[..valid_frames],
             )?;
@@ -744,6 +815,38 @@ fn apply_automations(mix: &CompiledMix, sample: u64, graph: &mut AudioGraph) {
                             ch.params.flanger_feedback = val.clamp(-0.85, 0.85)
                         }
                         ("flanger", _) => ch.params.flanger_mix = val,
+                        ("pitch", _) => ch.params.pitch_semitones = val.clamp(-12.0, 12.0),
+                        ("phaser", "rate") => ch.params.phaser_rate_hz = val.clamp(0.05, 5.0),
+                        ("phaser", "feedback") => {
+                            ch.params.phaser_feedback = val.clamp(-0.85, 0.85)
+                        }
+                        ("phaser", _) => ch.params.phaser_mix = val,
+                        ("chorus", "rate") => ch.params.chorus_rate_hz = val.clamp(0.05, 5.0),
+                        ("chorus", "depth") => ch.params.chorus_depth_ms = val.clamp(0.5, 12.0),
+                        ("chorus", _) => ch.params.chorus_mix = val,
+                        ("duck", "rate") => ch.params.duck_rate_beats = val.clamp(0.25, 4.0),
+                        ("duck", "release") => ch.params.duck_release = val.clamp(0.15, 0.95),
+                        ("duck", _) => ch.params.duck_mix = val,
+                        ("autopan", "rate") => {
+                            ch.params.autopan_rate_beats = val.clamp(0.25, 8.0)
+                        }
+                        ("autopan", _) => ch.params.autopan_mix = val,
+                        ("tremolo", "rate") => {
+                            ch.params.tremolo_rate_beats = val.clamp(0.125, 4.0)
+                        }
+                        ("tremolo", _) => ch.params.tremolo_mix = val,
+                        ("riser", "res") => ch.params.riser_res = val.clamp(0.5, 8.0),
+                        ("riser", _) => ch.params.riser_mix = val,
+                        ("lpf", "res") => ch.params.lpf_res = val.clamp(0.5, 8.0),
+                        ("lpf", _) => ch.params.lpf_mix = val.clamp(0.0, 1.0),
+                        ("hpf", "res") => ch.params.hpf_res = val.clamp(0.5, 8.0),
+                        ("hpf", _) => ch.params.hpf_mix = val.clamp(0.0, 1.0),
+                        ("shimmer", "beats") => {
+                            ch.params.shimmer_beats = Some(val.clamp(0.0625, 4.0))
+                        }
+                        ("shimmer", "feedback") => {
+                            ch.params.shimmer_feedback = Some(val.clamp(0.0, 0.95))
+                        }
                         ("roll", "beats") => ch.params.roll_beats = val.clamp(0.0625, 4.0),
                         ("roll", _) => ch.params.roll_active = val >= 0.5,
                         ("echo", "feedback") => ch.params.echo_feedback = Some(val.clamp(0.0, 0.95)),
@@ -759,6 +862,8 @@ fn apply_automations(mix: &CompiledMix, sample: u64, graph: &mut AudioGraph) {
                 ("echo", "damping") => graph.echo_damping = val.clamp(0.0, 0.95),
                 ("reverb", "size") => graph.reverb_size = val.clamp(0.1, 0.96),
                 ("reverb", "damping") => graph.reverb_damping = val.clamp(0.0, 0.95),
+                ("shimmer", "beats" | "time") => graph.shimmer_beats = val.clamp(0.0625, 4.0),
+                ("shimmer", "feedback") => graph.shimmer_feedback = val.clamp(0.0, 0.95),
                 _ => {}
             },
             ParamTarget::MasterTempoBpm => {}
@@ -827,7 +932,7 @@ mod tests {
         let sr = mix.sample_rate;
         let tm = mix.tempo_map.clone();
         let at = |beat: f64| TimelineTime::from_beat(beat, &tm, sr);
-        let kf = |beat: f64, value: f64| Keyframe { time: at(beat), value, curve: CurveType::Linear, origin: None };
+        let kf = |beat: f64, value: f64| Keyframe::connected(at(beat), value, CurveType::Linear, None);
         let deck = || "A".to_string();
 
         let mut mode = AutomationTrack::new(ParamTarget::DeckFilterMode { deck: deck() }, 0.0);
@@ -1129,5 +1234,321 @@ mod tests {
             let err = (got as isize - exp as isize).abs();
             assert!(err < 48, "Deck B beat {} misaligned: expected {exp}, got {got} (err={err})", 8.125 + b_off);
         }
+    }
+
+    #[test]
+    fn tempo_ramp_and_live_bpm_updates_preserve_deck_alignment() {
+        let sr = 44_100;
+        let pulse_track = |bpm: f64, downbeat_sec: f64, beats: usize| -> Arc<DecodedFlac> {
+            let total_sec = downbeat_sec + beats as f64 * 60.0 / bpm + 0.5;
+            let n = (total_sec * sr as f64).ceil() as usize;
+            let mut audio = vec![0.0_f64; n];
+            for b in 0..beats {
+                let s = ((downbeat_sec + b as f64 * 60.0 / bpm) * sr as f64).round() as usize;
+                for k in 0..1200 {
+                    if s + k < n {
+                        audio[s + k] += 0.6
+                            * (-(k as f64) / 250.0).exp()
+                            * (2.0 * std::f64::consts::PI * 500.0 * k as f64 / sr as f64).sin();
+                    }
+                }
+            }
+            Arc::new(DecodedFlac {
+                info: mix_analysis::FlacInfo {
+                    sample_rate: sr,
+                    channels: 2,
+                    bits_per_sample: 24,
+                    total_samples: Some(n as u64),
+                },
+                left: audio.clone(),
+                right: audio,
+            })
+        };
+
+        let mut decoded = HashMap::new();
+        decoded.insert("t1".into(), pulse_track(132.0, 0.25, 96));
+        decoded.insert("t2".into(), pulse_track(136.0, 0.50, 96));
+
+        let mut mix = CompiledMix::default();
+        mix.sample_rate = sr;
+        mix.tempo_map = mix_types::TempoMap::from_segments(vec![
+            mix_types::TempoSegment {
+                start_beat: 0.0,
+                end_beat: Some(16.0),
+                start_bpm: 140.0,
+                end_bpm: 140.0,
+                curve: mix_types::TempoCurveKind::Linear,
+            },
+            mix_types::TempoSegment {
+                start_beat: 16.0,
+                end_beat: Some(32.0),
+                start_bpm: 140.0,
+                end_bpm: 130.0,
+                curve: mix_types::TempoCurveKind::SCurve,
+            },
+            mix_types::TempoSegment {
+                start_beat: 32.0,
+                end_beat: None,
+                start_bpm: 130.0,
+                end_bpm: 130.0,
+                curve: mix_types::TempoCurveKind::Linear,
+            },
+        ])
+        .unwrap();
+
+        for (id, bpm, db) in [("t1", 132.0, 0.25), ("t2", 136.0, 0.50)] {
+            mix.tracks.insert(
+                id.into(),
+                mix_types::TrackAsset {
+                    id: id.into(),
+                    path: std::path::PathBuf::from(format!("{id}.flac")),
+                    duration_samples: decoded[id].left.len() as u64,
+                    sample_rate: sr,
+                    integrated_lufs: -14.0,
+                    beatgrid: mix_types::BeatGrid {
+                        bpm,
+                        first_downbeat_sec: db,
+                        time_signature: (4, 4),
+                        key: None,
+                        custom_beats_sec: None,
+                    },
+                },
+            );
+        }
+        mix.placements.push(TrackPlacement {
+            id: 1,
+            track_id: "t1".into(),
+            deck: "A".into(),
+            set_start_beat: 0.0,
+            track_cue_in_beat: 0.0,
+            duration_beats: 64.0,
+            target_bpm: Some(140.0),
+            pitch_mode: PitchMode::KeyLock,
+            sync_mode: SyncMode::Beatmatched,
+            gain_trim_db: 0.0,
+            origin: None,
+        });
+        mix.placements.push(TrackPlacement {
+            id: 2,
+            track_id: "t2".into(),
+            deck: "B".into(),
+            set_start_beat: 16.0,
+            track_cue_in_beat: 0.0,
+            duration_beats: 48.0,
+            target_bpm: Some(130.0),
+            pitch_mode: PitchMode::KeyLock,
+            sync_mode: SyncMode::Beatmatched,
+            gain_trim_db: 0.0,
+            origin: None,
+        });
+
+        let render_deck = |solo: &str| -> Vec<f64> {
+            let mut eng = MixPlaybackEngine::new(
+                mix.clone(),
+                decoded.clone(),
+                0.0,
+                None,
+                RenderOptions {
+                    solo_deck: Some(solo.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some((l, _, n)) = eng.next_block().unwrap() {
+                out.extend_from_slice(&l[..n]);
+            }
+            out
+        };
+
+        let out_a = render_deck("A");
+        let out_b = render_deck("B");
+        let limiter_lookahead = (sr as f64 * 0.005).round() as usize;
+        let find_onset_near = |buf: &[f64], expected: usize| -> usize {
+            let lo = expected.saturating_sub(sr as usize / 20);
+            let hi = (expected + sr as usize / 20).min(buf.len());
+            (lo..hi)
+                .find(|&i| buf[i].abs() > 0.05)
+                .unwrap_or_else(|| panic!("no beat onset near sample {expected}"))
+        };
+
+        for beat in [0, 16, 24, 32, 48, 60] {
+            let exp = mix.tempo_map.beat_to_sample(beat as f64, sr).round() as usize + limiter_lookahead;
+            let got_a = find_onset_near(&out_a, exp);
+            assert!(
+                (got_a as isize - exp as isize).abs() < 260,
+                "Deck A beat {beat} drifted: expected {exp}, got {got_a}"
+            );
+            if beat >= 16 {
+                let got_b = find_onset_near(&out_b, exp);
+                assert!(
+                    (got_b as isize - got_a as isize).abs() < 88,
+                    "Decks drifted apart at beat {beat}: A={got_a}, B={got_b}"
+                );
+            }
+        }
+
+        // Live hot-reload invalidates active placements when tempo_map or track BPM changes,
+        // keeping already-playing decks synced to the updated timeline.
+        let live = Arc::new(std::sync::RwLock::new((1_u64, mix.clone())));
+        let mut live_eng = MixPlaybackEngine::new(
+            mix.clone(),
+            decoded,
+            0.0,
+            None,
+            RenderOptions::default(),
+        )
+        .unwrap()
+        .with_live_mix(1, Arc::clone(&live));
+        let _ = live_eng.next_block().unwrap();
+        assert!(live_eng.active.contains_key(&1));
+
+        let mut updated = mix.clone();
+        updated.tempo_map = mix_types::TempoMap::constant(120.0);
+        *live.write().unwrap() = (2, updated);
+        let _ = live_eng.next_block().unwrap();
+        assert_eq!(live_eng.mix_rev, 2);
+        // After tempo_map swap, active entry 1 was re-created & re-seeked cleanly.
+        assert!(live_eng.active.contains_key(&1));
+    }
+
+    #[test]
+    fn dedicated_lpf_and_hpf_ramps_filter_rendered_mix_strongly() {
+        let sr = 48_000_u32;
+        let len = sr as usize * 6; // 12 beats at 120 BPM
+        let mut bass_audio = Vec::with_capacity(len);
+        let mut treble_audio = Vec::with_capacity(len);
+        for i in 0..len {
+            let t = i as f64 / sr as f64;
+            bass_audio.push(0.45 * (2.0 * std::f64::consts::PI * 70.0 * t).sin());
+            treble_audio.push(0.45 * (2.0 * std::f64::consts::PI * 5_000.0 * t).sin());
+        }
+        let mk_decoded = |buf: Vec<f64>| {
+            Arc::new(DecodedFlac {
+                info: mix_analysis::FlacInfo {
+                    sample_rate: sr,
+                    channels: 2,
+                    bits_per_sample: 24,
+                    total_samples: Some(len as u64),
+                },
+                left: buf.clone(),
+                right: buf,
+            })
+        };
+        let mut decoded = HashMap::new();
+        decoded.insert("bass".into(), mk_decoded(bass_audio));
+        decoded.insert("treble".into(), mk_decoded(treble_audio));
+
+        let mut mix = CompiledMix::default();
+        mix.sample_rate = sr;
+        mix.tempo_map = mix_types::TempoMap::constant(120.0);
+        for id in ["bass", "treble"] {
+            mix.tracks.insert(
+                id.into(),
+                mix_types::TrackAsset {
+                    id: id.into(),
+                    path: std::path::PathBuf::from(format!("{id}.flac")),
+                    duration_samples: len as u64,
+                    sample_rate: sr,
+                    integrated_lufs: -14.0,
+                    beatgrid: mix_types::BeatGrid {
+                        bpm: 120.0,
+                        first_downbeat_sec: 0.0,
+                        time_signature: (4, 4),
+                        key: None,
+                        custom_beats_sec: None,
+                    },
+                },
+            );
+        }
+        mix.placements.push(TrackPlacement {
+            id: 1,
+            track_id: "treble".into(),
+            deck: "A".into(),
+            set_start_beat: 0.0,
+            track_cue_in_beat: 0.0,
+            duration_beats: 12.0,
+            target_bpm: None,
+            pitch_mode: PitchMode::KeyLock,
+            sync_mode: SyncMode::Beatmatched,
+            gain_trim_db: 0.0,
+            origin: None,
+        });
+        mix.placements.push(TrackPlacement {
+            id: 2,
+            track_id: "bass".into(),
+            deck: "B".into(),
+            set_start_beat: 0.0,
+            track_cue_in_beat: 0.0,
+            duration_beats: 12.0,
+            target_bpm: None,
+            pitch_mode: PitchMode::KeyLock,
+            sync_mode: SyncMode::Beatmatched,
+            gain_trim_db: 0.0,
+            origin: None,
+        });
+
+        let tm = mix.tempo_map.clone();
+        let mut lpf_track = mix_types::AutomationTrack::new(
+            ParamTarget::DeckInsertFx {
+                deck: "A".into(),
+                fx_id: "lpf".into(),
+                param: "mix".into(),
+            },
+            0.0,
+        );
+        lpf_track.keyframes = vec![
+            mix_types::Keyframe::connected(mix_types::TimelineTime::from_beat(0.0, &tm, sr), 0.0, mix_types::CurveType::Linear, None),
+            mix_types::Keyframe::connected(mix_types::TimelineTime::from_beat(4.0, &tm, sr), 0.85, mix_types::CurveType::Linear, None),
+            mix_types::Keyframe::connected(mix_types::TimelineTime::from_beat(6.0, &tm, sr), 0.85, mix_types::CurveType::Linear, None),
+        ];
+        let mut hpf_track = mix_types::AutomationTrack::new(
+            ParamTarget::DeckInsertFx {
+                deck: "B".into(),
+                fx_id: "hpf".into(),
+                param: "mix".into(),
+            },
+            0.0,
+        );
+        hpf_track.keyframes = vec![
+            mix_types::Keyframe::connected(mix_types::TimelineTime::from_beat(0.0, &tm, sr), 0.0, mix_types::CurveType::Linear, None),
+            mix_types::Keyframe::connected(mix_types::TimelineTime::from_beat(4.0, &tm, sr), 0.85, mix_types::CurveType::Linear, None),
+            mix_types::Keyframe::connected(mix_types::TimelineTime::from_beat(6.0, &tm, sr), 0.85, mix_types::CurveType::Linear, None),
+        ];
+        mix.automations.push(lpf_track);
+        mix.automations.push(hpf_track);
+
+        let render_solo = |deck: &str| {
+            let mut eng = MixPlaybackEngine::new(
+                mix.clone(),
+                decoded.clone(),
+                0.0,
+                None,
+                RenderOptions {
+                    solo_deck: Some(deck.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some((l, _, n)) = eng.next_block().unwrap() {
+                out.extend_from_slice(&l[..n]);
+            }
+            out
+        };
+
+        let out_a = render_solo("A");
+        let out_b = render_solo("B");
+        let rms = |s: &[f64]| (s.iter().map(|x| x * x).sum::<f64>() / s.len() as f64).sqrt();
+
+        // Near beat 0 (open) vs beat 5 (85% LPF): 5 kHz treble drops by > 30 dB
+        let dry_treble = rms(&out_a[1000..8000]);
+        let wet_treble = rms(&out_a[sr as usize * 2..sr as usize * 2 + 12000]);
+        assert!(wet_treble < dry_treble * 0.02, "expected 24 dB/oct LPF kill on 5 kHz: dry={dry_treble}, wet={wet_treble}");
+
+        // Near beat 0 (open) vs beat 5 (85% HPF): 70 Hz bass drops by > 30 dB
+        let dry_bass = rms(&out_b[1000..8000]);
+        let wet_bass = rms(&out_b[sr as usize * 2..sr as usize * 2 + 12000]);
+        assert!(wet_bass < dry_bass * 0.02, "expected 24 dB/oct HPF kill on 70 Hz: dry={dry_bass}, wet={wet_bass}");
     }
 }

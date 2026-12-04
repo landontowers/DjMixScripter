@@ -1,6 +1,7 @@
 import { backendIpc } from '../ipc/client';
 import type {
   AstPatchPayload,
+  LibrarySnapshot,
   PeakBucket,
   ProjectSnapshot,
   RenderOptions,
@@ -9,14 +10,22 @@ import type {
 export type ManipulationKind =
   | 'all'
   | 'fader'
+  | 'pitch.shift'
   | 'eq.low'
   | 'eq.mid'
   | 'eq.high'
   | 'filter.cutoff'
   | 'filter.resonance'
   | 'filter.mix'
+  | 'lpf.mix'
+  | 'hpf.mix'
   | 'color_filter'
   | 'pan'
+  | 'phaser.mix'
+  | 'chorus.mix'
+  | 'duck.mix'
+  | 'autopan.mix'
+  | 'tremolo.mix'
   | 'gate.mix'
   | 'crush.mix'
   | 'drive.mix'
@@ -24,7 +33,9 @@ export type ManipulationKind =
   | 'roll.active'
   | 'send.echo'
   | 'echo.time'
-  | 'send.reverb';
+  | 'send.reverb'
+  | 'send.shimmer'
+  | 'riser.mix';
 
 class ProjectStore {
   snapshot = $state<ProjectSnapshot | null>(null);
@@ -50,9 +61,18 @@ class ProjectStore {
   outBeat = $state<number | null>(null);
   undoStack = $state<string[]>([]);
   redoStack = $state<string[]>([]);
+  library = $state<LibrarySnapshot>({
+    tracks: [],
+    total: 0,
+    pending: 0,
+    analyzing: null,
+    ready: 0,
+    failed: 0,
+  });
 
   private cursorTimer: number | null = null;
   private peakSourceKeys: Record<string, string> = {};
+  private unlistenLibrary: (() => void) | null = null;
 
   get selectedPlacementId(): number | null {
     return this.selectedPlacementIds.length > 0
@@ -92,6 +112,8 @@ class ProjectStore {
 
   clearPlacementSelection() {
     this.selectedPlacementIds = [];
+    this.loopSelectMode = false;
+    this.loopRegion = null;
   }
 
   get renderOptions(): RenderOptions {
@@ -115,6 +137,7 @@ class ProjectStore {
       this.undoStack = [];
       this.redoStack = [];
       this.selectedPlacementId = null;
+      this.loopSelectMode = false;
       this.loopRegion = null;
       this.inBeat = null;
       this.outBeat = null;
@@ -134,6 +157,7 @@ class ProjectStore {
       this.undoStack = [];
       this.redoStack = [];
       this.selectedPlacementId = null;
+      this.loopSelectMode = false;
       this.loopRegion = null;
       this.inBeat = null;
       this.outBeat = null;
@@ -152,10 +176,56 @@ class ProjectStore {
       this.undoStack = [];
       this.redoStack = [];
       this.selectedPlacementId = null;
+      this.loopSelectMode = false;
+      this.loopRegion = null;
       await this.applySnapshot(snap);
       this.statusMessage = `Loaded ${snap.script_path ?? 'last mix'}`;
     } catch {
       // Ignore startup auto-load failures cleanly
+    }
+  }
+
+  async initLibrary() {
+    try {
+      if (!this.unlistenLibrary) {
+        this.unlistenLibrary = await backendIpc.onLibraryUpdated((snap) => {
+          this.library = snap;
+        });
+      }
+      this.library = await backendIpc.getLibrary();
+    } catch {
+      // Running outside Tauri WebView
+    }
+  }
+
+  disposeLibraryListener() {
+    this.unlistenLibrary?.();
+    this.unlistenLibrary = null;
+  }
+
+  async importLibraryPaths(paths: string[]) {
+    if (paths.length === 0) return;
+    this.error = null;
+    try {
+      const prevTotal = this.library.total;
+      const snap = await backendIpc.importLibraryPaths(paths);
+      this.library = snap;
+      const added = Math.max(0, snap.total - prevTotal);
+      this.statusMessage =
+        snap.pending > 0
+          ? `Imported ${added || paths.length} track(s); analyzing ${snap.pending} in background`
+          : `Library ready (${snap.total} track(s))`;
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async removeLibraryTrack(path: string) {
+    this.error = null;
+    try {
+      this.library = await backendIpc.removeLibraryTrack(path);
+    } catch (e) {
+      this.error = String(e);
     }
   }
 
@@ -369,12 +439,22 @@ class ProjectStore {
   }
 
   async splitSelectedAtCursor() {
-    if (!this.snapshot || this.selectedPlacementId === null) return;
+    if (!this.snapshot || this.selectedPlacementIds.length !== 1) return;
+    const placement = this.snapshot.compiled.placements.find(
+      (p) => p.id === this.selectedPlacementIds[0],
+    );
+    if (
+      !placement ||
+      this.cursorBeat < placement.set_start_beat + 0.0625 ||
+      this.cursorBeat > placement.set_start_beat + placement.duration_beats - 0.0625
+    ) {
+      return;
+    }
     this.error = null;
     const prev = this.snapshot.script_text;
     try {
       const snap = await backendIpc.splitSongPlacement(
-        this.selectedPlacementId,
+        placement.id,
         this.cursorBeat,
       );
       if (prev !== snap.script_text) this.pushUndo(prev);
@@ -413,7 +493,24 @@ class ProjectStore {
       const snap = await backendIpc.setTrackBpm(trackId, bpm);
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
-      this.statusMessage = `Set ${trackId} source BPM to ${bpm.toFixed(1)}`;
+      this.statusMessage = `Set ${trackId} file BPM to ${bpm.toFixed(1)}`;
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async resetTrackBpm(trackId: string) {
+    if (!this.snapshot) return;
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.resetTrackBpm(trackId);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      await this.applySnapshot(snap);
+      const bpm = snap.compiled.tracks[trackId]?.beatgrid.bpm;
+      this.statusMessage = bpm
+        ? `Restored ${trackId} detected file BPM (${bpm.toFixed(1)} BPM)`
+        : `Restored ${trackId} detected file BPM`;
     } catch (e) {
       this.error = String(e);
     }
@@ -501,15 +598,21 @@ class ProjectStore {
   }
 
   /** Adds an effect keyframe; it joins the song under it on that deck. */
-  async addEffectKeyframe(deck: string, beat: number, path: string, value: string) {
+  async addEffectKeyframe(
+    deck: string,
+    beat: number,
+    path: string,
+    value: string,
+    connected = true,
+  ) {
     if (!this.snapshot) return;
     this.error = null;
     const prev = this.snapshot.script_text;
     try {
-      const snap = await backendIpc.addEffectKeyframe(deck, beat, path, value);
+      const snap = await backendIpc.addEffectKeyframe(deck, beat, path, value, connected);
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
-      this.statusMessage = `Added ${path} keyframe @ ${beat.toFixed(2)}b`;
+      this.statusMessage = `Added ${connected ? '' : 'unconnected '}${path} ${connected ? 'keyframe' : 'point'} @ ${beat.toFixed(2)}b`;
     } catch (e) {
       this.error = String(e);
     }

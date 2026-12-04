@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AstPatchPayload,
   BeatPosition,
+  LibrarySnapshot,
   PeakBucket,
   PlaybackCursor,
   ProjectSnapshot,
@@ -107,6 +108,10 @@ export const backendIpc = {
     return invoke('set_track_bpm', { trackId, bpm });
   },
 
+  resetTrackBpm(trackId: string): Promise<ProjectSnapshot> {
+    return invoke('reset_track_bpm', { trackId });
+  },
+
   setMasterBpm(bpm: number): Promise<ProjectSnapshot> {
     return invoke('set_master_bpm', { bpm });
   },
@@ -124,8 +129,14 @@ export const backendIpc = {
   },
 
   /** Adds an effect keyframe into the song on `deck` at `beat` (or deck-wide if none). */
-  addEffectKeyframe(deck: string, beat: number, path: string, value: string): Promise<ProjectSnapshot> {
-    return invoke('add_effect_keyframe', { deck, beat, path, value });
+  addEffectKeyframe(
+    deck: string,
+    beat: number,
+    path: string,
+    value: string,
+    connected = true,
+  ): Promise<ProjectSnapshot> {
+    return invoke('add_effect_keyframe', { deck, beat, path, value, connected });
   },
 
   applyAstPatch(patch: AstPatchPayload): Promise<ProjectSnapshot> {
@@ -171,6 +182,18 @@ export const backendIpc = {
     return invoke('clear_analysis_cache');
   },
 
+  getLibrary(): Promise<LibrarySnapshot> {
+    return invoke('get_library');
+  },
+
+  importLibraryPaths(paths: string[]): Promise<LibrarySnapshot> {
+    return invoke('import_library_paths', { paths });
+  },
+
+  removeLibraryTrack(path: string): Promise<LibrarySnapshot> {
+    return invoke('remove_library_track', { path });
+  },
+
   beatToSeconds(beat: number): Promise<BeatPosition> {
     return invoke('beat_to_seconds', { beat });
   },
@@ -193,5 +216,9 @@ export const backendIpc = {
 
   onProjectUpdated(cb: (snap: ProjectSnapshot) => void): Promise<UnlistenFn> {
     return listen<ProjectSnapshot>('project-updated', (e) => cb(e.payload));
+  },
+
+  onLibraryUpdated(cb: (snap: LibrarySnapshot) => void): Promise<UnlistenFn> {
+    return listen<LibrarySnapshot>('library-updated', (e) => cb(e.payload));
   },
 };

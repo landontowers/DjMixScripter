@@ -157,6 +157,100 @@ impl BipolarColorFilter {
     }
 }
 
+/// Dedicated 24 dB/oct (4-pole cascaded ZDF-SVF) Low-Pass or High-Pass DJ sweep filter.
+/// - Low-Pass: `0%` = bypass, `0% -> 100%` sweeps `16 kHz -> 30 Hz`.
+/// - High-Pass: `0%` = bypass, `0% -> 100%` sweeps `20 Hz -> 14 kHz`.
+pub struct SweepFilter {
+    stage1: DjFilter,
+    stage2: DjFilter,
+    mode: FilterMode,
+    wet: OnePoleSmoother,
+    active: bool,
+    dry_l: Vec<f64>,
+    dry_r: Vec<f64>,
+}
+
+impl SweepFilter {
+    pub fn low_pass(sample_rate: u32) -> Self {
+        Self::with_mode(sample_rate, FilterMode::LowPass)
+    }
+
+    pub fn high_pass(sample_rate: u32) -> Self {
+        Self::with_mode(sample_rate, FilterMode::HighPass)
+    }
+
+    fn with_mode(sample_rate: u32, mode: FilterMode) -> Self {
+        let mut stage1 = DjFilter::new(sample_rate);
+        let mut stage2 = DjFilter::new(sample_rate);
+        let open_hz = match mode {
+            FilterMode::HighPass => 20.0,
+            _ => 16_000.0,
+        };
+        stage1.cutoff_hz.snap(open_hz);
+        stage2.cutoff_hz.snap(open_hz);
+        Self {
+            stage1,
+            stage2,
+            mode,
+            wet: OnePoleSmoother::new(0.0, 8.0, sample_rate),
+            active: false,
+            dry_l: Vec::new(),
+            dry_r: Vec::new(),
+        }
+    }
+
+    pub fn set_params(&mut self, amount: f64, resonance_q: f64) {
+        let amt = amount.clamp(0.0, 1.0);
+        let q = resonance_q.clamp(0.5, 8.0);
+        if amt < 0.005 {
+            self.active = false;
+            self.wet.set_target(0.0);
+            let open_hz = match self.mode {
+                FilterMode::HighPass => 20.0,
+                _ => 16_000.0,
+            };
+            self.stage1.set_params(self.mode, open_hz, q, 1.0);
+            self.stage2.set_params(self.mode, open_hz, 0.707, 1.0);
+            return;
+        }
+        self.active = true;
+        self.wet.set_target((amt / 0.03).min(1.0));
+        let hz = match self.mode {
+            FilterMode::HighPass => 20.0 * (14_000.0 / 20.0_f64).powf(amt),
+            _ => 16_000.0 * (30.0 / 16_000.0_f64).powf(amt),
+        };
+        self.stage1.set_params(self.mode, hz, q, 1.0);
+        self.stage2.set_params(self.mode, hz, 0.707, 1.0);
+    }
+
+    pub fn process(&mut self, block: &mut StereoBlock) {
+        if !self.active && self.wet.current() < 1e-4 {
+            return;
+        }
+        let n = block.left.len().min(block.right.len());
+        self.dry_l.clear();
+        self.dry_r.clear();
+        self.dry_l.extend_from_slice(&block.left[..n]);
+        self.dry_r.extend_from_slice(&block.right[..n]);
+
+        self.stage1.process(block);
+        self.stage2.process(block);
+
+        for i in 0..n {
+            let w = self.wet.next();
+            block.left[i] = self.dry_l[i] * (1.0 - w) + block.left[i] * w;
+            block.right[i] = self.dry_r[i] * (1.0 - w) + block.right[i] * w;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.stage1.reset();
+        self.stage2.reset();
+        self.wet.snap(0.0);
+        self.active = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +349,36 @@ mod tests {
         color.process(&mut blk);
         let hpf_low = blk.left[2048..].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
         assert!(hpf_low < 0.1, "positive color should high-pass 50 Hz, got {hpf_low}");
+
+        // SweepFilter dedicated LPF and HPF: bypass at 0%, attenuate stopbands when active
+        let mut lpf = SweepFilter::low_pass(sr);
+        let mut s_blk = StereoBlock::new(4096);
+        s_blk.left.fill(0.3);
+        s_blk.right.fill(0.3);
+        lpf.set_params(0.0, 1.0);
+        lpf.process(&mut s_blk);
+        assert!((s_blk.left[0] - 0.3).abs() < 1e-9);
+
+        lpf.reset();
+        lpf.set_params(0.75, 1.0);
+        for i in 0..4096 {
+            let s = (2.0 * std::f64::consts::PI * 2_000.0 * i as f64 / sr as f64).sin();
+            s_blk.left[i] = s;
+            s_blk.right[i] = s;
+        }
+        lpf.process(&mut s_blk);
+        let lp_atten = s_blk.left[2048..].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(lp_atten < 0.015, "24 dB/oct SweepFilter LPF should strongly attenuate 2 kHz at 75%, got {lp_atten}");
+
+        let mut hpf = SweepFilter::high_pass(sr);
+        hpf.set_params(0.75, 1.0);
+        for i in 0..4096 {
+            let s = (2.0 * std::f64::consts::PI * 100.0 * i as f64 / sr as f64).sin();
+            s_blk.left[i] = s;
+            s_blk.right[i] = s;
+        }
+        hpf.process(&mut s_blk);
+        let hp_atten = s_blk.left[2048..].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(hp_atten < 0.015, "24 dB/oct SweepFilter HPF should strongly attenuate 100 Hz at 75%, got {hp_atten}");
     }
 }

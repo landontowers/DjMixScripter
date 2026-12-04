@@ -123,15 +123,17 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, DslError> {
                 let mut closed = false;
                 while i < bytes.len() {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        val.push(bytes[i + 1] as char);
-                        i += 2;
+                        let ch = src[i + 1..].chars().next().unwrap();
+                        val.push(ch);
+                        i += 1 + ch.len_utf8();
                     } else if bytes[i] == b'"' {
                         i += 1;
                         closed = true;
                         break;
                     } else {
-                        val.push(bytes[i] as char);
-                        i += 1;
+                        let ch = src[i..].chars().next().unwrap();
+                        val.push(ch);
+                        i += ch.len_utf8();
                     }
                 }
                 if !closed {
@@ -186,10 +188,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, DslError> {
                     span: Span { start, end: i },
                 });
             }
-            other => {
+            _ => {
+                let ch = src[start..].chars().next().unwrap();
                 return Err(DslError::Lex {
                     pos: start,
-                    msg: format!("unexpected character '{}'", other as char),
+                    msg: format!("unexpected character '{ch}'"),
                 });
             }
         }
@@ -248,5 +251,13 @@ mod tests {
             assert!(toks.iter().any(|t| t.kind == expected), "missing {expected:?}");
         }
         assert!(tokenize("01:02:03:04s").is_err());
+    }
+
+    #[test]
+    fn preserves_utf8_characters_in_string_literals() {
+        let toks = tokenize(r#"track t1 "../Angèle - What You Want (Café).flac" {}"#).unwrap();
+        assert!(toks.iter().any(
+            |t| matches!(&t.kind, TokenKind::StringLit(s) if s == "../Angèle - What You Want (Café).flac")
+        ));
     }
 }

@@ -57,6 +57,8 @@ export interface Keyframe {
   value: number;
   curve: CurveType;
   origin: AstOrigin | null;
+  connect_prev?: boolean;
+  connect_next?: boolean;
 }
 
 export type ParamTarget =
@@ -93,11 +95,24 @@ export interface FxDefaults {
   drive_amount: number;
   flanger_rate_hz: number;
   flanger_feedback: number;
+  phaser_rate_hz: number;
+  phaser_feedback: number;
+  chorus_rate_hz: number;
+  chorus_depth_ms: number;
+  duck_rate_beats: number;
+  duck_release: number;
+  autopan_rate_beats: number;
+  tremolo_rate_beats: number;
   echo_beats: number;
   echo_feedback: number;
   echo_damping: number;
   reverb_size: number;
   reverb_damping: number;
+  shimmer_beats: number;
+  shimmer_feedback: number;
+  riser_res: number;
+  lpf_res: number;
+  hpf_res: number;
 }
 
 export interface CompiledMix {
@@ -151,11 +166,50 @@ export interface RenderOptions {
 }
 
 export interface AstPatchPayload {
-  kind: 'ReplaceSpan' | 'UpdateKeyframe' | 'DeleteKeyframe' | 'DeleteStatements' | 'UnrollTemplate';
+  kind:
+    | 'ReplaceSpan'
+    | 'UpdateKeyframe'
+    | 'DeleteKeyframe'
+    | 'InsertRampPoint'
+    | 'ConnectKeyframes'
+    | 'ExtendFromPoint'
+    | 'DeleteStatements'
+    | 'UnrollTemplate';
   byte_start?: number;
   byte_end?: number;
   origin?: AstOrigin;
+  left?: AstOrigin;
+  right?: AstOrigin;
+  anchor?: AstOrigin;
+  beat_is_after?: boolean;
+  stmt_id?: number;
+  after_node_id?: number;
   call_id?: number;
   ids?: number[];
   replacement?: string;
+}
+
+export type LibraryTrackStatus = 'Pending' | 'Analyzing' | 'Ready' | 'Failed';
+
+export interface LibraryEntry {
+  path: string;
+  title: string;
+  artist: string | null;
+  duration_sec: number | null;
+  bpm: number | null;
+  first_downbeat_sec: number | null;
+  key: string | null;
+  integrated_lufs: number | null;
+  status: LibraryTrackStatus;
+  error: string | null;
+  added_at_ms: number;
+}
+
+export interface LibrarySnapshot {
+  tracks: LibraryEntry[];
+  total: number;
+  pending: number;
+  analyzing: string | null;
+  ready: number;
+  failed: number;
 }

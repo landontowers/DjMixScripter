@@ -105,7 +105,7 @@ impl PreviewTransport {
 
         // Pre-fill 2 blocks (~23 ms) so audio starts instantaneously
         for _ in 0..2 {
-            if let Ok(Some((l, r, _))) = engine.next_block() {
+            if let Some((l, r, _)) = engine.next_block()? {
                 feeder.push(&ring, l, r)?;
             } else {
                 finished.store(true, Ordering::Relaxed);
@@ -142,7 +142,8 @@ impl PreviewTransport {
                                 break;
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            eprintln!("audio producer error: {e}");
                             finished_prod.store(true, Ordering::Relaxed);
                             break;
                         }
