@@ -8,7 +8,6 @@ import type {
 
 export type ManipulationKind =
   | 'all'
-  | 'tempo'
   | 'fader'
   | 'eq.low'
   | 'eq.mid'
@@ -43,7 +42,7 @@ class ProjectStore {
   soloDeck = $state<string | null>(null);
   mutedDecks = $state<string[]>([]);
   activeManipulation = $state<ManipulationKind>('all');
-  selectedPlacementId = $state<number | null>(null);
+  selectedPlacementIds = $state<number[]>([]);
   loopSelectMode = $state(false);
   loopRegion = $state<{ placementId: number; startBeat: number; endBeat: number } | null>(null);
   loopCount = $state(4);
@@ -53,6 +52,47 @@ class ProjectStore {
   redoStack = $state<string[]>([]);
 
   private cursorTimer: number | null = null;
+  private peakSourceKeys: Record<string, string> = {};
+
+  get selectedPlacementId(): number | null {
+    return this.selectedPlacementIds.length > 0
+      ? this.selectedPlacementIds[this.selectedPlacementIds.length - 1]
+      : null;
+  }
+
+  set selectedPlacementId(id: number | null) {
+    this.selectedPlacementIds = id === null ? [] : [id];
+  }
+
+  isPlacementSelected(id: number): boolean {
+    return this.selectedPlacementIds.includes(id);
+  }
+
+  selectPlacement(id: number, mode: 'replace' | 'add' | 'toggle' = 'replace') {
+    if (mode === 'replace') {
+      this.selectedPlacementIds = [id];
+    } else if (mode === 'add') {
+      if (!this.selectedPlacementIds.includes(id)) {
+        this.selectedPlacementIds = [...this.selectedPlacementIds, id];
+      }
+    } else {
+      this.selectedPlacementIds = this.selectedPlacementIds.includes(id)
+        ? this.selectedPlacementIds.filter((x) => x !== id)
+        : [...this.selectedPlacementIds, id];
+    }
+  }
+
+  selectAllPlacements() {
+    if (!this.snapshot) return;
+    this.selectedPlacementIds = this.snapshot.compiled.placements.map((p) => p.id);
+    if (this.selectedPlacementIds.length > 0) {
+      this.statusMessage = `Selected all ${this.selectedPlacementIds.length} songs`;
+    }
+  }
+
+  clearPlacementSelection() {
+    this.selectedPlacementIds = [];
+  }
 
   get renderOptions(): RenderOptions {
     return {
@@ -231,34 +271,60 @@ class ProjectStore {
   }
 
   async movePlacement(placementId: number, newDeck: string, newStartBeat: number) {
-    if (!this.snapshot) return;
+    await this.movePlacements([{ placementId, newDeck, newStartBeat }]);
+  }
+
+  async movePlacements(moves: { placementId: number; newDeck: string; newStartBeat: number }[]) {
+    if (!this.snapshot || moves.length === 0) return;
     this.error = null;
     const prev = this.snapshot.script_text;
     try {
-      const snap = await backendIpc.moveSongPlacement(placementId, newDeck, newStartBeat);
+      const snap =
+        moves.length === 1
+          ? await backendIpc.moveSongPlacement(
+              moves[0].placementId,
+              moves[0].newDeck,
+              moves[0].newStartBeat,
+            )
+          : await backendIpc.moveSongPlacements(moves);
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
-      this.statusMessage = `Moved song to Deck ${newDeck} @ ${newStartBeat.toFixed(2)}b`;
+      this.statusMessage =
+        moves.length === 1
+          ? `Moved song to Deck ${moves[0].newDeck} @ ${moves[0].newStartBeat.toFixed(2)}b`
+          : `Moved ${moves.length} songs in sync`;
     } catch (e) {
       this.error = String(e);
     }
   }
 
   async removePlacement(placementId: number) {
-    if (!this.snapshot) return;
+    await this.removePlacements([placementId]);
+  }
+
+  async removePlacements(placementIds: number[]) {
+    if (!this.snapshot || placementIds.length === 0) return;
     this.error = null;
     const prev = this.snapshot.script_text;
+    const removedSet = new Set(placementIds);
     try {
-      const snap = await backendIpc.removeSongPlacement(placementId);
+      const snap =
+        placementIds.length === 1
+          ? await backendIpc.removeSongPlacement(placementIds[0])
+          : await backendIpc.removeSongPlacements(placementIds);
       if (prev !== snap.script_text) this.pushUndo(prev);
-      if (this.selectedPlacementId === placementId) {
-        this.selectedPlacementId = null;
-      }
-      if (this.loopRegion?.placementId === placementId) {
+      this.selectedPlacementIds = this.selectedPlacementIds.filter((id) => !removedSet.has(id));
+      if (this.loopRegion && removedSet.has(this.loopRegion.placementId)) {
         this.loopRegion = null;
       }
+      if (snap.compiled.placements.length === 0) {
+        this.cursorBeat = 0;
+      }
       await this.applySnapshot(snap);
-      this.statusMessage = 'Removed song from timeline';
+      this.statusMessage =
+        placementIds.length === 1
+          ? 'Removed song from timeline'
+          : `Removed ${placementIds.length} songs from timeline`;
     } catch (e) {
       this.error = String(e);
     }
@@ -347,7 +413,41 @@ class ProjectStore {
       const snap = await backendIpc.setTrackBpm(trackId, bpm);
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
-      this.statusMessage = `Set ${trackId} tempo to ${bpm.toFixed(1)} BPM`;
+      this.statusMessage = `Set ${trackId} source BPM to ${bpm.toFixed(1)}`;
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async setMasterBpm(bpm: number) {
+    if (!this.snapshot || !Number.isFinite(bpm)) return;
+    const clamped = Math.min(240, Math.max(40, bpm));
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.setMasterBpm(clamped);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      await this.applySnapshot(snap);
+      this.statusMessage = `Master tempo set to ${clamped.toFixed(1)} BPM`;
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async setPlacementTargetBpm(placementId: number, targetBpm: number | null) {
+    if (!this.snapshot) return;
+    if (targetBpm !== null && !Number.isFinite(targetBpm)) return;
+    const clamped = targetBpm === null ? null : Math.min(240, Math.max(40, targetBpm));
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.setPlacementTargetBpm(placementId, clamped);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      await this.applySnapshot(snap);
+      this.statusMessage =
+        clamped === null
+          ? 'Song target BPM reset to Master default'
+          : `Song target BPM set to ${clamped.toFixed(1)} BPM`;
     } catch (e) {
       this.error = String(e);
     }
@@ -629,23 +729,47 @@ class ProjectStore {
 
   private async applySnapshot(snap: ProjectSnapshot) {
     this.snapshot = snap;
-    const nextPeaks: Record<string, PeakBucket[]> = {};
-    for (const [id, asset] of Object.entries(snap.compiled.tracks)) {
-      try {
-        const targetBuckets = Math.min(
-          32768,
-          Math.max(9600, Math.ceil(asset.duration_samples / 256)),
-        );
-        nextPeaks[id] = await backendIpc.getWaveformPeaks(
-          id,
-          0,
-          asset.duration_samples,
-          targetBuckets,
-        );
-      } catch {
-        nextPeaks[id] = [];
+    if (this.selectedPlacementIds.length > 0) {
+      const liveIds = new Set(snap.compiled.placements.map((p) => p.id));
+      const pruned = this.selectedPlacementIds.filter((id) => liveIds.has(id));
+      if (pruned.length !== this.selectedPlacementIds.length) {
+        this.selectedPlacementIds = pruned;
       }
     }
+    const nextPeaks: Record<string, PeakBucket[]> = {};
+    const nextKeys: Record<string, string> = {};
+    const fetches: Promise<void>[] = [];
+
+    for (const [id, asset] of Object.entries(snap.compiled.tracks)) {
+      const sourceKey = `${asset.path}:${asset.duration_samples}`;
+      const existing = this.peaksByTrack[id];
+      if (existing && existing.length > 0 && this.peakSourceKeys[id] === sourceKey) {
+        nextPeaks[id] = existing;
+        nextKeys[id] = sourceKey;
+        continue;
+      }
+
+      const targetBuckets = Math.min(
+        32768,
+        Math.max(9600, Math.ceil(asset.duration_samples / 256)),
+      );
+      fetches.push(
+        backendIpc
+          .getWaveformPeaks(id, 0, asset.duration_samples, targetBuckets)
+          .then((buckets) => {
+            nextPeaks[id] = buckets;
+            nextKeys[id] = sourceKey;
+          })
+          .catch(() => {
+            nextPeaks[id] = [];
+          }),
+      );
+    }
+
+    if (fetches.length > 0) {
+      await Promise.all(fetches);
+    }
+    this.peakSourceKeys = nextKeys;
     this.peaksByTrack = nextPeaks;
     try {
       const pos = await backendIpc.beatToSeconds(this.cursorBeat);

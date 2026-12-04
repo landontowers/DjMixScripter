@@ -8,6 +8,37 @@
   let exportScope = $state<'full' | 'range'>('full');
   let includeCue = $state(true);
 
+  const masterBpm = $derived(projectStore.snapshot?.compiled.initial_bpm ?? 128.0);
+  let bpmDraft = $state('128.0');
+  let editingBpm = $state(false);
+  let bpmInputEl = $state<HTMLInputElement | null>(null);
+
+  $effect(() => {
+    if (!editingBpm) {
+      bpmDraft = Number.isInteger(masterBpm) ? `${masterBpm}.0` : Number(masterBpm.toFixed(2)).toString();
+    }
+  });
+
+  function commitMasterBpm() {
+    editingBpm = false;
+    const parsed = Number(bpmDraft);
+    if (!Number.isFinite(parsed) || !projectStore.snapshot) {
+      bpmDraft = Number.isInteger(masterBpm) ? `${masterBpm}.0` : Number(masterBpm.toFixed(2)).toString();
+      return;
+    }
+    const clamped = Math.min(240, Math.max(40, parsed));
+    bpmDraft = Number.isInteger(clamped) ? `${clamped}.0` : Number(clamped.toFixed(2)).toString();
+    if (Math.abs(clamped - masterBpm) > 1e-4) {
+      void projectStore.setMasterBpm(clamped);
+    }
+  }
+
+  function stepMasterBpm(delta: number) {
+    if (!projectStore.snapshot) return;
+    editingBpm = false;
+    void projectStore.setMasterBpm(masterBpm + delta);
+  }
+
   let settingsBtnEl = $state<HTMLButtonElement | null>(null);
   let settingsPopEl = $state<HTMLDivElement | null>(null);
   let exportBtnEl = $state<HTMLButtonElement | null>(null);
@@ -243,9 +274,74 @@
       <span class="lcd-cell bar" title={`Beat ${projectStore.cursorBeat.toFixed(2)}`}>
         {formatBarBeat(projectStore.cursorBeat)}
       </span>
-      <span class="lcd-cell bpm">
-        {projectStore.currentBpm.toFixed(1)} BPM{tempoRampArrow()}
-      </span>
+      <div
+        class="lcd-cell bpm"
+        title={`Master default BPM: ${masterBpm.toFixed(2)} (Playhead: ${projectStore.currentBpm.toFixed(1)} BPM)`}
+      >
+        <button
+          type="button"
+          class="lcd-step"
+          disabled={!projectStore.snapshot}
+          title="Shift Master BPM down (Click: -1, Shift+Click: -0.5)"
+          aria-label="Decrease Master BPM"
+          onclick={(e) => stepMasterBpm(e.shiftKey ? -0.5 : -1)}
+        >
+          &minus;
+        </button>
+        <input
+          bind:this={bpmInputEl}
+          type="text"
+          inputmode="decimal"
+          class="lcd-bpm-input tabular"
+          disabled={!projectStore.snapshot}
+          aria-label="Master default BPM"
+          bind:value={bpmDraft}
+          onfocus={() => {
+            editingBpm = true;
+            bpmInputEl?.select();
+          }}
+          onblur={() => {
+            if (editingBpm) commitMasterBpm();
+          }}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commitMasterBpm();
+              bpmInputEl?.blur();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              editingBpm = false;
+              bpmDraft = Number.isInteger(masterBpm)
+                ? `${masterBpm}.0`
+                : Number(masterBpm.toFixed(2)).toString();
+              bpmInputEl?.blur();
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              stepMasterBpm(e.shiftKey ? 0.5 : 1);
+            } else if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              stepMasterBpm(e.shiftKey ? -0.5 : -1);
+            }
+          }}
+        />
+        <span class="lcd-bpm-unit">BPM</span>
+        <button
+          type="button"
+          class="lcd-step"
+          disabled={!projectStore.snapshot}
+          title="Shift Master BPM up (Click: +1, Shift+Click: +0.5)"
+          aria-label="Increase Master BPM"
+          onclick={(e) => stepMasterBpm(e.shiftKey ? 0.5 : 1)}
+        >
+          +
+        </button>
+        {#if projectStore.snapshot && Math.abs(projectStore.currentBpm - masterBpm) >= 0.05}
+          <span class="lcd-live tabular" title="Current playhead BPM">
+            &rarr;{projectStore.currentBpm.toFixed(1)}{tempoRampArrow()}
+          </span>
+        {/if}
+      </div>
     </div>
   </div>
 
@@ -513,9 +609,80 @@
   }
 
   .lcd-cell.bpm {
-    min-inline-size: 92px;
+    min-inline-size: 98px;
+    gap: 3px;
+    padding: 0 5px;
     color: var(--accent-bright);
     font-weight: 600;
+  }
+
+  .lcd-bpm-input {
+    width: 44px;
+    padding: 1px 2px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    color: var(--accent-bright);
+    font: inherit;
+    font-weight: 600;
+    text-align: right;
+  }
+
+  .lcd-bpm-input:focus {
+    outline: none;
+    background: var(--bg-surface);
+    border-color: var(--accent-bright);
+  }
+
+  .lcd-bpm-input:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .lcd-bpm-unit {
+    font-size: 11px;
+    color: var(--accent-bright);
+    opacity: 0.9;
+  }
+
+  .lcd-step {
+    width: 16px;
+    height: 18px;
+    padding: 0;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    color: var(--text-secondary);
+    font-size: 11px;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  @media (hover: hover) {
+    .lcd-bpm-input:hover:not(:disabled) {
+      border-color: var(--border-strong);
+    }
+
+    .lcd-step:hover:not(:disabled) {
+      background: var(--bg-control);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+  }
+
+  .lcd-step:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+
+  .lcd-live {
+    margin-left: 2px;
+    font-size: 10px;
+    color: var(--text-secondary);
+    font-weight: 500;
   }
 
   .settings-trigger {

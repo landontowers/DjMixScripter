@@ -44,6 +44,10 @@ impl VinylResampler {
         self.inner.input_frames_next()
     }
 
+    pub fn output_delay(&self) -> usize {
+        self.inner.output_delay()
+    }
+
     pub fn set_resample_ratio(&mut self, ratio: f64) -> Result<(), MixError> {
         self.inner
             .set_resample_ratio(ratio.clamp(0.25, 4.0), true)
@@ -214,6 +218,8 @@ mod tests {
         let mut out_r = vec![0.0; 512];
         r.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
             .expect("process");
+        let delay = r.output_delay();
+        assert!(delay > 0 && delay < 256, "unexpected output_delay {delay}");
         r.set_resample_ratio(0.95).expect("set ratio");
         r.reset();
     }

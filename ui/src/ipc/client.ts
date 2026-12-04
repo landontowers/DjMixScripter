@@ -50,8 +50,18 @@ export const backendIpc = {
     return invoke('move_song_placement', { placementId, newDeck, newStartBeat });
   },
 
+  moveSongPlacements(
+    moves: { placementId: number; newDeck: string; newStartBeat: number }[],
+  ): Promise<ProjectSnapshot> {
+    return invoke('move_song_placements', { moves });
+  },
+
   removeSongPlacement(placementId: number): Promise<ProjectSnapshot> {
     return invoke('remove_song_placement', { placementId });
+  },
+
+  removeSongPlacements(placementIds: number[]): Promise<ProjectSnapshot> {
+    return invoke('remove_song_placements', { placementIds });
   },
 
   trimSongPlacement(
@@ -95,6 +105,14 @@ export const backendIpc = {
 
   setTrackBpm(trackId: string, bpm: number): Promise<ProjectSnapshot> {
     return invoke('set_track_bpm', { trackId, bpm });
+  },
+
+  setMasterBpm(bpm: number): Promise<ProjectSnapshot> {
+    return invoke('set_master_bpm', { bpm });
+  },
+
+  setPlacementTargetBpm(placementId: number, targetBpm: number | null): Promise<ProjectSnapshot> {
+    return invoke('set_placement_target_bpm', { placementId, targetBpm });
   },
 
   setTempoMode(manualBpm: number | null): Promise<ProjectSnapshot> {

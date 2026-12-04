@@ -92,7 +92,13 @@
       }
       const t = e.target as HTMLElement | null;
       const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
-      if (!cancelled && !typing) projectStore.deselectEffect();
+      if (!cancelled && !typing) {
+        if (projectStore.activeManipulation !== 'all') {
+          projectStore.deselectEffect();
+        } else if (projectStore.selectedPlacementIds.length > 0) {
+          projectStore.clearPlacementSelection();
+        }
+      }
       return;
     }
 
@@ -107,6 +113,11 @@
     const mod = e.ctrlKey || e.metaKey;
     const keyLower = e.key.toLowerCase();
 
+    if (mod && keyLower === 'a' && !inTextInput) {
+      e.preventDefault();
+      projectStore.selectAllPlacements();
+      return;
+    }
     if (mod && keyLower === 'z' && !inTextInput) {
       e.preventDefault();
       if (e.shiftKey) {
@@ -202,9 +213,9 @@
         const origin = uiStore.selectedKeyframe.origin;
         uiStore.selectedKeyframe = null;
         void projectStore.patchAst({ kind: 'DeleteKeyframe', origin });
-      } else if (projectStore.selectedPlacementId !== null) {
+      } else if (projectStore.selectedPlacementIds.length > 0) {
         e.preventDefault();
-        void projectStore.removePlacement(projectStore.selectedPlacementId);
+        void projectStore.removePlacements([...projectStore.selectedPlacementIds]);
       }
     }
   }

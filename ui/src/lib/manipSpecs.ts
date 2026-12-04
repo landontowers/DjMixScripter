@@ -98,22 +98,6 @@ export const EFFECT_CONTROLS: Partial<Record<ManipSpec['kind'], FxControl[]>> = 
 
 export const MANIP_SPECS: ManipSpec[] = [
   {
-    kind: 'tempo',
-    category: 'Core',
-    label: 'Tempo (BPM)',
-    shortLabel: 'Tempo',
-    color: '#f8fafc',
-    pointColor: '#ffffff',
-    defaultPhysical: 128,
-    defaultLabel: 'Track BPM',
-    rangeLabel: '60–200 BPM',
-    matches: (t) => t === 'MasterTempoBpm',
-    toNorm: (bpm) => Math.min(1, Math.max(0, (bpm - 60) / 140)),
-    fromNorm: (n) => 60 + Math.min(1, Math.max(0, n)) * 140,
-    formatDsl: (bpm) => bpm.toFixed(1),
-    formatDisplay: (bpm) => `${bpm.toFixed(1)} BPM`,
-  },
-  {
     kind: 'fader',
     category: 'Core',
     label: 'Fader',

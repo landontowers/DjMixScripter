@@ -21,10 +21,21 @@ use crate::parser::parse_script;
 /// Keyframes this close to a song's edges still count as inside it.
 const EDGE_EPS_BEATS: f64 = 0.01;
 
-/// Formats a beat position for the script: `150b`, `150.5b`.
+/// Formats a beat position for the script: `150b`, `150.5b` (clamped at `>= 0`).
 pub fn fmt_beats(beat: f64) -> String {
-    let s = format!("{:.4}", beat.max(0.0));
-    let s = s.trim_end_matches('0').trim_end_matches('.');
+    fmt_signed_beats(beat.max(0.0))
+}
+
+/// Formats a signed beat position (e.g. `-1.5b` for pre-downbeat `cue_in` or intro effects).
+pub fn fmt_signed_beats(beat: f64) -> String {
+    let clean = if beat.abs() < 0.00005 { 0.0 } else { beat };
+    let s = format!("{clean:.4}");
+    let s = if s.contains('.') {
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" { "0" } else { trimmed }
+    } else {
+        s.as_str()
+    };
     format!("{s}b")
 }
 
@@ -39,8 +50,8 @@ pub fn delete_statements(src: &str, ids: &[NodeId]) -> Result<String, DslError> 
 }
 
 /// Adds one effect keyframe at mix beat `beat` on `deck` for `path` (`eq.low`, `send.echo`,
-/// or `tempo`). It goes into the song on that deck that covers the beat, or else the nearest
-/// one, timed on that song's grid; with no song on the deck it is a deck-wide statement.
+/// or `tempo`). Mix-wide `tempo` goes at the timeline level; song effects require a song
+/// on `deck` covering `beat` and are written into that song's block on its own beat grid.
 pub fn add_effect_keyframe(
     src: &str,
     mix: &CompiledMix,
@@ -54,20 +65,72 @@ pub fn add_effect_keyframe(
     let edit = if path == "tempo" {
         timeline_insert_edit(src, &ast, &[format!("set tempo = {value} at {}", fmt_beats(beat))])
     } else if let Some((placement, play)) = owner_song(mix, &index, deck, beat) {
-        let song_beat = beat - zero_beat(placement);
+        let clamped_beat =
+            beat.clamp(placement.set_start_beat, placement.set_start_beat + placement.duration_beats);
+        let song_beat = clamped_beat - zero_beat(placement);
         song_insert_edit(
             src,
             play,
-            &[format!("set {path} = {value} at {}", fmt_beats(song_beat))],
+            &[format!("set {path} = {value} at {}", fmt_signed_beats(song_beat))],
         )
     } else {
-        timeline_insert_edit(
-            src,
-            &ast,
-            &[format!("set deck[{deck}].{path} = {value} at {}", fmt_beats(beat))],
-        )
+        return Err(DslError::Patch(format!(
+            "cannot place effect `{path}` on deck {deck} at beat {}: no song on deck there",
+            fmt_beats(beat)
+        )));
     };
     apply_edits(src, vec![edit])
+}
+
+/// Target position for one song in a synchronized multi-song move.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SongMove {
+    pub placement_id: u64,
+    pub new_deck: String,
+    pub new_start: f64,
+}
+
+/// Moves one or more songs atomically to new decks/mix beats while keeping each song's own
+/// effects and adopting any wholly-contained deck effects cleanly into each song's block.
+pub fn move_songs(src: &str, mix: &CompiledMix, moves: &[SongMove]) -> Result<String, DslError> {
+    if moves.is_empty() {
+        return Ok(src.to_string());
+    }
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+
+    let mut seen_placements = HashSet::new();
+    let mut seen_adopted = HashSet::new();
+    let mut all_adopted = Vec::new();
+    let mut edits = Vec::new();
+
+    for m in moves {
+        if !seen_placements.insert(m.placement_id) {
+            return Err(DslError::Patch(format!(
+                "duplicate placement id {} in batch move",
+                m.placement_id
+            )));
+        }
+        let placement = find_placement(mix, m.placement_id)?;
+        let (play_stmt, play) = index.play_for(placement)?;
+
+        let (adopted, texts) = adoptable_deck_effects(src, &index, mix, placement);
+        let mut kept_texts = Vec::new();
+        for (node_id, text) in adopted.into_iter().zip(texts) {
+            if seen_adopted.insert(node_id) {
+                all_adopted.push(node_id);
+                kept_texts.push(text);
+            }
+        }
+        if !kept_texts.is_empty() {
+            edits.push(song_insert_edit(src, play_stmt, &kept_texts));
+        }
+        edits.push(Edit::replace(play.deck_span, &m.new_deck));
+        edits.push(Edit::replace(play.at.span, &fmt_beats(m.new_start.max(0.0))));
+    }
+
+    edits.extend(deletion_edits(src, &index, &all_adopted)?);
+    apply_edits(src, edits)
 }
 
 /// Moves a song to `new_deck` at mix beat `new_start`. Its own effects come along because
@@ -80,19 +143,15 @@ pub fn move_song(
     new_deck: &str,
     new_start: f64,
 ) -> Result<String, DslError> {
-    let ast = parse_script(src)?;
-    let index = StmtIndex::new(&ast);
-    let placement = find_placement(mix, placement_id)?;
-    let (play_stmt, play) = index.play_for(placement)?;
-
-    let (adopted, texts) = adoptable_deck_effects(src, &index, mix, placement);
-    let mut edits = deletion_edits(src, &index, &adopted)?;
-    if !texts.is_empty() {
-        edits.push(song_insert_edit(src, play_stmt, &texts));
-    }
-    edits.push(Edit::replace(play.deck_span, new_deck));
-    edits.push(Edit::replace(play.at.span, &fmt_beats(new_start)));
-    apply_edits(src, edits)
+    move_songs(
+        src,
+        mix,
+        &[SongMove {
+            placement_id,
+            new_deck: new_deck.to_string(),
+            new_start,
+        }],
+    )
 }
 
 /// Sets a song's start and cue point and length. Effects stay on the song's grid, so a trim
@@ -111,7 +170,7 @@ pub fn set_song_bounds(
     edits.extend(prop_edits(
         src,
         play_stmt,
-        &[("cue_in", fmt_beats(cue_in)), ("duration", fmt_beats(duration.max(0.0625)))],
+        &[("cue_in", fmt_signed_beats(cue_in)), ("duration", fmt_beats(duration.max(0.0625)))],
     ));
     apply_edits(src, edits)
 }
@@ -122,6 +181,36 @@ pub fn set_song_props(src: &str, play_id: NodeId, props: &[(&str, String)]) -> R
     let index = StmtIndex::new(&ast);
     let (play_stmt, _) = index.play(play_id)?;
     apply_edits(src, prop_edits(src, play_stmt, props))
+}
+
+/// Sets or clears a per-song `target_bpm` override (`None` removes the override so the song
+/// inherits Master `initial_bpm`).
+pub fn set_song_target_bpm(
+    src: &str,
+    play_id: NodeId,
+    target_bpm: Option<f64>,
+) -> Result<String, DslError> {
+    if let Some(bpm) = target_bpm {
+        let clamped = bpm.clamp(40.0, 240.0);
+        return set_song_props(src, play_id, &[("target_bpm", format!("{clamped:.2}"))]);
+    }
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    let (_, play) = index.play(play_id)?;
+    let edits = play
+        .props
+        .iter()
+        .filter(|a| a.key == "target_bpm")
+        .map(|a| {
+            let (start, end) = removal_range(src, a.span);
+            Edit {
+                start,
+                end,
+                text: String::new(),
+            }
+        })
+        .collect();
+    apply_edits(src, edits)
 }
 
 /// One piece of a song being cut up (split or loop). The first part is the original `play`
@@ -151,7 +240,7 @@ pub fn split_song(src: &str, play_id: NodeId, parts: &[SongPart]) -> Result<Stri
         src,
         play_stmt,
         &[
-            ("cue_in", fmt_beats(first.cue_in)),
+            ("cue_in", fmt_signed_beats(first.cue_in)),
             ("duration", fmt_beats(first.duration.max(0.0625))),
         ],
     ));
@@ -179,7 +268,7 @@ pub fn split_song(src: &str, play_id: NodeId, parts: &[SongPart]) -> Result<Stri
             play.track_id,
             play.deck,
             fmt_beats(part.start),
-            fmt_beats(part.cue_in),
+            fmt_signed_beats(part.cue_in),
             fmt_beats(part.duration.max(0.0625)),
         ));
         for prop in &kept_props {
@@ -537,37 +626,24 @@ fn zero_beat(p: &TrackPlacement) -> f64 {
     p.set_start_beat - p.track_cue_in_beat
 }
 
-/// The song that owns a new effect keyframe at `beat` on `deck`: the one playing then, or
-/// else the nearest one (a tail after a song ends, a lead-in before one starts).
+/// The song on `deck` playing at mix `beat`, if any (within `EDGE_EPS_BEATS` of its edges).
 fn owner_song<'a, 'b>(
     mix: &'b CompiledMix,
     index: &StmtIndex<'a>,
     deck: &str,
     beat: f64,
 ) -> Option<(&'b TrackPlacement, &'a Spanned<TimelineStmt>)> {
-    let songs: Vec<&TrackPlacement> = mix
+    let end = |p: &TrackPlacement| p.set_start_beat + p.duration_beats;
+    let chosen = mix
         .placements
         .iter()
-        .filter(|p| p.deck == deck && index.play_for(p).is_ok())
-        .collect();
-    let end = |p: &TrackPlacement| p.set_start_beat + p.duration_beats;
-    let covering = songs
-        .iter()
-        .filter(|p| p.set_start_beat - EDGE_EPS_BEATS <= beat && beat <= end(p) + EDGE_EPS_BEATS)
-        .max_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat));
-    let chosen = covering.copied().or_else(|| {
-        songs
-            .iter()
-            // A song cannot hold an effect before its own beat 0.
-            .filter(|p| beat >= zero_beat(p))
-            .min_by(|a, b| {
-                let gap = |p: &TrackPlacement| {
-                    if beat > end(p) { beat - end(p) } else { p.set_start_beat - beat }
-                };
-                gap(a).total_cmp(&gap(b)).then(b.set_start_beat.total_cmp(&a.set_start_beat))
-            })
-            .copied()
-    })?;
+        .filter(|p| {
+            p.deck == deck
+                && index.play_for(p).is_ok()
+                && p.set_start_beat - EDGE_EPS_BEATS <= beat
+                && beat <= end(p) + EDGE_EPS_BEATS
+        })
+        .max_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat))?;
     let (stmt, _) = index.play_for(chosen).ok()?;
     Some((chosen, stmt))
 }
@@ -613,7 +689,7 @@ fn adoptable_deck_effects(
             entry.1.push((o.node_id, kf.time.beat));
         }
     }
-    let song_time = |beat: f64| fmt_beats(beat - zero);
+    let song_time = |beat: f64| fmt_signed_beats(beat - zero);
     let text_of = |e: &Spanned<Expr>| &src[e.span.start..e.span.end];
     let mut adopted: Vec<(usize, NodeId, String)> = Vec::new();
     for (id, (ok, kfs)) in per_stmt {
@@ -830,20 +906,27 @@ timeline {
     }
 
     #[test]
-    fn new_keyframes_go_to_the_song_under_them() {
+    fn new_keyframes_require_a_song_under_them() {
         let src = with_template(SCRIPT);
         let mix = compile(&src);
         // Inside song one (deck A, 0..64): written on its grid (mix 10 = song beat 42).
         let a = add_effect_keyframe(&src, &mix, "A", 10.0, "eq.high", "20%").unwrap();
         assert!(a.contains("    ramp eq.low from 100% at 80b to 0% at 88b curve s_curve\n    set eq.high = 20% at 42b\n  }"), "{a}");
-        // After song one ends: still song one's (its tail).
-        let tail = add_effect_keyframe(&src, &mix, "A", 70.0, "send.echo", "0%").unwrap();
-        assert!(tail.contains("set send.echo = 0% at 102b"), "{tail}");
-        // No song on deck C: a deck-wide statement at the end of the timeline.
-        let c = add_effect_keyframe(&src, &mix, "C", 10.0, "fader", "50%").unwrap();
-        assert!(c.contains("  apply nothing()\n  set deck[C].fader = 50% at 10b\n}"), "{c}");
+        // After song one ends (empty deck space on A): rejected.
+        let tail = add_effect_keyframe(&src, &mix, "A", 70.0, "send.echo", "0%");
+        assert!(matches!(tail, Err(DslError::Patch(_))), "expected rejection after song ends, got {tail:?}");
+        // Empty deck C: rejected.
+        let c = add_effect_keyframe(&src, &mix, "C", 10.0, "fader", "50%");
+        assert!(matches!(c, Err(DslError::Patch(_))), "expected rejection on empty deck, got {c:?}");
+        // Gap before a delayed song starts: rejected.
+        let delayed = "track one \"one.flac\" {}\ntimeline {\n  play one on deck A at 16b {\n    duration = 32b\n  }\n}\n";
+        let before = add_effect_keyframe(delayed, &compile(delayed), "A", 8.0, "eq.low", "50%");
+        assert!(matches!(before, Err(DslError::Patch(_))), "expected rejection before song starts, got {before:?}");
+        // Exact song boundary (within EDGE_EPS_BEATS) still attaches cleanly and clamps to song bounds.
+        let at_edge = add_effect_keyframe(delayed, &compile(delayed), "A", 15.995, "eq.low", "50%").unwrap();
+        assert!(at_edge.contains("set eq.low = 50% at 0b"), "{at_edge}");
         // Tempo is always mix-wide.
-        let t = add_effect_keyframe(&src, &mix, "A", 10.0, "tempo", "122").unwrap();
+        let t = add_effect_keyframe(&src, &mix, "C", 10.0, "tempo", "122").unwrap();
         assert!(t.contains("  set tempo = 122 at 10b\n}"), "{t}");
         // A song without a block gets one.
         let bare = "track one \"one.flac\" {}\ntimeline {\n  play one on deck A at 0b\n}\n";
@@ -921,5 +1004,66 @@ timeline {
         let tpl_id = tpl_mix.placements[0].id;
         assert!(move_song(tpl_src, &tpl_mix, tpl_id, "C", 0.0).is_err());
         assert!(song_effect_starts(tpl_src, &tpl_mix, tpl_id).is_err());
+    }
+
+    #[test]
+    fn moving_multiple_songs_together_preserves_sync_and_effects() {
+        let src = with_template(SCRIPT);
+        let mix = compile(&src);
+        let out = move_songs(
+            &src,
+            &mix,
+            &[
+                SongMove { placement_id: 1, new_deck: "B".into(), new_start: 16.0 },
+                SongMove { placement_id: 2, new_deck: "A".into(), new_start: 64.0 },
+            ],
+        )
+        .unwrap();
+        let moved = compile(&out);
+        assert_eq!(moved.placements[0].deck, "B");
+        assert!((moved.placements[0].set_start_beat - 16.0).abs() < 1e-9);
+        assert_eq!(moved.placements[1].deck, "A");
+        assert!((moved.placements[1].set_start_beat - 64.0).abs() < 1e-9);
+
+        // Song 1's echo (song 60b -> mix 28b) and eq.low ramp (song 80..88b -> mix 48..56b) moved +16b to deck B.
+        let echo_b = ParamTarget::DeckSend { deck: "B".into(), bus: "echo".into() };
+        assert_eq!(keyframes(&moved, &echo_b), vec![(44.0, 0.5)]);
+        let low_b = ParamTarget::DeckEq { deck: "B".into(), band: mix_types::EqBand::Low };
+        assert_eq!(keyframes(&moved, &low_b), vec![(64.0, 1.0), (72.0, 0.0), (100.0, 0.0), (120.0, 1.0)]);
+        // Song 2's adopted deck fader statements (originally mix 50b, 64b) moved +16b onto deck A.
+        let fader_a = ParamTarget::DeckFader { deck: "A".into() };
+        assert_eq!(keyframes(&moved, &fader_a), vec![(66.0, 0.0), (80.0, 1.0)]);
+
+        // Duplicate placement id in batch is rejected atomically.
+        assert!(move_songs(
+            &src,
+            &mix,
+            &[
+                SongMove { placement_id: 1, new_deck: "A".into(), new_start: 8.0 },
+                SongMove { placement_id: 1, new_deck: "B".into(), new_start: 16.0 },
+            ],
+        )
+        .is_err());
+
+        // Setting and clearing a per-song target_bpm override preserves effects cleanly.
+        let p2 = play_id(&mix, 2);
+        let with_override = set_song_target_bpm(&src, p2, Some(134.5)).unwrap();
+        assert!(with_override.contains("target_bpm = 134.50"), "{with_override}");
+        let with_mix = compile(&with_override);
+        assert_eq!(with_mix.placements[1].target_bpm, Some(134.5));
+        let cleared = set_song_target_bpm(&with_override, play_id(&with_mix, 2), None).unwrap();
+        assert!(!cleared.contains("target_bpm"), "{cleared}");
+        assert_eq!(compile(&cleared).placements[1].target_bpm, None);
+
+        // Negative pre-downbeat cue_in and intro effects survive trims and effect insertion.
+        let intro_src = "track one \"one.flac\" {\n  bpm = 120.00\n  downbeat = 0.750s\n}\ntimeline {\n  play one on deck A at 2.5b {\n    cue_in = -1.5b\n    duration = 16b\n  }\n}\n";
+        let intro_mix = compile(intro_src);
+        let p_intro = play_id(&intro_mix, 1);
+        let trimmed_intro = set_song_bounds(intro_src, p_intro, 3.0, -1.0, 15.5).unwrap();
+        assert!(trimmed_intro.contains("cue_in = -1b"), "{trimmed_intro}");
+        let trimmed_mix = compile(&trimmed_intro);
+        let with_intro_fx = add_effect_keyframe(&trimmed_intro, &trimmed_mix, "A", 3.5, "fader", "50%").unwrap();
+        assert!(with_intro_fx.contains("set fader = 50% at -0.5b"), "{with_intro_fx}");
+        assert!((keyframes(&compile(&with_intro_fx), &ParamTarget::DeckFader { deck: "A".into() })[0].0 - 3.5).abs() < 1e-6);
     }
 }

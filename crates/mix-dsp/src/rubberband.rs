@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn rubberband_set_time_ratio(state: RubberBandState, ratio: c_double);
     fn rubberband_set_pitch_scale(state: RubberBandState, scale: c_double);
     fn rubberband_get_start_delay(state: RubberBandState) -> c_uint;
+    fn rubberband_get_preferred_start_pad(state: RubberBandState) -> c_uint;
     fn rubberband_get_samples_required(state: RubberBandState) -> c_uint;
     fn rubberband_process(
         state: RubberBandState,
@@ -91,6 +92,10 @@ impl RubberBandStretcher {
 
     pub fn start_delay(&self) -> usize {
         unsafe { rubberband_get_start_delay(self.state.as_ptr()) as usize }
+    }
+
+    pub fn preferred_start_pad(&self) -> usize {
+        unsafe { rubberband_get_preferred_start_pad(self.state.as_ptr()) as usize }
     }
 
     pub fn samples_required(&self) -> usize {
@@ -177,5 +182,51 @@ mod tests {
             }
         }
         assert!(total_out > block * 15, "expected stretched output, got {total_out}");
+    }
+
+    #[test]
+    fn probe_rubberband_start_delay_alignment() {
+        let sr = 48_000;
+        for ratio in [0.85, 1.0, 1.15] {
+            let mut rb = RubberBandStretcher::new(sr, ratio).expect("rb");
+            let reported_delay = rb.start_delay();
+            let start_pad = rb.preferred_start_pad();
+
+            // Pre-pad `start_pad` zeros, then start a 1 kHz sine at sample index 0,
+            // discarding `reported_delay` output samples.
+            let mut pad_left = start_pad;
+            let mut to_discard = reported_delay;
+            let mut out = Vec::new();
+            let mut s_idx = 0usize;
+            for b in 0..60 {
+                let mut in_l = vec![0.0_f64; 512];
+                for v in &mut in_l {
+                    if pad_left > 0 {
+                        pad_left -= 1;
+                    } else {
+                        if s_idx < 24_000 {
+                            *v = (2.0 * std::f64::consts::PI * 1000.0 * s_idx as f64 / sr as f64).sin();
+                        }
+                        s_idx += 1;
+                    }
+                }
+                rb.process(&in_l, &in_l, b == 59);
+                while rb.available() > 0 {
+                    let want = rb.available().min(512);
+                    let mut tmp_l = vec![0.0; want];
+                    let mut tmp_r = vec![0.0; want];
+                    let got = rb.retrieve(&mut tmp_l, &mut tmp_r);
+                    let skip = to_discard.min(got);
+                    to_discard -= skip;
+                    out.extend_from_slice(&tmp_l[skip..got]);
+                }
+            }
+            let first_nz = out.iter().position(|&x| x.abs() > 0.05).unwrap_or(99999);
+            eprintln!("ratio={ratio}: start_delay={reported_delay}, start_pad={start_pad}, first_nz={first_nz}");
+            assert!(
+                first_nz < 48,
+                "ratio={ratio}: sine should start near compensated sample 0, got {first_nz}"
+            );
+        }
     }
 }

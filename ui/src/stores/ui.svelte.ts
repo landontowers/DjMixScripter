@@ -1,18 +1,33 @@
 import { projectStore, type ManipulationKind } from './project.svelte';
 import type { AstOrigin } from '../ipc/types';
+import {
+  DECK_DEFAULT_HEIGHT,
+  DECK_MAX_HEIGHT,
+  DECK_MIN_HEIGHT,
+  autoDeckHeight,
+  clampDeckHeight,
+} from '../lib/deckLayout';
 import { WheelPanner, wheelDeltaPx } from '../lib/wheel';
+
+export { DECK_DEFAULT_HEIGHT, DECK_MAX_HEIGHT, DECK_MIN_HEIGHT };
 
 /** Console Dock width limits (px); the window also caps it at 60% (CSS). */
 export const DOCK_MIN_WIDTH = 200;
 export const DOCK_MAX_WIDTH = 640;
 export const DOCK_DEFAULT_WIDTH = 240;
 const DOCK_WIDTH_KEY = 'djmix.dockWidth';
+const DECK_HEIGHT_KEY = 'djmix.laneHeight';
 
 function savedDockWidth(): number {
   const saved = Number(globalThis.localStorage?.getItem(DOCK_WIDTH_KEY));
   return Number.isFinite(saved) && saved > 0
     ? Math.min(DOCK_MAX_WIDTH, Math.max(DOCK_MIN_WIDTH, saved))
     : DOCK_DEFAULT_WIDTH;
+}
+
+function savedLaneHeight(): number | null {
+  const saved = Number(globalThis.localStorage?.getItem(DECK_HEIGHT_KEY));
+  return Number.isFinite(saved) && saved > 0 ? clampDeckHeight(saved) : null;
 }
 
 export interface SelectedKeyframe {
@@ -30,7 +45,9 @@ class UiStore {
   dockCollapsed = $state(false);
   dockWidth = $state(savedDockWidth());
   dockResizing = $state(false);
-  laneHeight = $state(164);
+  laneHeight = $state(savedLaneHeight() ?? DECK_DEFAULT_HEIGHT);
+  laneHeightCustom = $state(savedLaneHeight() !== null);
+  laneResizing = $state(false);
   hoverBeat = $state<number | null>(null);
   altHeld = $state(false);
   selectedKeyframe = $state<SelectedKeyframe | null>(null);
@@ -136,6 +153,30 @@ class UiStore {
   setDockWidth(px: number, persist = false) {
     this.dockWidth = Math.round(Math.min(DOCK_MAX_WIDTH, Math.max(DOCK_MIN_WIDTH, px)));
     if (persist) globalThis.localStorage?.setItem(DOCK_WIDTH_KEY, String(this.dockWidth));
+  }
+
+  /** Auto-sizes decks to fill viewport height unless a custom deck height is set. */
+  fitLaneHeight(availHeightPx: number, deckCount: number) {
+    if (this.laneHeightCustom || availHeightPx <= 0) return;
+    this.laneHeight = autoDeckHeight(availHeightPx, deckCount);
+  }
+
+  /** Sets a uniform height for all decks; `persist` remembers it for next launch. */
+  setLaneHeight(px: number, persist = false) {
+    this.laneHeightCustom = true;
+    this.laneHeight = clampDeckHeight(px);
+    if (persist) globalThis.localStorage?.setItem(DECK_HEIGHT_KEY, String(this.laneHeight));
+  }
+
+  /** Clears the custom height so all decks return to auto-fitting the viewport height. */
+  resetLaneHeight(availHeightPx?: number, deckCount?: number) {
+    this.laneHeightCustom = false;
+    globalThis.localStorage?.removeItem(DECK_HEIGHT_KEY);
+    if (availHeightPx && availHeightPx > 0 && deckCount) {
+      this.fitLaneHeight(availHeightPx, deckCount);
+    } else {
+      this.laneHeight = DECK_DEFAULT_HEIGHT;
+    }
   }
 
   triggerCancelDrag() {

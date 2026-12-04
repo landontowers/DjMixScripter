@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { DEFAULT_SONG_COLOR, buildSongColorMap } from '../lib/songColors';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
 
@@ -14,6 +15,7 @@
   >(null);
 
   const decks = $derived(projectStore.snapshot?.compiled.decks ?? ['A', 'B']);
+  const songColors = $derived(buildSongColorMap(projectStore.snapshot?.compiled));
   const maxBeats = $derived(Math.max(1, uiStore.totalBeats()));
 
   const lensLeftPct = $derived(Math.min(100, Math.max(0, (uiStore.viewStartBeat / maxBeats) * 100)));
@@ -153,13 +155,18 @@
       {#each projectStore.snapshot.compiled.placements as p}
         {@const dIdx = Math.max(0, decks.indexOf(p.deck))}
         {@const rowH = 100 / Math.max(1, decks.length)}
+        {@const isSelected = projectStore.isPlacementSelected(p.id)}
+        {@const sc = songColors.get(p.track_id) ?? DEFAULT_SONG_COLOR}
         <div
           class="mm-clip"
-          class:selected={projectStore.selectedPlacementId === p.id}
+          class:selected={isSelected}
+          title={`${p.track_id} (Deck ${p.deck})`}
           style:top={`calc(${dIdx * rowH}% + 2px)`}
           style:height={`calc(${rowH}% - 4px)`}
           style:left={`${(p.set_start_beat / maxBeats) * 100}%`}
           style:width={`${Math.max(0.4, (p.duration_beats / maxBeats) * 100)}%`}
+          style:background={isSelected ? sc.minimapSelectedFill : sc.minimapFill}
+          style:border-color={sc.hex}
         ></div>
       {/each}
     {/if}
@@ -225,7 +232,7 @@
 
 <style>
   .minimap-bar {
-    height: 32px;
+    height: 52px;
     flex-shrink: 0;
     display: flex;
     align-items: stretch;
@@ -237,7 +244,7 @@
   .gutter-cell {
     width: 104px;
     flex-shrink: 0;
-    padding: 4px 6px;
+    padding: 5px 6px;
     border-right: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
@@ -245,7 +252,7 @@
 
   .add-deck-btn {
     width: 100%;
-    height: 22px;
+    height: 26px;
     padding: 0 6px;
     background: var(--bg-control);
     border: 1px solid var(--border-strong);
@@ -270,7 +277,7 @@
 
   .minimap-trench {
     flex: 1;
-    margin: 4px 8px;
+    margin: 5px 8px;
     background: var(--bg-canvas);
     border: 1px solid var(--border-subtle);
     border-radius: 3px;
@@ -291,13 +298,13 @@
 
   .mm-clip {
     position: absolute;
-    background: rgba(59, 130, 246, 0.48);
-    border-radius: 1px;
+    border: 1px solid transparent;
+    border-radius: 2px;
     pointer-events: none;
   }
 
   .mm-clip.selected {
-    background: rgba(56, 189, 248, 0.78);
+    box-shadow: inset 0 0 0 1px rgba(248, 250, 252, 0.9);
   }
 
   .mm-playhead {

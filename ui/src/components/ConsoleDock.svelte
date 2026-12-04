@@ -6,6 +6,8 @@
     type FxControl,
     type ManipSpec,
   } from '../lib/manipSpecs';
+  import { clampBeatToSong } from '../lib/effectPlacement';
+  import { DEFAULT_SONG_COLOR, buildSongColorMap } from '../lib/songColors';
   import { projectStore, type ManipulationKind } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
 
@@ -44,20 +46,34 @@
     return cur >= p.set_start_beat + 0.0625 && cur <= p.set_start_beat + p.duration_beats - 0.0625;
   });
 
+  const masterBpm = $derived(projectStore.snapshot?.compiled.initial_bpm ?? 128.0);
   const isManualTempo = $derived(projectStore.snapshot?.compiled.tempo_mode === 'Manual');
+  $effect(() => {
+    if (projectStore.snapshot) {
+      manualBpmInput = Number(masterBpm.toFixed(2));
+    }
+  });
+  const songColors = $derived(buildSongColorMap(projectStore.snapshot?.compiled));
+  const selectedSongColor = $derived(
+    selectedPlacement ? (songColors.get(selectedPlacement.track_id) ?? DEFAULT_SONG_COLOR) : null,
+  );
+  const selectedTargetBpm = $derived(
+    selectedPlacement ? (selectedPlacement.target_bpm ?? masterBpm) : masterBpm,
+  );
+  const hasTargetOverride = $derived(
+    selectedPlacement !== null &&
+      selectedPlacement.target_bpm !== null &&
+      selectedPlacement.target_bpm !== undefined,
+  );
 
   function keyframeCountForSpec(spec: ManipSpec): number {
     const snap = projectStore.snapshot;
     if (!snap) return 0;
     let total = 0;
     for (const auto of snap.compiled.automations) {
-      if (spec.kind === 'tempo') {
-        if (auto.target === 'MasterTempoBpm') total += auto.keyframes.length;
-      } else {
-        for (const deck of snap.compiled.decks) {
-          if (spec.matches(auto.target, deck)) {
-            total += auto.keyframes.length;
-          }
+      for (const deck of snap.compiled.decks) {
+        if (spec.matches(auto.target, deck)) {
+          total += auto.keyframes.length;
         }
       }
     }
@@ -89,6 +105,12 @@
     return MANIP_SPECS.find((s) => s.kind === skf.specKind) ?? null;
   });
 
+  const selectedKfSong = $derived.by(() => {
+    const skf = uiStore.selectedKeyframe;
+    if (!skf || skf.origin.song === null || skf.origin.song === undefined) return undefined;
+    return projectStore.snapshot?.compiled.placements.find((p) => p.id === skf.origin.song);
+  });
+
   function selectManipulation(kind: ManipulationKind) {
     // Clicking the selected effect again deselects it, back to plain clicks.
     if (kind !== 'all' && kind === projectStore.activeManipulation) {
@@ -109,7 +131,7 @@
     // A song's effects are timed on the song's own beat grid, from its first downbeat.
     const song = projectStore.snapshot?.compiled.placements.find((p) => p.id === skf.origin.song);
     const zero = song ? song.set_start_beat - song.track_cue_in_beat : 0;
-    const clamped = Math.max(Math.max(0, zero), newBeat);
+    const clamped = clampBeatToSong(song, newBeat);
     await projectStore.patchAst({
       kind: 'UpdateKeyframe',
       origin: skf.origin,
@@ -175,21 +197,70 @@
       <section class="section">
         <div class="sec-title">
           <span>Selected Clip</span>
-          {#if selectedAsset}
-            <div class="badges">
+          <div class="badges">
+            {#if (projectStore.snapshot?.compiled.placements.length ?? 0) > 0}
+              <button
+                type="button"
+                class="all-pill tabular"
+                aria-pressed={projectStore.selectedPlacementIds.length > 0 &&
+                  projectStore.selectedPlacementIds.length ===
+                    (projectStore.snapshot?.compiled.placements.length ?? 0)}
+                title="Select all songs on the timeline (Ctrl+A)"
+                onclick={() => projectStore.selectAllPlacements()}
+              >
+                All ({projectStore.snapshot?.compiled.placements.length ?? 0})
+              </button>
+            {/if}
+            {#if projectStore.selectedPlacementIds.length === 1 && selectedAsset}
               {#if selectedAsset.beatgrid.key}
                 <span class="badge key tabular">{selectedAsset.beatgrid.key}</span>
               {/if}
               <span class="badge tabular">{selectedAsset.integrated_lufs.toFixed(1)} LUFS</span>
-            </div>
-          {/if}
+            {/if}
+          </div>
         </div>
 
-        {#if selectedPlacement && selectedAsset}
+        {#if projectStore.selectedPlacementIds.length > 1}
+          <div class="clip-card">
+            <div class="clip-top">
+              <span class="clip-name tabular">
+                {projectStore.selectedPlacementIds.length} songs selected
+              </span>
+              <div class="badges">
+                <button
+                  type="button"
+                  class="all-pill"
+                  title="Clear selection (Esc)"
+                  onclick={() => projectStore.clearPlacementSelection()}
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  class="del-btn"
+                  title="Remove all selected songs from timeline (Delete)"
+                  onclick={() =>
+                    void projectStore.removePlacements([...projectStore.selectedPlacementIds])}
+                >
+                  Del All
+                </button>
+              </div>
+            </div>
+            <div class="empty-card">
+              <p>
+                Drag any selected waveform to move all {projectStore.selectedPlacementIds.length} in
+                sync. Ctrl+Click songs to add or remove from selection.
+              </p>
+            </div>
+          </div>
+        {:else if selectedPlacement && selectedAsset}
           <div class="clip-card">
             <div class="clip-top">
               <span class="clip-name tabular" title={selectedAsset.path}>
-                {selectedPlacement.track_id}
+                {#if selectedSongColor}
+                  <span class="clip-swatch" style:background={selectedSongColor.hex}></span>
+                {/if}
+                <span class="clip-title-text">{selectedPlacement.track_id}</span>
               </span>
               <button
                 type="button"
@@ -226,21 +297,93 @@
             </div>
 
             <div class="row">
-              <span class="lbl">Song BPM</span>
-              <input
-                type="number"
-                class="ui-input bpm-input tabular"
-                min="40"
-                max="240"
-                step="0.5"
-                value={Number(selectedAsset.beatgrid.bpm.toFixed(2))}
-                aria-label="Selected song native BPM"
-                onchange={(e) =>
-                  projectStore.setTrackBpm(
-                    selectedPlacement.track_id,
-                    Number((e.currentTarget as HTMLInputElement).value),
-                  )}
-              />
+              <span class="lbl">
+                Target BPM
+                <span class="badge tabular">{hasTargetOverride ? 'Override' : 'Master'}</span>
+              </span>
+              <div class="bpm-ctrl">
+                <button
+                  type="button"
+                  class="step-btn tabular"
+                  title="Shift target BPM down by 1"
+                  onclick={() =>
+                    void projectStore.setPlacementTargetBpm(
+                      selectedPlacement.id,
+                      selectedTargetBpm - 1,
+                    )}
+                >
+                  &minus;1
+                </button>
+                <input
+                  type="number"
+                  class="ui-input bpm-input tabular"
+                  min="40"
+                  max="240"
+                  step="0.5"
+                  value={Number(selectedTargetBpm.toFixed(2))}
+                  aria-label="Selected song target BPM"
+                  onchange={(e) =>
+                    void projectStore.setPlacementTargetBpm(
+                      selectedPlacement.id,
+                      Number((e.currentTarget as HTMLInputElement).value),
+                    )}
+                />
+                <button
+                  type="button"
+                  class="step-btn tabular"
+                  title="Shift target BPM up by 1"
+                  onclick={() =>
+                    void projectStore.setPlacementTargetBpm(
+                      selectedPlacement.id,
+                      selectedTargetBpm + 1,
+                    )}
+                >
+                  +1
+                </button>
+              </div>
+            </div>
+
+            <div class="row">
+              <span class="lbl">Source BPM</span>
+              <div class="bpm-ctrl">
+                <input
+                  type="number"
+                  class="ui-input bpm-input tabular"
+                  min="40"
+                  max="240"
+                  step="0.5"
+                  value={Number(selectedAsset.beatgrid.bpm.toFixed(2))}
+                  aria-label="Selected song analyzed source BPM"
+                  onchange={(e) =>
+                    projectStore.setTrackBpm(
+                      selectedPlacement.track_id,
+                      Number((e.currentTarget as HTMLInputElement).value),
+                    )}
+                />
+                <button
+                  type="button"
+                  class="all-pill tabular"
+                  title="Set target BPM to match this song's native BPM"
+                  onclick={() =>
+                    void projectStore.setPlacementTargetBpm(
+                      selectedPlacement.id,
+                      selectedAsset.beatgrid.bpm,
+                    )}
+                >
+                  Match
+                </button>
+                {#if hasTargetOverride}
+                  <button
+                    type="button"
+                    class="all-pill"
+                    title="Clear override and follow Master BPM default"
+                    onclick={() =>
+                      void projectStore.setPlacementTargetBpm(selectedPlacement.id, null)}
+                  >
+                    Master
+                  </button>
+                {/if}
+              </div>
             </div>
 
             <div class="row">
@@ -355,7 +498,10 @@
                 Exit Loop Tool (Esc)
               </button>
             {:else}
-              <p>Click a song clip on the timeline to inspect BPM, change deck, split, or loop a region.</p>
+              <p>
+                Click a clip to inspect, Ctrl+Click to multi-select, or Ctrl+A to select all and
+                move in sync.
+              </p>
               <button
                 type="button"
                 class="ui-btn amber"
@@ -370,10 +516,44 @@
         {/if}
       </section>
 
-      <!-- 2. Mix Tempo Mode -->
+      <!-- 2. Master Tempo & Auto BPM Transitions -->
       <section class="section">
         <div class="sec-title">
-          <span>Mix Tempo Mode</span>
+          <span>Master Tempo</span>
+        </div>
+        <div class="row">
+          <span class="lbl">Default BPM</span>
+          <div class="bpm-ctrl">
+            <button
+              type="button"
+              class="step-btn tabular"
+              disabled={!projectStore.snapshot}
+              title="Shift master BPM down by 1"
+              onclick={() => void projectStore.setMasterBpm(masterBpm - 1)}
+            >
+              &minus;1
+            </button>
+            <input
+              type="number"
+              class="ui-input bpm-input tabular"
+              min="40"
+              max="240"
+              step="0.5"
+              disabled={!projectStore.snapshot}
+              bind:value={manualBpmInput}
+              aria-label="Master default BPM"
+              onchange={() => void projectStore.setMasterBpm(manualBpmInput)}
+            />
+            <button
+              type="button"
+              class="step-btn tabular"
+              disabled={!projectStore.snapshot}
+              title="Shift master BPM up by 1"
+              onclick={() => void projectStore.setMasterBpm(masterBpm + 1)}
+            >
+              +1
+            </button>
+          </div>
         </div>
         <div class="seg-group" role="group" aria-label="Mix tempo mode">
           <button
@@ -381,40 +561,25 @@
             class="seg-btn"
             disabled={!projectStore.snapshot}
             aria-pressed={!isManualTempo}
-            title="Automatically crossfade tempo across overlapping songs"
+            title="Master sets default BPM; songs with Target BPM overrides auto-transition"
             onclick={() => projectStore.setTempoMode(null)}
           >
-            Auto Crossfade
+            Auto Transitions
           </button>
           <button
             type="button"
             class="seg-btn"
             disabled={!projectStore.snapshot}
             aria-pressed={isManualTempo}
-            title="Lock mix to a manual BPM (disables auto tempo crossfade)"
+            title="Lock the entire mix flat to Master BPM (ignores per-song overrides)"
             onclick={() => {
-              manualBpmInput = Number(projectStore.currentBpm.toFixed(1));
+              manualBpmInput = Number(masterBpm.toFixed(2));
               void projectStore.setTempoMode(manualBpmInput);
             }}
           >
-            Manual Lock
+            Lock All
           </button>
         </div>
-        {#if isManualTempo}
-          <div class="row">
-            <span class="lbl">Master BPM</span>
-            <input
-              type="number"
-              class="ui-input bpm-input tabular"
-              min="40"
-              max="240"
-              step="0.5"
-              bind:value={manualBpmInput}
-              aria-label="Manual master BPM"
-              onchange={() => projectStore.setTempoMode(manualBpmInput)}
-            />
-          </div>
-        {/if}
       </section>
 
       <!-- 3. Categorized Automation Matrix & Keyframe Inspector -->
@@ -548,7 +713,10 @@
                 <input
                   type="number"
                   class="ui-input beat-input tabular"
-                  min="0"
+                  min={selectedKfSong ? Number(selectedKfSong.set_start_beat.toFixed(4)) : 0}
+                  max={selectedKfSong
+                    ? Number((selectedKfSong.set_start_beat + selectedKfSong.duration_beats).toFixed(4))
+                    : undefined}
                   step="0.25"
                   value={Number(uiStore.selectedKeyframe.beat.toFixed(4))}
                   onchange={(e) =>
@@ -746,9 +914,23 @@
   }
 
   .clip-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
     font-size: 11px;
     font-weight: 600;
-    color: var(--accent-bright);
+    color: var(--text-primary);
+  }
+
+  .clip-swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+
+  .clip-title-text {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -784,8 +966,30 @@
     color: var(--text-secondary);
   }
 
+  .bpm-ctrl {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .step-btn {
+    height: 23px;
+    padding: 0 5px;
+    background: var(--bg-control);
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    color: var(--text-secondary);
+    font-size: 10px;
+    cursor: pointer;
+  }
+
+  .step-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
   .bpm-input {
-    width: 72px;
+    width: 64px;
     height: 23px;
     text-align: right;
   }

@@ -1,9 +1,59 @@
 <script lang="ts">
   import { open } from '@tauri-apps/plugin-dialog';
+  import {
+    DECK_MAX_HEIGHT,
+    DECK_MIN_HEIGHT,
+    draggedDeckHeight,
+  } from '../lib/deckLayout';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
 
   const decks = $derived(projectStore.snapshot?.compiled.decks ?? ['A', 'B']);
+
+  let deckDrag: { idx: number; startY: number; startHeight: number } | null = null;
+  let resizingIdx = $state<number | null>(null);
+
+  function handleDeckResizeDown(e: PointerEvent, idx: number) {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    deckDrag = { idx, startY: e.clientY, startHeight: uiStore.laneHeight };
+    resizingIdx = idx;
+    uiStore.laneResizing = true;
+  }
+
+  function handleDeckResizeMove(e: PointerEvent) {
+    if (!deckDrag) return;
+    uiStore.setLaneHeight(
+      draggedDeckHeight(deckDrag.startHeight, e.clientY - deckDrag.startY, deckDrag.idx),
+    );
+  }
+
+  function handleDeckResizeUp(e: PointerEvent) {
+    const el = e.currentTarget as HTMLElement;
+    if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    if (!deckDrag) return;
+    deckDrag = null;
+    resizingIdx = null;
+    uiStore.laneResizing = false;
+    uiStore.setLaneHeight(uiStore.laneHeight, true);
+  }
+
+  function handleDeckResizeReset(e: MouseEvent) {
+    const scrollWrap = (e.currentTarget as HTMLElement).closest('.decks-scroll');
+    uiStore.resetLaneHeight(scrollWrap?.clientHeight, decks.length);
+  }
+
+  function handleDeckResizeKey(e: KeyboardEvent) {
+    const step = e.shiftKey ? 32 : 8;
+    if (e.key === 'ArrowUp') uiStore.setLaneHeight(uiStore.laneHeight - step, true);
+    else if (e.key === 'ArrowDown') uiStore.setLaneHeight(uiStore.laneHeight + step, true);
+    else if (e.key === 'Home') uiStore.setLaneHeight(DECK_MIN_HEIGHT, true);
+    else if (e.key === 'End') uiStore.setLaneHeight(DECK_MAX_HEIGHT, true);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  }
 
   async function handleImportToDeck(deck: string) {
     if (!projectStore.snapshot) return;
@@ -12,7 +62,9 @@
       filters: [{ name: 'FLAC Audio', extensions: ['flac'] }],
     });
     if (typeof selected === 'string') {
-      const beat = projectStore.cursorBeat > 0 ? projectStore.cursorBeat : null;
+      const deckHasSongs =
+        projectStore.snapshot?.compiled.placements.some((p) => p.deck === deck) ?? false;
+      const beat = deckHasSongs && projectStore.cursorBeat > 0 ? projectStore.cursorBeat : null;
       await projectStore.addSongToDeck(selected, deck, beat);
     }
   }
@@ -116,6 +168,27 @@
       <div class="meter" aria-hidden="true">
         <div class="meter-fill" style:height={`${Math.round(meter * 100)}%`}></div>
       </div>
+
+      <!-- Focusable window-splitter separator, matching App.svelte's dock-resizer. -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label={`Resize Deck ${deck} height (applies to all decks)`}
+        aria-valuemin={DECK_MIN_HEIGHT}
+        aria-valuemax={DECK_MAX_HEIGHT}
+        aria-valuenow={uiStore.laneHeight}
+        tabindex="0"
+        class="deck-resizer"
+        class:active={resizingIdx === idx}
+        title="Drag edge to resize all decks; double-click to auto-fit"
+        onpointerdown={(e) => handleDeckResizeDown(e, idx)}
+        onpointermove={handleDeckResizeMove}
+        onpointerup={handleDeckResizeUp}
+        onpointercancel={handleDeckResizeUp}
+        ondblclick={handleDeckResizeReset}
+        onkeydown={handleDeckResizeKey}
+      ></div>
     </div>
   {/each}
 </div>
@@ -124,6 +197,8 @@
   .deck-headers {
     width: 104px;
     flex-shrink: 0;
+    height: max-content;
+    min-height: 100%;
     display: flex;
     flex-direction: column;
     background: var(--bg-panel);
@@ -132,12 +207,50 @@
   }
 
   .deck-header {
+    flex-shrink: 0;
     padding: 8px 11px 8px 8px;
     border-bottom: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
     justify-content: space-between;
     position: relative;
+  }
+
+  .deck-resizer {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -4px;
+    height: 8px;
+    cursor: row-resize;
+    z-index: 4;
+    touch-action: none;
+  }
+
+  .deck-resizer::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 3px;
+    height: 2px;
+    background: transparent;
+    transition: background-color 120ms ease;
+  }
+
+  .deck-resizer.active::after,
+  .deck-resizer:focus-visible::after {
+    background: var(--accent-primary);
+  }
+
+  .deck-resizer:focus-visible {
+    outline: none;
+  }
+
+  @media (hover: hover) {
+    .deck-resizer:hover::after {
+      background: var(--accent-primary);
+    }
   }
 
   .deck-header.dimmed .deck-name {

@@ -33,6 +33,7 @@ export interface TrackPlacement {
   set_start_beat: number;
   track_cue_in_beat: number;
   duration_beats: number;
+  target_bpm: number | null;
   pitch_mode: 'KeyLock' | 'VinylWarp';
   sync_mode: 'Beatmatched' | 'FreeRun';
   gain_trim_db: number;
@@ -104,6 +105,7 @@ export interface CompiledMix {
   target_lufs: number;
   true_peak_ceiling_db: number;
   tempo_mode: 'AutoCrossfade' | 'Manual';
+  initial_bpm: number;
   default_echo_beats: number;
   fx_defaults: FxDefaults;
   decks: string[];

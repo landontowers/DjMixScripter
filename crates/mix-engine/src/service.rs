@@ -47,6 +47,10 @@ impl EngineService {
         self.cache.clear()
     }
 
+    pub fn live_mix_handle(&self) -> Arc<std::sync::RwLock<(u64, CompiledMix)>> {
+        Arc::clone(&self.live_mix)
+    }
+
     pub fn load_script(&mut self, path: &Path) -> Result<ProjectSnapshot, MixError> {
         let text = std::fs::read_to_string(path)?;
         self.script_path = Some(path.to_path_buf());

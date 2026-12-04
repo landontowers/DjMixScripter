@@ -5,7 +5,16 @@
   import MinimapNavBar from './MinimapNavBar.svelte';
   import { MANIP_SPECS, type ManipSpec } from '../lib/manipSpecs';
   import { curveShape } from '../lib/curves';
+  import { draggedDeckHeight, hitDeckBoundary } from '../lib/deckLayout';
+  import {
+    canDrawInitialPoints,
+    effectPlacementBounds,
+    keyframeDragBounds,
+  } from '../lib/effectPlacement';
+  import { computeSyncedMoves, type SyncedMoveResult } from '../lib/placementSelection';
   import { selectEffectsInRange, targetDeck, type EffectSelection } from '../lib/effectRange';
+  import { WebGlWaveformRenderer, type GlClipDraw } from '../lib/glWaveform';
+  import { buildSongColorMap, songColorByIndex } from '../lib/songColors';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import type { AutomationTrack, Keyframe, TrackPlacement } from '../ipc/types';
@@ -16,13 +25,25 @@
   const CLIP_PAD_Y = 4;
 
   let headerCanvasEl = $state<HTMLCanvasElement | null>(null);
+  let glCanvasEl = $state<HTMLCanvasElement | null>(null);
   let lanesCanvasEl = $state<HTMLCanvasElement | null>(null);
+  let overlayCanvasEl = $state<HTMLCanvasElement | null>(null);
   let scrollWrapEl = $state<HTMLDivElement | null>(null);
   let lanesStageEl = $state<HTMLDivElement | null>(null);
 
+  let headerCacheEl: HTMLCanvasElement | null = null;
+  let glRenderer: WebGlWaveformRenderer | null = null;
+
   let hoverCursor = $state<
-    'default' | 'crosshair' | 'grab' | 'ns-resize' | 'move' | 'ew-resize' | 'col-resize'
+    'default' | 'crosshair' | 'grab' | 'ns-resize' | 'move' | 'ew-resize' | 'col-resize' | 'row-resize'
   >('default');
+
+  let draggingDeckHeight = $state<{
+    boundaryIdx: number;
+    startY: number;
+    startHeight: number;
+    wasCustom: boolean;
+  } | null>(null);
 
   let draggingRuler = $state<
     | { mode: 'scrub' }
@@ -39,6 +60,9 @@
 
   let draggingPlacement = $state<{
     placement: TrackPlacement;
+    selectedIds: number[];
+    toggleOnRelease: boolean;
+    modPressed: boolean;
     targetDeck: string;
     grabOffsetBeats: number;
     beat: number;
@@ -132,9 +156,11 @@
     return projectStore.snapshot?.compiled.placements.find((p) => p.id === id);
   }
 
-  /** The script's beat notation: `150b`, `150.5b`. */
+  /** The script's beat notation: `150b`, `150.5b`, or `-1.5b` for pre-downbeat positions. */
   function fmtBeats(beat: number): string {
-    return `${Math.max(0, beat).toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}b`;
+    const clean = Math.abs(beat) < 1e-4 ? 0 : beat;
+    const str = clean.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+    return `${str === '-0' ? '0' : str}b`;
   }
 
   /** What the range-clear window currently covers. */
@@ -229,30 +255,33 @@
         if (beat >= k0.time.beat && beat <= k1.time.beat) {
           const span = Math.max(1e-6, k1.time.beat - k0.time.beat);
           const t = (beat - k0.time.beat) / span;
-          return k0.value + (k1.value - k0.value) * t;
+          return k0.value + (k1.value - k0.value) * curveShape(k0.curve, t);
         }
       }
     }
     const firstPlacement = snap.compiled.placements[0];
-    if (firstPlacement) {
-      return snap.compiled.tracks[firstPlacement.track_id]?.beatgrid.bpm ?? projectStore.currentBpm;
+    if (snap.compiled.tempo_mode === 'AutoCrossfade' && firstPlacement?.target_bpm != null) {
+      return firstPlacement.target_bpm;
     }
-    return projectStore.currentBpm;
+    return snap.compiled.initial_bpm ?? projectStore.currentBpm;
   }
 
-  function drawHeaderCanvas() {
+  function drawHeaderStatic() {
     if (!headerCanvasEl) return;
-    const ctx = headerCanvasEl.getContext('2d');
-    if (!ctx) return;
-
-    const dpr = window.devicePixelRatio || 1;
     const width = headerCanvasEl.clientWidth;
     if (width <= 0) return;
 
-    if (headerCanvasEl.width !== width * dpr || headerCanvasEl.height !== HEADER_H * dpr) {
-      headerCanvasEl.width = width * dpr;
-      headerCanvasEl.height = HEADER_H * dpr;
+    const dpr = window.devicePixelRatio || 1;
+    const pxW = Math.round(width * dpr);
+    const pxH = Math.round(HEADER_H * dpr);
+    if (!headerCacheEl) headerCacheEl = document.createElement('canvas');
+    if (headerCacheEl.width !== pxW || headerCacheEl.height !== pxH) {
+      headerCacheEl.width = pxW;
+      headerCacheEl.height = pxH;
     }
+
+    const ctx = headerCacheEl.getContext('2d');
+    if (!ctx) return;
 
     ctx.save();
     ctx.scale(dpr, dpr);
@@ -367,7 +396,36 @@
       ctx.fillText(tempoText, 6, RULER_H + 14);
     }
 
+    ctx.restore();
+  }
+
+  function drawHeaderPlayhead() {
+    if (!headerCanvasEl) return;
+    const ctx = headerCanvasEl.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const width = headerCanvasEl.clientWidth;
+    if (width <= 0) return;
+
+    const pxW = Math.round(width * dpr);
+    const pxH = Math.round(HEADER_H * dpr);
+    if (headerCanvasEl.width !== pxW || headerCanvasEl.height !== pxH) {
+      headerCanvasEl.width = pxW;
+      headerCanvasEl.height = pxH;
+      drawHeaderStatic();
+    }
+
+    ctx.save();
+    if (headerCacheEl && headerCacheEl.width === pxW && headerCacheEl.height === pxH) {
+      ctx.drawImage(headerCacheEl, 0, 0);
+    } else {
+      ctx.clearRect(0, 0, pxW, pxH);
+    }
+    ctx.scale(dpr, dpr);
+
     // Playhead cap & vertical line across Ruler + Tempo strip
+    const pxPerBeat = width / uiStore.visibleBeats;
     const px = beatToX(projectStore.cursorBeat, pxPerBeat);
     if (px >= -6 && px <= width + 6) {
       ctx.fillStyle = '#ef4444';
@@ -390,6 +448,97 @@
     ctx.restore();
   }
 
+  function activeDragMoves(): SyncedMoveResult | null {
+    const snap = projectStore.snapshot;
+    if (!draggingPlacement || !snap) return null;
+    return computeSyncedMoves(
+      draggingPlacement.placement,
+      draggingPlacement.beat,
+      draggingPlacement.targetDeck,
+      snap.compiled.placements,
+      draggingPlacement.selectedIds,
+      snap.compiled.decks,
+    );
+  }
+
+  function collectGlClips(width: number, laneH: number, pxPerBeat: number): GlClipDraw[] {
+    const snap = projectStore.snapshot;
+    if (!snap) return [];
+    const decks = snap.compiled.decks;
+    const dragMoves = activeDragMoves();
+    const songColors = buildSongColorMap(snap.compiled);
+    const clipH = laneH - CLIP_PAD_Y * 2;
+    const out: GlClipDraw[] = [];
+
+    decks.forEach((deckId, idx) => {
+      const y0 = idx * laneH;
+      const clipTop = y0 + CLIP_PAD_Y;
+      const placements = snap.compiled.placements.filter((p) => {
+        const moved = dragMoves?.byId.get(p.id);
+        return moved ? moved.newDeck === deckId : p.deck === deckId;
+      });
+      for (const p of placements) {
+        const isTrimmed = draggingTrim && draggingTrim.placement.id === p.id;
+        const moved = dragMoves?.byId.get(p.id);
+        const startBeat = isTrimmed
+          ? draggingTrim!.startBeat
+          : moved
+            ? moved.newStartBeat
+            : p.set_start_beat;
+        const durBeats = isTrimmed ? draggingTrim!.durationBeats : p.duration_beats;
+        const cueInBeats = isTrimmed ? draggingTrim!.cueInBeat : p.track_cue_in_beat;
+        const x0 = beatToX(startBeat, pxPerBeat);
+        const w = durBeats * pxPerBeat;
+        if (x0 + w < 0 || x0 > width || w <= 0) continue;
+
+        const asset = snap.compiled.tracks[p.track_id];
+        const totalTrackBeats =
+          asset && asset.sample_rate > 0
+            ? ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60
+            : durBeats;
+        const downbeatBeats =
+          asset && asset.sample_rate > 0
+            ? (asset.beatgrid.first_downbeat_sec * asset.beatgrid.bpm) / 60
+            : 0;
+        const startFrac = Math.max(
+          0,
+          Math.min(1, (downbeatBeats + cueInBeats) / Math.max(1, totalTrackBeats)),
+        );
+        const endFrac = Math.max(
+          startFrac,
+          Math.min(1, (downbeatBeats + cueInBeats + durBeats) / Math.max(1, totalTrackBeats)),
+        );
+        const sc = songColors.get(p.track_id) ?? songColorByIndex(0);
+        const isSelected = projectStore.isPlacementSelected(p.id);
+        out.push({
+          trackId: p.track_id,
+          x0,
+          y0: clipTop,
+          w,
+          h: clipH,
+          startFrac,
+          endFrac,
+          fillRgba: [sc.rgbNorm[0], sc.rgbNorm[1], sc.rgbNorm[2], isSelected ? 0.25 : 0.13],
+        });
+      }
+    });
+    return out;
+  }
+
+  function drawGlWaveforms() {
+    if (!glRenderer || !glCanvasEl || !lanesCanvasEl) return;
+    glRenderer.syncTracks(projectStore.peaksByTrack);
+    const width = lanesCanvasEl.clientWidth;
+    const decks = projectStore.snapshot?.compiled.decks ?? ['A', 'B'];
+    const laneH = uiStore.laneHeight;
+    const height = decks.length * laneH;
+    if (width <= 0 || height <= 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    const pxPerBeat = width / uiStore.visibleBeats;
+    const clips = collectGlClips(width, laneH, pxPerBeat);
+    glRenderer.render(glCanvasEl, width, height, dpr, decks.length, laneH, clips);
+  }
+
   function drawLanesCanvas() {
     if (!lanesCanvasEl) return;
     const ctx = lanesCanvasEl.getContext('2d');
@@ -403,16 +552,29 @@
     const height = decks.length * laneH;
     if (width <= 0 || height <= 0) return;
 
-    if (lanesCanvasEl.width !== width * dpr || lanesCanvasEl.height !== height * dpr) {
-      lanesCanvasEl.width = width * dpr;
-      lanesCanvasEl.height = height * dpr;
+    const pxW = Math.round(width * dpr);
+    const pxH = Math.round(height * dpr);
+    if (lanesCanvasEl.width !== pxW || lanesCanvasEl.height !== pxH) {
+      lanesCanvasEl.width = pxW;
+      lanesCanvasEl.height = pxH;
       lanesCanvasEl.style.height = `${height}px`;
     }
 
+    const usingGpu = glRenderer !== null;
     ctx.save();
     ctx.scale(dpr, dpr);
-    ctx.fillStyle = '#09090b';
-    ctx.fillRect(0, 0, width, height);
+    if (usingGpu) {
+      ctx.clearRect(0, 0, width, height);
+    } else {
+      ctx.fillStyle = '#09090b';
+      ctx.fillRect(0, 0, width, height);
+      decks.forEach((_, idx) => {
+        if (idx % 2 === 1) {
+          ctx.fillStyle = '#0d0d10';
+          ctx.fillRect(0, idx * laneH, width, laneH);
+        }
+      });
+    }
 
     const maxBeats = uiStore.totalBeats();
     const visBeats = uiStore.visibleBeats;
@@ -420,14 +582,6 @@
     const viewStart = uiStore.viewStartBeat;
     const viewEnd = viewStart + visBeats;
     const clearSel = clearSelection();
-
-    // Alternating lane subtle background
-    decks.forEach((_, idx) => {
-      if (idx % 2 === 1) {
-        ctx.fillStyle = '#0d0d10';
-        ctx.fillRect(0, idx * laneH, width, laneH);
-      }
-    });
 
     // Vertical grid lines
     const stepBeats =
@@ -459,6 +613,7 @@
       projectStore.activeManipulation === 'all' ? null : specs[0] ?? null;
 
     if (snap) {
+      const songColors = buildSongColorMap(snap.compiled);
       ctx.font = '10px ui-monospace, monospace';
       decks.forEach((deckId, idx) => {
         const y0 = idx * laneH;
@@ -491,11 +646,10 @@
           ctx.restore();
         }
 
+        const dragMoves = activeDragMoves();
         const placements = snap.compiled.placements.filter((p) => {
-          if (draggingPlacement && draggingPlacement.placement.id === p.id) {
-            return draggingPlacement.targetDeck === deckId;
-          }
-          return p.deck === deckId;
+          const moved = dragMoves?.byId.get(p.id);
+          return moved ? moved.newDeck === deckId : p.deck === deckId;
         });
 
         if (placements.length === 0) {
@@ -509,14 +663,15 @@
 
         for (const p of placements) {
           const isTrimmed = draggingTrim && draggingTrim.placement.id === p.id;
+          const moved = dragMoves?.byId.get(p.id);
           const startBeat = isTrimmed
             ? draggingTrim!.startBeat
-            : draggingPlacement && draggingPlacement.placement.id === p.id
-              ? draggingPlacement.beat
+            : moved
+              ? moved.newStartBeat
               : p.set_start_beat;
           const durBeats = isTrimmed ? draggingTrim!.durationBeats : p.duration_beats;
           const cueInBeats = isTrimmed ? draggingTrim!.cueInBeat : p.track_cue_in_beat;
-          const isSelected = projectStore.selectedPlacementId === p.id;
+          const isSelected = projectStore.isPlacementSelected(p.id);
 
           // Trim re-expansion ghost outline showing full uncropped recording bounds
           if (isTrimmed) {
@@ -537,16 +692,31 @@
 
           const drawX0 = Math.max(0, x0);
           const drawX1 = Math.min(width, x0 + w);
-          ctx.fillStyle = isSelected ? 'rgba(56, 189, 248, 0.20)' : 'rgba(37, 99, 235, 0.14)';
-          ctx.fillRect(drawX0, clipTop, drawX1 - drawX0, clipH);
-          ctx.strokeStyle = isSelected ? '#38bdf8' : '#3b82f6';
-          ctx.lineWidth = isSelected ? 2 : 1;
+          const sc = songColors.get(p.track_id) ?? songColorByIndex(0);
+          if (!usingGpu) {
+            ctx.fillStyle = isSelected ? sc.selectedFill : sc.fill;
+            ctx.fillRect(drawX0, clipTop, drawX1 - drawX0, clipH);
+          }
+          if (x0 <= width && x0 + w >= 0 && w >= 6) {
+            const stripeW = Math.min(3, Math.max(1, drawX1 - drawX0));
+            if (x0 >= -3) {
+              ctx.fillStyle = sc.hex;
+              ctx.fillRect(Math.max(0, x0), clipTop, stripeW, clipH);
+            }
+          }
+          ctx.strokeStyle = sc.hex;
+          ctx.lineWidth = isSelected ? 2 : 1.25;
           ctx.strokeRect(x0, clipTop, w, clipH);
+          if (isSelected && w > 6 && clipH > 6) {
+            ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(x0 + 2, clipTop + 2, w - 4, clipH - 4);
+          }
           ctx.lineWidth = 1;
 
           const peaks = projectStore.peaksByTrack[p.track_id] ?? [];
           const asset = snap.compiled.tracks[p.track_id];
-          if (peaks.length > 0 && w > 0) {
+          if (!usingGpu && peaks.length > 0 && w > 0) {
             const totalTrackBeats =
               asset && asset.sample_rate > 0
                 ? ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60
@@ -664,7 +834,7 @@
               const firstBeat = Math.ceil(cueInBeats / beatMarkerStep) * beatMarkerStep;
               for (let b = firstBeat; b <= cueInBeats + durBeats; b += beatMarkerStep) {
                 const mx = beatToX(startBeat + (b - cueInBeats), pxPerBeat);
-                drawTick(mx, Math.abs(b % 4) < 1e-6);
+                drawTick(mx, Math.abs(b - Math.round(b / 4) * 4) < 1e-4);
               }
             }
           }
@@ -682,10 +852,13 @@
           const pillX = Math.max(6, x0 + 6);
           if (pillX < x0 + w - 24) {
             const textW = ctx.measureText(label).width;
-            ctx.fillStyle = 'rgba(9, 9, 11, 0.78)';
-            ctx.fillRect(pillX - 3, clipTop + 4, Math.min(textW + 8, x0 + w - pillX), 15);
+            const pillW = Math.min(textW + 19, x0 + w - pillX);
+            ctx.fillStyle = 'rgba(9, 9, 11, 0.82)';
+            ctx.fillRect(pillX - 3, clipTop + 4, pillW, 15);
+            ctx.fillStyle = sc.hex;
+            ctx.fillRect(pillX, clipTop + 8, 7, 7);
             ctx.fillStyle = '#f4f4f5';
-            ctx.fillText(label, pillX + 1, clipTop + 15);
+            ctx.fillText(label, pillX + 11, clipTop + 15);
           }
 
           // Active Loop Region Amber Overlay
@@ -821,29 +994,63 @@
       });
     }
 
-    // A dragged song carries its own effects: ghost them at its new place.
-    if (draggingPlacement?.hasDragged && projectStore.snapshot) {
-      const p = draggingPlacement.placement;
-      const shift = draggingPlacement.beat - p.set_start_beat;
-      const row = Math.max(0, decks.indexOf(draggingPlacement.targetDeck));
-      for (const spec of specs) {
-        for (const track of projectStore.snapshot.compiled.automations) {
-          if (!spec.matches(track.target, p.deck)) continue;
-          for (const kf of track.keyframes) {
-            if (kf.origin?.song !== p.id) continue;
-            const gx = beatToX(kf.time.beat + shift, pxPerBeat);
-            if (gx < -10 || gx > width + 10) continue;
-            const gy = valToY(row * laneH, laneH, spec.toNorm(kf.value));
-            ctx.strokeStyle = spec.pointColor;
-            ctx.lineWidth = 1.5;
-            ctx.beginPath();
-            ctx.arc(gx, gy, 4.5, 0, Math.PI * 2);
-            ctx.stroke();
-            ctx.lineWidth = 1;
+    // Dragged songs carry their own effects: ghost all selected songs' effects in sync.
+    const dragMoves = activeDragMoves();
+    if (draggingPlacement?.hasDragged && projectStore.snapshot && dragMoves) {
+      for (const moved of dragMoves.moves) {
+        const p = projectStore.snapshot.compiled.placements.find((x) => x.id === moved.placementId);
+        if (!p) continue;
+        const shift = moved.newStartBeat - p.set_start_beat;
+        const row = Math.max(0, decks.indexOf(moved.newDeck));
+        for (const spec of specs) {
+          for (const track of projectStore.snapshot.compiled.automations) {
+            if (!spec.matches(track.target, p.deck)) continue;
+            for (const kf of track.keyframes) {
+              if (kf.origin?.song !== p.id) continue;
+              const gx = beatToX(kf.time.beat + shift, pxPerBeat);
+              if (gx < -10 || gx > width + 10) continue;
+              const gy = valToY(row * laneH, laneH, spec.toNorm(kf.value));
+              ctx.strokeStyle = spec.pointColor;
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.arc(gx, gy, 4.5, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.lineWidth = 1;
+            }
           }
         }
       }
     }
+
+    ctx.restore();
+  }
+
+  function drawOverlayCanvas() {
+    if (!overlayCanvasEl || !lanesCanvasEl) return;
+    const ctx = overlayCanvasEl.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const width = lanesCanvasEl.clientWidth;
+    const decks = projectStore.snapshot?.compiled.decks ?? ['A', 'B'];
+    const laneH = uiStore.laneHeight;
+    const height = decks.length * laneH;
+    if (width <= 0 || height <= 0) return;
+
+    const pxW = Math.round(width * dpr);
+    const pxH = Math.round(height * dpr);
+    if (overlayCanvasEl.width !== pxW || overlayCanvasEl.height !== pxH) {
+      overlayCanvasEl.width = pxW;
+      overlayCanvasEl.height = pxH;
+      overlayCanvasEl.style.height = `${height}px`;
+    }
+
+    ctx.save();
+    ctx.clearRect(0, 0, pxW, pxH);
+    ctx.scale(dpr, dpr);
+
+    const pxPerBeat = width / uiStore.visibleBeats;
+    const clearSel = clearSelection();
 
     // Range-clear window and what it will take
     const win = clearWindow();
@@ -874,10 +1081,7 @@
 
     // Floating value @ beat tooltip during active keyframe drag
     if (draggingKf) {
-      const idx = Math.max(
-        0,
-        (projectStore.snapshot?.compiled.decks ?? ['A', 'B']).indexOf(draggingKf.deckId),
-      );
+      const idx = Math.max(0, decks.indexOf(draggingKf.deckId));
       const y0 = idx * laneH;
       const tx = beatToX(draggingKf.beat, pxPerBeat);
       const ty = valToY(y0, laneH, draggingKf.norm);
@@ -910,8 +1114,11 @@
   }
 
   function drawAll() {
-    drawHeaderCanvas();
+    drawHeaderStatic();
+    drawGlWaveforms();
     drawLanesCanvas();
+    drawHeaderPlayhead();
+    drawOverlayCanvas();
   }
 
   // Follow Playhead (only when explicitly enabled by user; scrolling turns it off)
@@ -928,12 +1135,18 @@
   // Cancel any in-progress drag on Escape
   $effect(() => {
     if (uiStore.cancelDragToken > 0) {
+      if (draggingDeckHeight) {
+        uiStore.laneHeight = draggingDeckHeight.startHeight;
+        uiStore.laneHeightCustom = draggingDeckHeight.wasCustom;
+        uiStore.laneResizing = false;
+      }
       draggingRuler = null;
       draggingLoop = null;
       draggingPlacement = null;
       draggingTrim = null;
       draggingKf = null;
       draggingClear = null;
+      draggingDeckHeight = null;
     }
   });
 
@@ -945,17 +1158,36 @@
       draggingPlacement ||
       draggingTrim ||
       draggingKf ||
-      draggingClear
+      draggingClear ||
+      draggingDeckHeight
     );
   });
 
-  // Reactive redraw
+  // Upload GPU peak textures once per changed track
+  $effect(() => {
+    const peaks = projectStore.peaksByTrack;
+    glRenderer?.syncTracks(peaks);
+  });
+
+  // GPU waveform redraw (skipped on bare playhead ticks & keyframe edits)
   $effect(() => {
     void projectStore.snapshot;
     void projectStore.peaksByTrack;
-    void projectStore.cursorBeat;
+    void projectStore.selectedPlacementIds;
+    void uiStore.viewStartBeat;
+    void uiStore.visibleBeats;
+    void uiStore.laneHeight;
+    void draggingPlacement;
+    void draggingTrim;
+    drawGlWaveforms();
+  });
+
+  // Static lanes + header redraw (skipped on bare playhead ticks)
+  $effect(() => {
+    void projectStore.snapshot;
+    void projectStore.peaksByTrack;
     void projectStore.activeManipulation;
-    void projectStore.selectedPlacementId;
+    void projectStore.selectedPlacementIds;
     void projectStore.soloDeck;
     void projectStore.mutedDecks;
     void projectStore.loopRegion;
@@ -971,20 +1203,39 @@
     void draggingTrim;
     void draggingLoop;
     void draggingClear;
-    drawAll();
+    void draggingDeckHeight;
+    if (scrollWrapEl) {
+      const deckCount = projectStore.snapshot?.compiled.decks.length ?? 2;
+      uiStore.fitLaneHeight(scrollWrapEl.clientHeight, deckCount);
+    }
+    drawHeaderStatic();
+    drawLanesCanvas();
+  });
+
+  // Lightweight 60fps overlay redraw (only playhead + drag tooltips/marquee)
+  $effect(() => {
+    void projectStore.snapshot;
+    void projectStore.cursorBeat;
+    void uiStore.viewStartBeat;
+    void uiStore.visibleBeats;
+    void uiStore.laneHeight;
+    void draggingClear;
+    void draggingKf;
+    drawHeaderPlayhead();
+    drawOverlayCanvas();
   });
 
   onMount(() => {
+    if (glCanvasEl) {
+      glRenderer = WebGlWaveformRenderer.create(glCanvasEl);
+      if (glRenderer) {
+        glRenderer.syncTracks(projectStore.peaksByTrack);
+      }
+    }
     const updateSizes = () => {
       if (scrollWrapEl) {
         const decks = projectStore.snapshot?.compiled.decks ?? ['A', 'B'];
-        const availH = scrollWrapEl.clientHeight;
-        if (availH > 0) {
-          uiStore.laneHeight = Math.max(
-            124,
-            Math.min(220, Math.floor(availH / Math.max(1, decks.length))),
-          );
-        }
+        uiStore.fitLaneHeight(scrollWrapEl.clientHeight, decks.length);
       }
       drawAll();
     };
@@ -992,7 +1243,11 @@
     if (scrollWrapEl) ro.observe(scrollWrapEl);
     if (headerCanvasEl) ro.observe(headerCanvasEl);
     updateSizes();
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      glRenderer?.dispose();
+      glRenderer = null;
+    };
   });
 
   /**
@@ -1034,8 +1289,14 @@
     const pxPerBeat = rect.width / uiStore.visibleBeats;
 
     if (y > RULER_H) {
-      // Clicked inside Master Tempo Strip -> activate Tempo manipulation
-      projectStore.activeManipulation = 'tempo';
+      // Master Tempo Strip visualizes auto/song BPM transitions; allow seeking along the beat.
+      const beat = Math.max(
+        0,
+        Math.min(uiStore.totalBeats(), uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)),
+      );
+      draggingRuler = { mode: 'scrub' };
+      headerCanvasEl.setPointerCapture(e.pointerId);
+      await projectStore.seekToBeat(beat);
       return;
     }
 
@@ -1091,9 +1352,12 @@
     const y = e.clientY - rect.top;
     const maxBeats = uiStore.totalBeats();
     const pxPerBeat = rect.width / uiStore.visibleBeats;
+    const rawBeat = xToBeat(x, pxPerBeat);
     const decks = projectStore.snapshot.compiled.decks;
+    const placements = projectStore.snapshot.compiled.placements;
     const specs = visibleSpecs();
     const laneH = uiStore.laneHeight;
+    const mod = e.ctrlKey || e.metaKey;
 
     if (e.shiftKey) {
       const deck = Math.max(0, Math.min(decks.length - 1, Math.floor(y / laneH)));
@@ -1108,7 +1372,7 @@
       if (y < y0 || y > y0 + laneH) continue;
 
       // 1. Hit-test existing keyframe nodes (Click = Select, Drag = Move)
-      for (const spec of specs) {
+      for (const spec of !mod ? specs : []) {
         let track = projectStore.snapshot?.compiled.automations.find((a) =>
           spec.matches(a.target, deckId),
         );
@@ -1131,12 +1395,12 @@
             }
             const activeKf = track.keyframes[i];
             const song = owningSong(activeKf);
-            const minBeat = Math.max(
-              i > 0 ? track.keyframes[i - 1].time.beat + 0.05 : 0,
-              song ? songZeroBeat(song) : 0,
+            const { minBeat, maxBeat } = keyframeDragBounds(
+              song,
+              i > 0 ? track.keyframes[i - 1].time.beat : undefined,
+              i + 1 < track.keyframes.length ? track.keyframes[i + 1].time.beat : undefined,
+              maxBeats,
             );
-            const maxBeat =
-              i + 1 < track.keyframes.length ? track.keyframes[i + 1].time.beat - 0.05 : maxBeats;
 
             draggingKf = {
               mode: 'keyframe',
@@ -1160,8 +1424,7 @@
 
       // 2. Hit-test curve segments to insert an intermediate keyframe. Only with an effect
       // selected: with none, a click on a song whose curves cross it selects the song.
-      const effectSelected = projectStore.activeManipulation !== 'all';
-      for (const spec of effectSelected ? specs : []) {
+      for (const spec of !mod && projectStore.activeManipulation !== 'all' ? specs : []) {
         const track = projectStore.snapshot.compiled.automations.find((a) =>
           spec.matches(a.target, deckId),
         );
@@ -1172,9 +1435,12 @@
           const k1 = track.keyframes[i + 1];
 
           if (distToCurve(x, y, spec, y0, laneH, k0, k1, pxPerBeat) < 9) {
-            const minBeat = k0.time.beat + 0.05;
-            const maxBeat = k1.time.beat - 0.05;
-            const beat = Math.max(minBeat, Math.min(maxBeat, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
+            const bounds = effectPlacementBounds(spec.kind, deckId, rawBeat, placements, maxBeats);
+            if (!bounds) continue;
+            const minBeat = Math.max(k0.time.beat + 0.05, bounds.minBeat);
+            const maxBeat = Math.min(k1.time.beat - 0.05, bounds.maxBeat);
+            if (minBeat > maxBeat) continue;
+            const beat = Math.max(minBeat, Math.min(maxBeat, uiStore.snapBeat(rawBeat, e.altKey)));
             const norm = yToNorm(y0, laneH, y);
 
             draggingKf = {
@@ -1193,22 +1459,47 @@
           }
         }
       }
+    }
 
-      // 3. Create 1st or 2nd point on empty lane when a specific effect is selected
-      if (effectSelected) {
+    // 2b. Resize all decks together when grabbing any deck's bottom border.
+    const boundaryIdx = hitDeckBoundary(y, decks.length, laneH);
+    if (boundaryIdx !== null) {
+      draggingDeckHeight = {
+        boundaryIdx,
+        startY: e.clientY,
+        startHeight: laneH,
+        wasCustom: uiStore.laneHeightCustom,
+      };
+      uiStore.laneResizing = true;
+      return;
+    }
+
+    for (let idx = 0; idx < decks.length; idx++) {
+      const deckId = decks[idx];
+      const y0 = idx * laneH;
+      if (y < y0 || y > y0 + laneH) continue;
+
+      // 3. Create 1st or 2nd point on a song (or anywhere for tempo) when an effect is selected
+      if (!mod && projectStore.activeManipulation !== 'all' && !projectStore.loopSelectMode) {
         const spec = specs[0];
         const existing = spec
           ? projectStore.snapshot.compiled.automations.find((a) => spec.matches(a.target, deckId))
           : undefined;
-        if (spec && (!existing || existing.keyframes.length < 2) && !projectStore.loopSelectMode) {
-          const beat = Math.max(0, Math.min(maxBeats, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
+        const bounds = spec
+          ? canDrawInitialPoints(spec.kind, existing, placements, deckId, rawBeat, maxBeats)
+          : null;
+        if (spec && bounds) {
+          const beat = Math.max(
+            bounds.minBeat,
+            Math.min(bounds.maxBeat, uiStore.snapBeat(rawBeat, e.altKey)),
+          );
           const norm = yToNorm(y0, laneH, y);
           draggingKf = {
             mode: 'line',
             deckId,
             spec,
-            minBeat: 0,
-            maxBeat: maxBeats,
+            minBeat: bounds.minBeat,
+            maxBeat: bounds.maxBeat,
             beat,
             norm,
             startX: x,
@@ -1223,18 +1514,38 @@
       const clipTop = y0 + CLIP_PAD_Y;
       const clipBottom = y0 + laneH - CLIP_PAD_Y;
       if (y >= clipTop && y <= clipBottom) {
-        const placements = projectStore.snapshot.compiled.placements.filter(
-          (p) => p.deck === deckId,
-        );
-        for (const p of placements) {
+        const deckPlacements = placements.filter((p) => p.deck === deckId);
+        for (const p of deckPlacements) {
           const x0 = beatToX(p.set_start_beat, pxPerBeat);
           const w = p.duration_beats * pxPerBeat;
           if (x >= x0 && x <= x0 + w) {
-            projectStore.selectedPlacementId = p.id;
             uiStore.selectedKeyframe = null;
+            const wasSelected = projectStore.isPlacementSelected(p.id);
+
+            if (mod) {
+              const toggleOnRelease = wasSelected;
+              if (!wasSelected) {
+                projectStore.selectPlacement(p.id, 'add');
+              }
+              const clickBeat = xToBeat(x, pxPerBeat);
+              draggingPlacement = {
+                placement: p,
+                selectedIds: [...projectStore.selectedPlacementIds],
+                toggleOnRelease,
+                modPressed: true,
+                targetDeck: p.deck,
+                grabOffsetBeats: clickBeat - p.set_start_beat,
+                beat: p.set_start_beat,
+                startX: x,
+                startY: y,
+                hasDragged: false,
+              };
+              return;
+            }
 
             // Drag existing Loop Region left/right handle if present on this clip
             if (projectStore.loopRegion && projectStore.loopRegion.placementId === p.id) {
+              projectStore.selectPlacement(p.id, 'replace');
               const lx0 = beatToX(projectStore.loopRegion.startBeat, pxPerBeat);
               const lx1 = beatToX(projectStore.loopRegion.endBeat, pxPerBeat);
               if (Math.abs(x - lx0) < 8) {
@@ -1258,6 +1569,7 @@
             }
 
             if (projectStore.loopSelectMode) {
+              projectStore.selectPlacement(p.id, 'replace');
               const pEnd = p.set_start_beat + p.duration_beats;
               const anchor = Math.max(
                 p.set_start_beat,
@@ -1281,11 +1593,12 @@
               asset && asset.sample_rate > 0
                 ? (asset.beatgrid.first_downbeat_sec * asset.beatgrid.bpm) / 60
                 : 0;
-            const minFullBeat = Math.max(0, p.set_start_beat - p.track_cue_in_beat);
+            const minFullBeat = Math.max(0, p.set_start_beat - (p.track_cue_in_beat + downbeatBeats));
             const maxFullBeat =
               p.set_start_beat + Math.max(p.duration_beats, totalTrackBeats - downbeatBeats - p.track_cue_in_beat);
 
             if (Math.abs(x - x0) < 8) {
+              projectStore.selectPlacement(p.id, 'replace');
               draggingTrim = {
                 placement: p,
                 side: 'left',
@@ -1299,6 +1612,7 @@
               return;
             }
             if (Math.abs(x - (x0 + w)) < 8) {
+              projectStore.selectPlacement(p.id, 'replace');
               draggingTrim = {
                 placement: p,
                 side: 'right',
@@ -1312,9 +1626,15 @@
               return;
             }
 
+            if (!wasSelected) {
+              projectStore.selectPlacement(p.id, 'replace');
+            }
             const clickBeat = xToBeat(x, pxPerBeat);
             draggingPlacement = {
               placement: p,
+              selectedIds: [...projectStore.selectedPlacementIds],
+              toggleOnRelease: false,
+              modPressed: false,
               targetDeck: p.deck,
               grabOffsetBeats: clickBeat - p.set_start_beat,
               beat: p.set_start_beat,
@@ -1328,8 +1648,8 @@
       }
     }
 
-    // Clicked empty lane background: deselect clip & keyframe, seek playhead
-    projectStore.selectedPlacementId = null;
+    // Clicked empty lane background: deselect clip(s) & keyframe, seek playhead
+    projectStore.clearPlacementSelection();
     uiStore.selectedKeyframe = null;
     const beat = Math.max(0, Math.min(maxBeats, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
     await projectStore.seekToBeat(beat);
@@ -1351,6 +1671,18 @@
         beat: Math.max(0, Math.min(uiStore.totalBeats(), uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey))),
         deck: Math.max(0, Math.min(decks.length - 1, Math.floor(y / laneH))),
       };
+      return;
+    }
+
+    if (draggingDeckHeight) {
+      uiStore.setLaneHeight(
+        draggedDeckHeight(
+          draggingDeckHeight.startHeight,
+          e.clientY - draggingDeckHeight.startY,
+          draggingDeckHeight.boundaryIdx,
+        ),
+      );
+      hoverCursor = 'row-resize';
       return;
     }
 
@@ -1389,7 +1721,7 @@
         const endBeat = p.set_start_beat + p.duration_beats;
         const clampedStart = Math.max(0, Math.min(endBeat - 0.0625, snappedBeat));
         const delta = clampedStart - p.set_start_beat;
-        const nextCue = Math.max(0, p.track_cue_in_beat + delta);
+        const nextCue = Math.max(-downbeatBeats, p.track_cue_in_beat + delta);
         const actualDelta = nextCue - p.track_cue_in_beat;
         draggingTrim = {
           ...draggingTrim,
@@ -1419,11 +1751,14 @@
     }
 
     if (!draggingKf) {
-      // A crosshair means a click draws; with no effect selected a click only selects or seeks.
+      // A crosshair means a click draws (over a song for deck effects, anywhere for tempo).
       const effectSelected = projectStore.activeManipulation !== 'all';
-      const base: typeof hoverCursor = effectSelected ? 'crosshair' : 'default';
+      const base: typeof hoverCursor = 'default';
       let nextCursor: typeof hoverCursor = base;
       const decks = projectStore.snapshot.compiled.decks;
+      const placements = projectStore.snapshot.compiled.placements;
+      const rawBeat = xToBeat(x, pxPerBeat);
+      const maxBeats = uiStore.totalBeats();
       const specs = visibleSpecs();
       for (let idx = 0; idx < decks.length; idx++) {
         const y0 = idx * laneH;
@@ -1444,7 +1779,10 @@
           for (let i = 0; effectSelected && i < track.keyframes.length - 1; i++) {
             const k0 = track.keyframes[i];
             const k1 = track.keyframes[i + 1];
-            if (distToCurve(x, y, spec, y0, laneH, k0, k1, pxPerBeat) < 9) {
+            if (
+              distToCurve(x, y, spec, y0, laneH, k0, k1, pxPerBeat) < 9 &&
+              effectPlacementBounds(spec.kind, decks[idx], rawBeat, placements, maxBeats)
+            ) {
               nextCursor = 'ns-resize';
               break;
             }
@@ -1452,13 +1790,29 @@
           if (nextCursor !== base) break;
         }
 
-        // A selected effect with fewer than 2 points on this lane draws even over a song.
+        if (nextCursor === base && hitDeckBoundary(y, decks.length, laneH) !== null) {
+          nextCursor = 'row-resize';
+          break;
+        }
+
+        // A selected effect with fewer than 2 points on this target draws only where valid.
+        const laneHit = y >= y0 && y <= y0 + laneH;
+        const spec0 = specs[0];
+        const track0 = spec0
+          ? projectStore.snapshot.compiled.automations.find((a) => spec0.matches(a.target, decks[idx]))
+          : undefined;
         const drawsHere =
           effectSelected &&
           !projectStore.loopSelectMode &&
-          specs.length > 0 &&
-          (projectStore.snapshot.compiled.automations.find((a) => specs[0].matches(a.target, decks[idx]))
-            ?.keyframes.length ?? 0) < 2;
+          laneHit &&
+          spec0 !== undefined &&
+          canDrawInitialPoints(spec0.kind, track0, placements, decks[idx], rawBeat, maxBeats) !==
+            null;
+
+        if (nextCursor === base && drawsHere) {
+          nextCursor = 'crosshair';
+          break;
+        }
 
         if (
           nextCursor === base &&
@@ -1466,10 +1820,8 @@
           y >= y0 + CLIP_PAD_Y &&
           y <= y0 + laneH - CLIP_PAD_Y
         ) {
-          const placements = projectStore.snapshot.compiled.placements.filter(
-            (p) => p.deck === decks[idx],
-          );
-          for (const p of placements) {
+          const deckPlacements = placements.filter((p) => p.deck === decks[idx]);
+          for (const p of deckPlacements) {
             const x0 = beatToX(p.set_start_beat, pxPerBeat);
             const w = p.duration_beats * pxPerBeat;
             if (x >= x0 && x <= x0 + w) {
@@ -1504,6 +1856,13 @@
   async function handleLanesPointerUp(e: PointerEvent) {
     if (lanesCanvasEl && lanesCanvasEl.hasPointerCapture(e.pointerId)) {
       lanesCanvasEl.releasePointerCapture(e.pointerId);
+    }
+
+    if (draggingDeckHeight) {
+      draggingDeckHeight = null;
+      uiStore.laneResizing = false;
+      uiStore.setLaneHeight(uiStore.laneHeight, true);
+      return;
     }
 
     if (draggingClear) {
@@ -1554,22 +1913,34 @@
     if (draggingPlacement) {
       const committed = draggingPlacement;
       draggingPlacement = null;
-      if (committed.hasDragged) {
-        await projectStore.movePlacement(
-          committed.placement.id,
-          committed.targetDeck,
+      if (committed.hasDragged && projectStore.snapshot) {
+        const synced = computeSyncedMoves(
+          committed.placement,
           committed.beat,
+          committed.targetDeck,
+          projectStore.snapshot.compiled.placements,
+          committed.selectedIds,
+          projectStore.snapshot.compiled.decks,
         );
-      } else if (lanesCanvasEl) {
-        const rect = lanesCanvasEl.getBoundingClientRect();
-        const beat = Math.max(
-          0,
-          Math.min(
-            uiStore.totalBeats(),
-            uiStore.snapBeat(xToBeat(e.clientX - rect.left, rect.width / uiStore.visibleBeats), e.altKey),
-          ),
-        );
-        await projectStore.seekToBeat(beat);
+        await projectStore.movePlacements(synced.moves);
+      } else if (committed.toggleOnRelease) {
+        projectStore.selectPlacement(committed.placement.id, 'toggle');
+      } else if (!committed.modPressed) {
+        projectStore.selectPlacement(committed.placement.id, 'replace');
+        if (lanesCanvasEl) {
+          const rect = lanesCanvasEl.getBoundingClientRect();
+          const beat = Math.max(
+            0,
+            Math.min(
+              uiStore.totalBeats(),
+              uiStore.snapBeat(
+                xToBeat(e.clientX - rect.left, rect.width / uiStore.visibleBeats),
+                e.altKey,
+              ),
+            ),
+          );
+          await projectStore.seekToBeat(beat);
+        }
       }
       return;
     }
@@ -1652,6 +2023,11 @@
         }
       }
     }
+
+    if (e.type === 'dblclick' && hitDeckBoundary(y, decks.length, laneH) !== null) {
+      e.preventDefault();
+      uiStore.resetLaneHeight(scrollWrapEl?.clientHeight, decks.length);
+    }
   }
 
   async function handleColdNew() {
@@ -1704,6 +2080,7 @@
   <div bind:this={scrollWrapEl} class="decks-scroll scroller">
     <DeckHeaderColumn />
     <div bind:this={lanesStageEl} class="lanes-stage">
+      <canvas bind:this={glCanvasEl} class="lanes-gl-canvas" aria-hidden="true"></canvas>
       <canvas
         bind:this={lanesCanvasEl}
         class="lanes-canvas"
@@ -1711,10 +2088,12 @@
         onpointerdown={handleLanesPointerDown}
         onpointermove={handleLanesPointerMove}
         onpointerup={handleLanesPointerUp}
+        onpointercancel={handleLanesPointerUp}
         onpointerleave={() => (uiStore.hoverBeat = null)}
         oncontextmenu={deleteKeyframeAtPointer}
         ondblclick={deleteKeyframeAtPointer}
       ></canvas>
+      <canvas bind:this={overlayCanvasEl} class="lanes-overlay-canvas" aria-hidden="true"></canvas>
 
       {#if !projectStore.snapshot}
         <div class="onboarding-card">
@@ -1809,16 +2188,39 @@
   .lanes-stage {
     flex: 1;
     min-width: 0;
+    height: max-content;
+    min-height: 100%;
     position: relative;
   }
 
-  .lanes-canvas {
+  .lanes-gl-canvas,
+  .lanes-overlay-canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
     width: 100%;
     display: block;
+    pointer-events: none;
+  }
+
+  .lanes-gl-canvas {
+    z-index: 0;
+  }
+
+  .lanes-canvas {
+    position: relative;
+    width: 100%;
+    display: block;
+    z-index: 1;
+  }
+
+  .lanes-overlay-canvas {
+    z-index: 2;
   }
 
   .onboarding-card {
     position: absolute;
+    z-index: 3;
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);

@@ -143,6 +143,9 @@ pub struct TrackPlacement {
     pub set_start_beat: f64,
     pub track_cue_in_beat: f64,
     pub duration_beats: f64,
+    /// Optional target playback BPM override for this song (`None` inherits Master `initial_bpm`).
+    #[serde(default)]
+    pub target_bpm: Option<f64>,
     pub pitch_mode: PitchMode,
     pub sync_mode: SyncMode,
     pub gain_trim_db: f64,
@@ -214,6 +217,8 @@ pub struct CompiledMix {
     pub target_lufs: f64,
     pub true_peak_ceiling_db: f64,
     pub tempo_mode: TempoMode,
+    #[serde(default = "default_initial_bpm")]
+    pub initial_bpm: f64,
     #[serde(default = "default_echo_beats")]
     pub default_echo_beats: f64,
     #[serde(default)]
@@ -227,6 +232,10 @@ pub struct CompiledMix {
     pub markers: Vec<TracklistMarker>,
 }
 
+fn default_initial_bpm() -> f64 {
+    128.0
+}
+
 impl Default for CompiledMix {
     fn default() -> Self {
         Self {
@@ -234,6 +243,7 @@ impl Default for CompiledMix {
             target_lufs: -14.0,
             true_peak_ceiling_db: -1.0,
             tempo_mode: TempoMode::AutoCrossfade,
+            initial_bpm: 124.0,
             default_echo_beats: 0.75,
             fx_defaults: FxDefaults::default(),
             decks: vec!["A".to_string(), "B".to_string()],

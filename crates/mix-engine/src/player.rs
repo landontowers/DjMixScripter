@@ -1,6 +1,5 @@
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -9,6 +8,63 @@ use mix_dsp::{StreamResampler, resample_stereo};
 use mix_types::MixError;
 
 use crate::renderer::{MixPlaybackEngine, RenderedAudio};
+
+/// Wait-free single-producer single-consumer stereo ring buffer (`AtomicU64` slots, zero `unsafe`).
+struct SpscStereoRing {
+    slots: Box<[AtomicU64]>,
+    mask: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+impl SpscStereoRing {
+    fn new(pow2_cap: usize) -> Self {
+        assert!(pow2_cap.is_power_of_two() && pow2_cap >= 2);
+        let slots = (0..pow2_cap).map(|_| AtomicU64::new(0)).collect();
+        Self {
+            slots,
+            mask: pow2_cap - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.head
+            .load(Ordering::Acquire)
+            .wrapping_sub(self.tail.load(Ordering::Acquire))
+    }
+
+    fn push_slice(&self, left: &[f64], right: &[f64]) -> usize {
+        let mut h = self.head.load(Ordering::Relaxed);
+        let t = self.tail.load(Ordering::Acquire);
+        let free = self.mask - h.wrapping_sub(t);
+        let n = left.len().min(right.len()).min(free);
+        for i in 0..n {
+            let l = (left[i] as f32).to_bits() as u64;
+            let r = (right[i] as f32).to_bits() as u64;
+            self.slots[h & self.mask].store(l | (r << 32), Ordering::Relaxed);
+            h = h.wrapping_add(1);
+        }
+        self.head.store(h, Ordering::Release);
+        n
+    }
+
+    #[inline]
+    fn pop(&self) -> Option<(f32, f32)> {
+        let t = self.tail.load(Ordering::Relaxed);
+        let h = self.head.load(Ordering::Acquire);
+        if t == h {
+            return None;
+        }
+        let packed = self.slots[t & self.mask].load(Ordering::Relaxed);
+        self.tail.store(t.wrapping_add(1), Ordering::Release);
+        let l = f32::from_bits(packed as u32);
+        let r = f32::from_bits((packed >> 32) as u32);
+        Some((l, r))
+    }
+}
 
 /// Non-blocking live-streaming audio preview transport for GUI/interactive playback.
 pub struct PreviewTransport {
@@ -39,7 +95,7 @@ impl PreviewTransport {
         let mix_frames_per_device_frame = sample_rate as f64 / device_rate as f64;
 
         const RING_CAP: usize = 16_384; // ~370 ms buffer at 44.1 kHz
-        let ring = Arc::new(Mutex::new(VecDeque::<(f32, f32)>::with_capacity(RING_CAP)));
+        let ring = Arc::new(SpscStereoRing::new(RING_CAP));
 
         let cursor = Arc::new(AtomicUsize::new(0));
         let paused = Arc::new(AtomicBool::new(false));
@@ -48,15 +104,12 @@ impl PreviewTransport {
         let finished = Arc::new(AtomicBool::new(false));
 
         // Pre-fill 2 blocks (~23 ms) so audio starts instantaneously
-        {
-            let mut q = ring.lock().unwrap();
-            for _ in 0..2 {
-                if let Ok(Some((l, r, _))) = engine.next_block() {
-                    feeder.push(&mut q, l, r)?;
-                } else {
-                    finished.store(true, Ordering::Relaxed);
-                    break;
-                }
+        for _ in 0..2 {
+            if let Ok(Some((l, r, _))) = engine.next_block() {
+                feeder.push(&ring, l, r)?;
+            } else {
+                finished.store(true, Ordering::Relaxed);
+                break;
             }
         }
 
@@ -69,16 +122,14 @@ impl PreviewTransport {
             .name("mix-live-audio".into())
             .spawn(move || {
                 while !stopped_prod.load(Ordering::Relaxed) {
-                    let current_len = { ring_prod.lock().unwrap().len() };
-                    if current_len >= RING_CAP - 1024 {
+                    if ring_prod.len() >= RING_CAP - 1024 {
                         std::thread::sleep(Duration::from_millis(5));
                         continue;
                     }
 
                     match engine.next_block() {
                         Ok(Some((l, r, _))) => {
-                            let mut q = ring_prod.lock().unwrap();
-                            if feeder.push(&mut q, l, r).is_err() {
+                            if feeder.push(&ring_prod, l, r).is_err() {
                                 finished_prod.store(true, Ordering::Relaxed);
                                 break;
                             }
@@ -116,10 +167,9 @@ impl PreviewTransport {
                         data.fill(0.0);
                         return;
                     }
-                    let mut q = ring_cb.lock().unwrap();
                     let mut advanced = 0usize;
                     for f in 0..frames_needed {
-                        if let Some((l, r)) = q.pop_front() {
+                        if let Some((l, r)) = ring_cb.pop() {
                             write_frame(data, f, channels, l, r);
                             advanced += 1;
                         } else {
@@ -236,7 +286,7 @@ impl RingFeeder {
 
     fn push(
         &mut self,
-        ring: &mut VecDeque<(f32, f32)>,
+        ring: &SpscStereoRing,
         left: &[f64],
         right: &[f64],
     ) -> Result<(), MixError> {
@@ -244,8 +294,35 @@ impl RingFeeder {
             Some(rs) => rs.process(left, right)?,
             None => (left, right),
         };
-        ring.extend(left.iter().zip(right).map(|(&l, &r)| (l as f32, r as f32)));
+        ring.push_slice(left, right);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spsc_ring_handles_wraparound_and_backpressure() {
+        let ring = SpscStereoRing::new(8); // holds 7 items
+        assert_eq!(ring.pop(), None);
+
+        let l = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let r = [-1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0, -8.0];
+        assert_eq!(ring.push_slice(&l, &r), 7);
+        assert_eq!(ring.len(), 7);
+        for i in 0..5 {
+            assert_eq!(ring.pop(), Some((l[i] as f32, r[i] as f32)));
+        }
+
+        // Push across index wraparound
+        assert_eq!(ring.push_slice(&[9.0, 10.0, 11.0], &[-9.0, -10.0, -11.0]), 3);
+        let mut out = Vec::new();
+        while let Some(v) = ring.pop() {
+            out.push(v);
+        }
+        assert_eq!(out, vec![(6.0, -6.0), (7.0, -7.0), (9.0, -9.0), (10.0, -10.0), (11.0, -11.0)]);
     }
 }
 

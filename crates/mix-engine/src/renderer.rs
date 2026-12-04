@@ -43,9 +43,15 @@ enum DeckStretcher {
 
 struct ActivePlacement {
     source: Arc<DecodedFlac>,
-    src_cursor: f64,
+    src_cursor: i64,
     stretcher: DeckStretcher,
     lufs_gain: f64,
+    block_size: usize,
+    scratch_l: Vec<f64>,
+    scratch_r: Vec<f64>,
+    pending_l: Vec<f64>,
+    pending_r: Vec<f64>,
+    pending_pos: usize,
 }
 
 impl ActivePlacement {
@@ -69,16 +75,149 @@ impl ActivePlacement {
         let gain_db = (target_lufs - track_lufs) + placement.gain_trim_db;
         Ok(Self {
             source,
-            src_cursor: 0.0,
+            src_cursor: 0,
             stretcher,
             lufs_gain: db_to_lin(gain_db),
+            block_size,
+            scratch_l: vec![0.0_f64; block_size.max(2048)],
+            scratch_r: vec![0.0_f64; block_size.max(2048)],
+            pending_l: Vec::with_capacity(block_size * 2),
+            pending_r: Vec::with_capacity(block_size * 2),
+            pending_pos: 0,
         })
     }
 
-    fn seek_to_source_beat(&mut self, source_beat: f64, native_bpm: f64, first_downbeat_sec: f64) {
+    /// Seeks to `source_beat` and pre-primes / compensates internal stretcher group delay so the
+    /// very next sample yielded by `pull_block` aligns with `source_beat` to < 1 ms.
+    fn seek_to_source_beat(
+        &mut self,
+        source_beat: f64,
+        native_bpm: f64,
+        first_downbeat_sec: f64,
+        ratio: f64,
+    ) -> Result<(), MixError> {
         let sec = first_downbeat_sec + (source_beat * 60.0 / native_bpm.max(1.0));
-        let sample = (sec * self.source.info.sample_rate as f64).max(0.0);
-        self.src_cursor = sample;
+        let target_sample = (sec * self.source.info.sample_rate as f64).round().max(0.0) as i64;
+        self.pending_l.clear();
+        self.pending_r.clear();
+        self.pending_pos = 0;
+
+        match &mut self.stretcher {
+            DeckStretcher::KeyLock(rb) => {
+                rb.reset();
+                rb.set_time_ratio(ratio);
+                let start_pad = rb.preferred_start_pad() as i64;
+                let mut to_discard = rb.start_delay();
+                // Pre-roll from `start_pad` samples before `target_sample` (zero-padded if < 0)
+                // so the initial analysis window is centered cleanly at `target_sample`.
+                self.src_cursor = target_sample - start_pad;
+
+                while to_discard > 0 {
+                    let req = rb.samples_required().clamp(64, 512);
+                    if self.scratch_l.len() < req {
+                        self.scratch_l.resize(req, 0.0);
+                        self.scratch_r.resize(req, 0.0);
+                    }
+                    read_source_slice_signed(
+                        &self.source,
+                        &mut self.src_cursor,
+                        &mut self.scratch_l[..req],
+                        &mut self.scratch_r[..req],
+                    );
+                    rb.process(&self.scratch_l[..req], &self.scratch_r[..req], false);
+
+                    while rb.available() > 0 {
+                        let avail = rb.available();
+                        if to_discard > 0 {
+                            let discard_now = avail.min(to_discard).min(self.scratch_l.len());
+                            let got = rb.retrieve(
+                                &mut self.scratch_l[..discard_now],
+                                &mut self.scratch_r[..discard_now],
+                            );
+                            if got == 0 {
+                                break;
+                            }
+                            to_discard -= got;
+                        } else {
+                            let old_len = self.pending_l.len();
+                            self.pending_l.resize(old_len + avail, 0.0);
+                            self.pending_r.resize(old_len + avail, 0.0);
+                            let got = rb.retrieve(
+                                &mut self.pending_l[old_len..],
+                                &mut self.pending_r[old_len..],
+                            );
+                            self.pending_l.truncate(old_len + got);
+                            self.pending_r.truncate(old_len + got);
+                            if got == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            DeckStretcher::Vinyl(resampler) => {
+                resampler.reset();
+                resampler.set_resample_ratio(ratio)?;
+                let mut to_discard = resampler.output_delay();
+                self.src_cursor = target_sample;
+
+                while to_discard > 0 {
+                    let need = resampler.input_frames_next();
+                    if self.scratch_l.len() < need {
+                        self.scratch_l.resize(need, 0.0);
+                        self.scratch_r.resize(need, 0.0);
+                    }
+                    read_source_slice_signed(
+                        &self.source,
+                        &mut self.src_cursor,
+                        &mut self.scratch_l[..need],
+                        &mut self.scratch_r[..need],
+                    );
+                    let mut tmp_l = vec![0.0_f64; self.block_size];
+                    let mut tmp_r = vec![0.0_f64; self.block_size];
+                    resampler.process_block(
+                        &self.scratch_l[..need],
+                        &self.scratch_r[..need],
+                        &mut tmp_l,
+                        &mut tmp_r,
+                    )?;
+                    let skip = to_discard.min(self.block_size);
+                    to_discard -= skip;
+                    if skip < self.block_size {
+                        self.pending_l.extend_from_slice(&tmp_l[skip..]);
+                        self.pending_r.extend_from_slice(&tmp_r[skip..]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_pending_slices(
+        pending_l: &mut Vec<f64>,
+        pending_r: &mut Vec<f64>,
+        pending_pos: &mut usize,
+        out_l: &mut [f64],
+        out_r: &mut [f64],
+        produced: &mut usize,
+    ) {
+        let avail = pending_l.len().saturating_sub(*pending_pos);
+        if avail == 0 {
+            return;
+        }
+        let want = out_l.len() - *produced;
+        let take = avail.min(want);
+        out_l[*produced..*produced + take]
+            .copy_from_slice(&pending_l[*pending_pos..*pending_pos + take]);
+        out_r[*produced..*produced + take]
+            .copy_from_slice(&pending_r[*pending_pos..*pending_pos + take]);
+        *pending_pos += take;
+        *produced += take;
+        if *pending_pos >= pending_l.len() {
+            pending_l.clear();
+            pending_r.clear();
+            *pending_pos = 0;
+        }
     }
 
     fn pull_block(
@@ -87,13 +226,20 @@ impl ActivePlacement {
         out_l: &mut [f64],
         out_r: &mut [f64],
     ) -> Result<(), MixError> {
-        let frames = out_l.len();
+        let frames = out_l.len().min(out_r.len());
+        let mut produced = 0usize;
+        Self::drain_pending_slices(
+            &mut self.pending_l,
+            &mut self.pending_r,
+            &mut self.pending_pos,
+            out_l,
+            out_r,
+            &mut produced,
+        );
+
         match &mut self.stretcher {
             DeckStretcher::KeyLock(rb) => {
                 rb.set_time_ratio(ratio);
-                let mut produced = 0;
-                let mut tmp_l = vec![0.0_f64; 512];
-                let mut tmp_r = vec![0.0_f64; 512];
 
                 while produced < frames {
                     let avail = rb.available();
@@ -110,26 +256,65 @@ impl ActivePlacement {
                     }
 
                     let req = rb.samples_required().clamp(64, 512);
-                    read_source_slice(
+                    if self.scratch_l.len() < req {
+                        self.scratch_l.resize(req, 0.0);
+                        self.scratch_r.resize(req, 0.0);
+                    }
+                    read_source_slice_signed(
                         &self.source,
                         &mut self.src_cursor,
-                        &mut tmp_l[..req],
-                        &mut tmp_r[..req],
+                        &mut self.scratch_l[..req],
+                        &mut self.scratch_r[..req],
                     );
-                    rb.process(&tmp_l[..req], &tmp_r[..req], false);
+                    rb.process(&self.scratch_l[..req], &self.scratch_r[..req], false);
                 }
             }
             DeckStretcher::Vinyl(resampler) => {
                 resampler.set_resample_ratio(ratio)?;
-                let need = resampler.input_frames_next();
-                let mut in_l = vec![0.0_f64; need];
-                let mut in_r = vec![0.0_f64; need];
-                read_source_slice(&self.source, &mut self.src_cursor, &mut in_l, &mut in_r);
-                resampler.process_block(&in_l, &in_r, out_l, out_r)?;
+                while produced < frames {
+                    let need = resampler.input_frames_next();
+                    if self.scratch_l.len() < need {
+                        self.scratch_l.resize(need, 0.0);
+                        self.scratch_r.resize(need, 0.0);
+                    }
+                    read_source_slice_signed(
+                        &self.source,
+                        &mut self.src_cursor,
+                        &mut self.scratch_l[..need],
+                        &mut self.scratch_r[..need],
+                    );
+                    if frames - produced >= self.block_size {
+                        resampler.process_block(
+                            &self.scratch_l[..need],
+                            &self.scratch_r[..need],
+                            &mut out_l[produced..produced + self.block_size],
+                            &mut out_r[produced..produced + self.block_size],
+                        )?;
+                        produced += self.block_size;
+                    } else {
+                        self.pending_l.resize(self.block_size, 0.0);
+                        self.pending_r.resize(self.block_size, 0.0);
+                        self.pending_pos = 0;
+                        resampler.process_block(
+                            &self.scratch_l[..need],
+                            &self.scratch_r[..need],
+                            &mut self.pending_l,
+                            &mut self.pending_r,
+                        )?;
+                        Self::drain_pending_slices(
+                            &mut self.pending_l,
+                            &mut self.pending_r,
+                            &mut self.pending_pos,
+                            out_l,
+                            out_r,
+                            &mut produced,
+                        );
+                    }
+                }
             }
         }
 
-        for (l, r) in out_l.iter_mut().zip(out_r.iter_mut()) {
+        for (l, r) in out_l[..frames].iter_mut().zip(out_r[..frames].iter_mut()) {
             *l *= self.lufs_gain;
             *r *= self.lufs_gain;
         }
@@ -137,25 +322,25 @@ impl ActivePlacement {
     }
 }
 
-fn read_source_slice(
+fn read_source_slice_signed(
     src: &DecodedFlac,
-    cursor: &mut f64,
+    cursor: &mut i64,
     out_l: &mut [f64],
     out_r: &mut [f64],
 ) {
-    let start = *cursor as usize;
-    let total = src.left.len();
+    let start = *cursor;
+    let total = src.left.len() as i64;
     for i in 0..out_l.len() {
-        let idx = start + i;
-        if idx < total {
-            out_l[i] = src.left[idx];
-            out_r[i] = src.right[idx];
+        let idx = start + i as i64;
+        if idx >= 0 && idx < total {
+            out_l[i] = src.left[idx as usize];
+            out_r[i] = src.right[idx as usize];
         } else {
             out_l[i] = 0.0;
             out_r[i] = 0.0;
         }
     }
-    *cursor += out_l.len() as f64;
+    *cursor += out_l.len() as i64;
 }
 
 /// Computes the total duration in beats of a `CompiledMix`.
@@ -300,7 +485,6 @@ impl MixPlaybackEngine {
         let sr = self.mix.sample_rate;
         let block_end_sample = self.cursor_sample + self.block_size as u64;
         let b0 = self.mix.tempo_map.sample_to_beat(self.cursor_sample as f64, sr);
-        let b1 = self.mix.tempo_map.sample_to_beat(block_end_sample as f64, sr);
         let mid_sample = self.cursor_sample + (self.block_size as u64 / 2);
         let mid_beat = self.mix.tempo_map.sample_to_beat(mid_sample as f64, sr);
         let inst_bpm = self.mix.tempo_map.bpm_at_beat(mid_beat);
@@ -341,8 +525,17 @@ impl MixPlaybackEngine {
                 continue;
             }
             let p_end = p.set_start_beat + p.duration_beats;
-            if b1 < p.set_start_beat || b0 >= p_end {
+            let exact_start_sample = self.mix.tempo_map.beat_to_sample(p.set_start_beat, sr).round() as u64;
+            let exact_end_sample = self.mix.tempo_map.beat_to_sample(p_end, sr).round() as u64;
+            if block_end_sample <= exact_start_sample || self.cursor_sample >= exact_end_sample {
                 self.active.remove(&p.id);
+                continue;
+            }
+            let start_offset = exact_start_sample.saturating_sub(self.cursor_sample) as usize;
+            let end_offset =
+                (exact_end_sample.saturating_sub(self.cursor_sample) as usize).min(self.block_size);
+            let valid_frames = end_offset.saturating_sub(start_offset);
+            if valid_frames == 0 {
                 continue;
             }
 
@@ -370,45 +563,65 @@ impl MixPlaybackEngine {
                     self.block_size,
                     ratio,
                 )?;
-                let elapsed_beats = (b0 - p.set_start_beat).max(0.0);
+                let elapsed_beats = if exact_start_sample > self.cursor_sample {
+                    0.0
+                } else {
+                    (b0 - p.set_start_beat).max(0.0)
+                };
                 ap.seek_to_source_beat(
                     p.track_cue_in_beat + elapsed_beats,
                     asset.beatgrid.bpm,
                     asset.beatgrid.first_downbeat_sec,
-                );
+                    ratio,
+                )?;
                 self.active.insert(p.id, ap);
             }
 
             let ap = self.active.get_mut(&p.id).unwrap();
-            ap.pull_block(ratio, &mut self.scratch_l, &mut self.scratch_r)?;
+            ap.pull_block(
+                ratio,
+                &mut self.scratch_l[..valid_frames],
+                &mut self.scratch_r[..valid_frames],
+            )?;
 
             if let Some(deck) = self.graph.decks.get_mut(&p.deck) {
-                for i in 0..self.block_size {
-                    deck.work_block.left[i] += self.scratch_l[i];
-                    deck.work_block.right[i] += self.scratch_r[i];
+                for i in 0..valid_frames {
+                    deck.work_block.left[start_offset + i] += self.scratch_l[i];
+                    deck.work_block.right[start_offset + i] += self.scratch_r[i];
                 }
             }
         }
 
-        self.graph.process_block();
+        self.graph.process_mix_only();
 
         if self.opts.click_track {
-            let beat_idx = b0.floor() as i64;
-            if beat_idx != self.prev_click_beat && b0 >= 0.0 {
+            let beat_idx = b0.ceil().max(0.0) as i64;
+            let beat_sample = self
+                .mix
+                .tempo_map
+                .beat_to_sample(beat_idx as f64, sr)
+                .round() as u64;
+            if beat_sample >= self.cursor_sample
+                && beat_sample < block_end_sample
+                && beat_idx != self.prev_click_beat
+            {
                 self.prev_click_beat = beat_idx;
+                let offset = (beat_sample - self.cursor_sample) as usize;
                 let is_downbeat = beat_idx.rem_euclid(4) == 0;
                 let freq = if is_downbeat { 1400.0 } else { 900.0 };
-                let click_len = 360.min(self.block_size);
+                let click_len = 360.min(self.block_size.saturating_sub(offset));
                 for i in 0..click_len {
                     let env = (-(i as f64) / 90.0).exp();
                     let s = 0.25
                         * env
                         * (2.0 * std::f64::consts::PI * freq * i as f64 / sr as f64).sin();
-                    self.graph.master_block.left[i] += s;
-                    self.graph.master_block.right[i] += s;
+                    self.graph.master_block.left[offset + i] += s;
+                    self.graph.master_block.right[offset + i] += s;
                 }
             }
         }
+
+        self.graph.limit_master();
 
         let take = (self.end_sample - self.cursor_sample).min(self.block_size as u64) as usize;
         self.cursor_sample = block_end_sample;
@@ -504,7 +717,11 @@ fn apply_automations(mix: &CompiledMix, sample: u64, graph: &mut AudioGraph) {
             }
             ParamTarget::DeckSend { deck, bus } => {
                 if let Some(ch) = graph.decks.get_mut(deck) {
-                    ch.sends.insert(bus.clone(), val);
+                    if let Some(slot) = ch.sends.get_mut(bus) {
+                        *slot = val;
+                    } else {
+                        ch.sends.insert(bus.clone(), val);
+                    }
                 }
             }
             ParamTarget::DeckInsertFx { deck, fx_id, param } => {
@@ -580,6 +797,7 @@ mod tests {
             set_start_beat: 0.0,
             track_cue_in_beat: 0.0,
             duration_beats: 32.0,
+            target_bpm: None,
             pitch_mode: PitchMode::KeyLock,
             sync_mode: SyncMode::Beatmatched,
             gain_trim_db: 0.0,
@@ -592,6 +810,7 @@ mod tests {
             set_start_beat: 16.0,
             track_cue_in_beat: 0.0,
             duration_beats: 48.0,
+            target_bpm: None,
             pitch_mode: PitchMode::VinylWarp,
             sync_mode: SyncMode::Beatmatched,
             gain_trim_db: 0.0,
@@ -681,6 +900,7 @@ mod tests {
             set_start_beat: 0.0,
             track_cue_in_beat: 0.0,
             duration_beats: 4.0,
+            target_bpm: None,
             pitch_mode: PitchMode::VinylWarp,
             sync_mode: SyncMode::Beatmatched,
             gain_trim_db: 0.0,
@@ -778,5 +998,136 @@ mod tests {
         // Let smoother settle after live reload.
         let _ = peak_of(&mut live_eng, 15);
         assert!(peak_of(&mut live_eng, 10) < 0.01, "live mix reload should mute deck A fader");
+    }
+
+    #[test]
+    fn beatmatched_decks_and_downbeats_align_to_measures() {
+        let sr = 48_000;
+        let pulse_track = |bpm: f64, downbeat_sec: f64, beats: usize| -> Arc<DecodedFlac> {
+            let total_sec = downbeat_sec + beats as f64 * 60.0 / bpm + 0.5;
+            let n = (total_sec * sr as f64).ceil() as usize;
+            let mut audio = vec![0.0_f64; n];
+            for b in 0..beats {
+                let s = ((downbeat_sec + b as f64 * 60.0 / bpm) * sr as f64).round() as usize;
+                for k in 0..2400 {
+                    if s + k < n {
+                        audio[s + k] += 0.6 * (-(k as f64) / 400.0).exp() * (2.0 * std::f64::consts::PI * 500.0 * k as f64 / sr as f64).sin();
+                    }
+                }
+            }
+            Arc::new(DecodedFlac {
+                info: mix_analysis::FlacInfo {
+                    sample_rate: sr,
+                    channels: 2,
+                    bits_per_sample: 24,
+                    total_samples: Some(n as u64),
+                },
+                left: audio.clone(),
+                right: audio,
+            })
+        };
+
+        // Deck A: 120 BPM with pre-downbeat intro, placed at beat 0 in KeyLock
+        // Deck B: 132 BPM with different pre-downbeat, placed mid-block at beat 8.125 (or 8.0) in KeyLock
+        let mut decoded = HashMap::new();
+        decoded.insert("t1".into(), pulse_track(120.0, 0.35, 32));
+        decoded.insert("t2".into(), pulse_track(132.0, 0.20, 24));
+
+        let mut mix = CompiledMix::default();
+        mix.tempo_map = mix_types::TempoMap::constant(128.0);
+        for (id, bpm, db) in [("t1", 120.0, 0.35), ("t2", 132.0, 0.20)] {
+            let n = decoded[id].left.len() as u64;
+            mix.tracks.insert(
+                id.into(),
+                mix_types::TrackAsset {
+                    id: id.into(),
+                    path: std::path::PathBuf::from(format!("{id}.flac")),
+                    duration_samples: n,
+                    sample_rate: sr,
+                    integrated_lufs: -14.0,
+                    beatgrid: mix_types::BeatGrid {
+                        bpm,
+                        first_downbeat_sec: db,
+                        time_signature: (4, 4),
+                        key: None,
+                        custom_beats_sec: None,
+                    },
+                },
+            );
+        }
+        mix.placements.push(TrackPlacement {
+            id: 1,
+            track_id: "t1".into(),
+            deck: "A".into(),
+            set_start_beat: 0.0,
+            track_cue_in_beat: 0.0,
+            duration_beats: 16.0,
+            target_bpm: None,
+            pitch_mode: PitchMode::KeyLock,
+            sync_mode: SyncMode::Beatmatched,
+            gain_trim_db: 0.0,
+            origin: None,
+        });
+        mix.placements.push(TrackPlacement {
+            id: 2,
+            track_id: "t2".into(),
+            deck: "B".into(),
+            set_start_beat: 8.125, // intentionally mid-block!
+            track_cue_in_beat: 0.0,
+            duration_beats: 8.0,
+            target_bpm: None,
+            pitch_mode: PitchMode::KeyLock,
+            sync_mode: SyncMode::Beatmatched,
+            gain_trim_db: 0.0,
+            origin: None,
+        });
+
+        let render_deck = |solo: &str| -> Vec<f64> {
+            let mut eng = MixPlaybackEngine::new(
+                mix.clone(),
+                decoded.clone(),
+                0.0,
+                Some(8.0),
+                RenderOptions {
+                    solo_deck: Some(solo.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some((l, _, n)) = eng.next_block().unwrap() {
+                out.extend_from_slice(&l[..n]);
+            }
+            out
+        };
+
+        let out_a = render_deck("A");
+        let out_b = render_deck("B");
+        let limiter_lookahead = (sr as f64 * 0.005).round() as usize; // 240 samples on master bus
+
+        // Compare true beat onset (first sample > 0.05 inside +/- 30ms window around expected beat)
+        let find_onset_near = |buf: &[f64], expected: usize| -> usize {
+            let lo = expected.saturating_sub(sr as usize / 33);
+            let hi = (expected + sr as usize / 33).min(buf.len());
+            (lo..hi)
+                .find(|&i| buf[i].abs() > 0.05)
+                .unwrap_or_else(|| panic!("no beat onset near sample {expected}"))
+        };
+
+        // Measure 1..4 on Deck A (120 BPM stretched to 128 BPM) must align within < 1 ms of beat_to_sample + limiter
+        for beat in [0.0, 4.0, 8.0, 12.0] {
+            let exp = mix.tempo_map.beat_to_sample(beat, sr).round() as usize + limiter_lookahead;
+            let got = find_onset_near(&out_a, exp);
+            let err = (got as isize - exp as isize).abs();
+            assert!(err < 48, "Deck A beat {beat} misaligned: expected {exp}, got {got} (err={err})");
+        }
+
+        // Deck B starting mid-block at 8.125 (132 BPM stretched to 128 BPM) must align to < 1 ms
+        for b_off in [0.0, 4.0] {
+            let exp = mix.tempo_map.beat_to_sample(8.125 + b_off, sr).round() as usize + limiter_lookahead;
+            let got = find_onset_near(&out_b, exp);
+            let err = (got as isize - exp as isize).abs();
+            assert!(err < 48, "Deck B beat {} misaligned: expected {exp}, got {got} (err={err})", 8.125 + b_off);
+        }
     }
 }

@@ -219,6 +219,8 @@ pub fn compile_script(
         mix.tracks.insert(t.id.clone(), asset);
     }
 
+    mix.initial_bpm = initial_bpm;
+
     // Pass 1: Flatten timeline statements & extract TempoMap ramps
     let base_ctx = EvalContext {
         vars: HashMap::new(),
@@ -317,31 +319,47 @@ pub fn compile_script(
 /// `(start_beat, end_beat, start_bpm, end_bpm, curve)`.
 type TempoRamp = (f64, f64, f64, f64, TempoCurveKind);
 
-/// The tempo the songs set in AutoCrossfade mode: the first song's BPM, then an S-curve ramp
-/// from each song's BPM to the next one's across every overlap where the two differ.
+/// The tempo the songs set in AutoCrossfade mode: Master `initial_bpm` by default, with any
+/// per-song `target_bpm` overrides smoothly auto-ramped from song to song.
 fn auto_crossfade_ramps(
     mix: &CompiledMix,
     initial_bpm: f64,
 ) -> (f64, Vec<TempoRamp>) {
     let mut ordered = mix.placements.clone();
-    ordered.sort_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat));
-    let bpm_of = |id: &str, fallback: f64| mix.tracks.get(id).map(|t| t.beatgrid.bpm).unwrap_or(fallback);
+    ordered.sort_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat).then(a.id.cmp(&b.id)));
+    let bpm_of = |p: &TrackPlacement| p.target_bpm.unwrap_or(initial_bpm);
     let first_bpm = ordered
         .first()
-        .map(|p| bpm_of(&p.track_id, initial_bpm))
+        .map(bpm_of)
         .unwrap_or(initial_bpm);
 
     let mut ramps = Vec::new();
+    let mut cursor_end = 0.0_f64;
     for pair in ordered.windows(2) {
         let (p1, p2) = (&pair[0], &pair[1]);
+        let bpm1 = bpm_of(p1);
+        let bpm2 = bpm_of(p2);
+        if (bpm1 - bpm2).abs() <= 0.01 {
+            continue;
+        }
+        let p1_end = p1.set_start_beat + p1.duration_beats;
+        let p2_end = p2.set_start_beat + p2.duration_beats;
         let overlap_start = p2.set_start_beat;
-        let overlap_end = (p1.set_start_beat + p1.duration_beats).min(p2.set_start_beat + p2.duration_beats);
-        if overlap_end > overlap_start + 0.25 {
-            let bpm1 = bpm_of(&p1.track_id, first_bpm);
-            let bpm2 = bpm_of(&p2.track_id, bpm1);
-            if (bpm1 - bpm2).abs() > 0.01 {
-                ramps.push((overlap_start, overlap_end, bpm1, bpm2, TempoCurveKind::SCurve));
-            }
+        let overlap_end = p1_end.min(p2_end);
+
+        let (seg_start, seg_end) = if overlap_end > overlap_start + 0.25 {
+            (overlap_start.max(cursor_end), overlap_end)
+        } else if p2.set_start_beat > p1_end + 0.01 {
+            (p1_end.max(cursor_end), p2.set_start_beat)
+        } else {
+            let s = (p2.set_start_beat - 0.01).max(cursor_end).max(0.0);
+            let e = p2.set_start_beat.max(s + 0.01);
+            (s, e)
+        };
+
+        if seg_end > seg_start + 1e-4 {
+            ramps.push((seg_start, seg_end, bpm1, bpm2, TempoCurveKind::SCurve));
+            cursor_end = seg_end;
         }
     }
     (first_bpm, ramps)
@@ -498,6 +516,7 @@ fn compile_stmt(
             let set_start_beat = eval_time_beat(&play.at, ctx, &mix.tempo_map)?;
             let mut cue_in_beat = 0.0;
             let mut duration_beats = 64.0;
+            let mut target_bpm: Option<f64> = None;
             let mut pitch_mode = default_pitch_mode;
             let mut sync_mode = SyncMode::Beatmatched;
             let mut gain_trim_db = 0.0;
@@ -509,6 +528,10 @@ fn compile_stmt(
                     }
                     "duration" => {
                         duration_beats = eval_expr_as_beats(&prop.value, &ctx.vars)?;
+                    }
+                    "target_bpm" => {
+                        let bpm = eval_number(&prop.value, &ctx.vars)?.clamp(40.0, 240.0);
+                        target_bpm = Some(bpm);
                     }
                     "pitch_mode" => pitch_mode = eval_pitch_mode(&prop.value)?,
                     "sync_mode" => sync_mode = eval_sync_mode(&prop.value)?,
@@ -540,6 +563,7 @@ fn compile_stmt(
                 set_start_beat,
                 track_cue_in_beat: cue_in_beat,
                 duration_beats,
+                target_bpm,
                 pitch_mode,
                 sync_mode,
                 gain_trim_db,
@@ -1257,28 +1281,53 @@ mod tests {
 
     #[test]
     fn auto_crossfades_tempo_across_overlapping_songs_unless_manual() {
-        let auto_src = r#"
+        // Without per-song target_bpm overrides, master initial_bpm sets the default for all songs.
+        let default_src = r#"
+            set { initial_bpm = 128.0 }
             track t1 "a.flac" { bpm = 120.0 }
-            track t2 "b.flac" { bpm = 130.0 }
+            track t2 "b.flac" { bpm = 136.0 }
             timeline {
                 play t1 on deck A at bar 1.1 { duration = 32b }
                 play t2 on deck B at bar 5.1 { duration = 32b }
             }
         "#;
+        let default_mix = compile_script(&parse_script(default_src).unwrap(), &HashMap::new()).unwrap();
+        assert_eq!(default_mix.tempo_mode, TempoMode::AutoCrossfade);
+        assert!((default_mix.initial_bpm - 128.0).abs() < 1e-6);
+        assert!((default_mix.tempo_map.bpm_at_beat(8.0) - 128.0).abs() < 1e-6);
+        assert!((default_mix.tempo_map.bpm_at_beat(24.0) - 128.0).abs() < 1e-6);
+        assert!((default_mix.tempo_map.bpm_at_beat(40.0) - 128.0).abs() < 1e-6);
+
+        // Overriding target_bpm per song transitions smoothly across overlaps and back to master default.
+        let auto_src = r#"
+            set { initial_bpm = 120.0 }
+            track t1 "a.flac" { bpm = 124.0 }
+            track t2 "b.flac" { bpm = 126.0 }
+            track t3 "c.flac" { bpm = 122.0 }
+            timeline {
+                play t1 on deck A at bar 1.1 { duration = 32b }
+                play t2 on deck B at bar 5.1 { duration = 32b target_bpm = 130.0 }
+                play t3 on deck A at 40b { duration = 32b }
+            }
+        "#;
         let auto_mix = compile_script(&parse_script(auto_src).unwrap(), &HashMap::new()).unwrap();
-        assert_eq!(auto_mix.tempo_mode, TempoMode::AutoCrossfade);
-        // Overlap is beats 16..32: should start at 120, hit 125 at beat 24, and reach 130 at beat 32
+        assert_eq!(auto_mix.placements[0].target_bpm, None);
+        assert_eq!(auto_mix.placements[1].target_bpm, Some(130.0));
+        // Beat 8: t1 uses master 120; Beat 24: midpoint of 16..32 overlap = 125; Beat 36: t2 = 130.
         assert!((auto_mix.tempo_map.bpm_at_beat(8.0) - 120.0).abs() < 1e-6);
         assert!((auto_mix.tempo_map.bpm_at_beat(24.0) - 125.0).abs() < 1e-6);
-        assert!((auto_mix.tempo_map.bpm_at_beat(40.0) - 130.0).abs() < 1e-6);
+        assert!((auto_mix.tempo_map.bpm_at_beat(36.0) - 130.0).abs() < 1e-6);
+        // Beat 44: midpoint of 40..48 overlap back to t3 (master 120) = 125; Beat 56: 120.
+        assert!((auto_mix.tempo_map.bpm_at_beat(44.0) - 125.0).abs() < 1e-6);
+        assert!((auto_mix.tempo_map.bpm_at_beat(56.0) - 120.0).abs() < 1e-6);
 
         let manual_src = r#"
             set { initial_bpm = 126.0 tempo_mode = manual }
             track t1 "a.flac" { bpm = 120.0 }
             track t2 "b.flac" { bpm = 130.0 }
             timeline {
-                play t1 on deck A at bar 1.1 { duration = 32b }
-                play t2 on deck B at bar 5.1 { duration = 32b }
+                play t1 on deck A at bar 1.1 { duration = 32b target_bpm = 120.0 }
+                play t2 on deck B at bar 5.1 { duration = 32b target_bpm = 130.0 }
             }
         "#;
         let manual_mix = compile_script(&parse_script(manual_src).unwrap(), &HashMap::new()).unwrap();
@@ -1287,7 +1336,7 @@ mod tests {
     }
 
     /// The audio follows a keyframe's sample and the GUI draws its beat; when the songs set a
-    /// tempo other than `initial_bpm`, both must come from the songs' tempo, or effects play
+    /// target_bpm other than `initial_bpm`, both must come from the target tempo, or effects play
     /// later (or earlier) than drawn, more so the later they are.
     #[test]
     fn effects_and_markers_are_timed_on_the_tempo_the_songs_set() {
@@ -1307,7 +1356,7 @@ mod tests {
             mix
         };
 
-        // One tempo throughout: 140 BPM from the songs, not the 128 BPM `initial_bpm`.
+        // One tempo throughout: 140 BPM from both songs' target_bpm overrides, not 128 BPM initial_bpm.
         let steady = check(
             r#"
             set { sample_rate = 44100 initial_bpm = 128.0 }
@@ -1316,10 +1365,11 @@ mod tests {
             timeline {
                 play a on deck A at 0b {
                     duration = 364b
+                    target_bpm = 140.0
                     set send.reverb = 0% at 184b
                     set send.reverb = 100% at 200b
                 }
-                play b on deck B at 200b { duration = 418b }
+                play b on deck B at 200b { duration = 418b target_bpm = 140.0 }
                 at 300b { set deck[B].eq.low = 0% at +0b }
             }
             "#,
@@ -1333,18 +1383,34 @@ mod tests {
         // Beat 200 at 140 BPM is 85.714 s, not the 93.75 s it would be at 128 BPM.
         assert_eq!(reverb.keyframes[1].time.sample, (200.0 * 60.0 / 140.0 * sr as f64).round() as u64);
 
-        // A tempo crossfade between songs.
+        // A tempo crossfade between song target_bpm overrides, plus non-overlapping gap transition.
         check(
             r#"
             set { sample_rate = 44100 initial_bpm = 100.0 }
             track a "a.flac" { bpm = 120.0 }
             track b "b.flac" { bpm = 130.0 }
             timeline {
-                play a on deck A at bar 1.1 { duration = 64b ramp fader from 100% at 40b to 0% at 60b }
-                play b on deck B at bar 9.1 { duration = 64b set eq.low = 0% at 8b }
+                play a on deck A at bar 1.1 { duration = 64b target_bpm = 120.0 ramp fader from 100% at 40b to 0% at 60b }
+                play b on deck B at bar 9.1 { duration = 64b target_bpm = 130.0 set eq.low = 0% at 8b }
             }
             "#,
         );
+
+        // Gap between non-overlapping songs transitions smoothly before the next song starts.
+        let gapped = check(
+            r#"
+            set { sample_rate = 44100 initial_bpm = 120.0 }
+            track a "a.flac" { bpm = 120.0 }
+            track b "b.flac" { bpm = 132.0 }
+            timeline {
+                play a on deck A at 0b { duration = 16b set fader = 100% at 0b }
+                play b on deck B at 32b { duration = 16b target_bpm = 132.0 }
+            }
+            "#,
+        );
+        assert!((gapped.tempo_map.bpm_at_beat(16.0) - 120.0).abs() < 1e-6);
+        assert!((gapped.tempo_map.bpm_at_beat(24.0) - 126.0).abs() < 1e-6);
+        assert!((gapped.tempo_map.bpm_at_beat(32.0) - 132.0).abs() < 1e-6);
     }
 
     #[test]

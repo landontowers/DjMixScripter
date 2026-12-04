@@ -318,9 +318,8 @@ impl AudioGraph {
         }
     }
 
-    /// Processes one block: each deck's `work_block` should be populated before calling.
-    /// Outputs final limited stereo `f64` audio in `self.master_block`.
-    pub fn process_block(&mut self) {
+    /// Processes decks and FX buses into `self.master_block` without running the master limiter yet.
+    pub fn process_mix_only(&mut self) {
         self.master_block.clear();
 
         let xf_a = self.crossfader_gain(CrossfaderAssign::SideA);
@@ -380,8 +379,18 @@ impl AudioGraph {
         for bus in self.fx_buses.values_mut() {
             bus.process_into(&mut self.master_block);
         }
+    }
 
+    /// Runs the lookahead true-peak limiter over `self.master_block`.
+    pub fn limit_master(&mut self) {
         self.limiter.process(&mut self.master_block);
+    }
+
+    /// Processes one block: each deck's `work_block` should be populated before calling.
+    /// Outputs final limited stereo `f64` audio in `self.master_block`.
+    pub fn process_block(&mut self) {
+        self.process_mix_only();
+        self.limit_master();
     }
 }
 
