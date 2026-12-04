@@ -73,14 +73,99 @@ cargo run --release -p mix-cli -- render examples/my_set.mix   # -> exports/my_s
 Rebuild `ui/dist` after changing anything under `ui/`. The tests synthesize their own audio, so
 they need nothing in `examples/` or `songs/`.
 
-## Writing a mix
+---
 
-A song's effects go inside its `play` block, timed on the song's own beat grid (beats from its
-first downbeat, the same scale as `cue_in`). They stay with the song when it is moved, trimmed,
-split or looped, in the script or in the app:
+## User Guide
+
+### 1. Projects & Track Library
+
+- **Create or open a mix:** Click **New** (`Ctrl/Cmd+N`) or **Open** (`Ctrl/Cmd+O`) in the top bar to create or load a `.mix` script. DjMixScripter automatically remembers and reopens your last project on launch.
+- **Import audio into the Library:** Open the **Library** tab in the left Console Dock (`B` toggles dock collapse):
+  - **+ Files** imports one or more `.flac` files.
+  - **+ Folder** recursively scans a folder for `.flac` tracks.
+  - Imported tracks are analyzed in the background for **BPM**, **first downbeat**, **musical key**, **integrated loudness (LUFS)**, and dual-band waveform peaks, then cached locally on disk.
+- **Browse, search, & place on decks:**
+  - Filter tracks by title, artist, BPM, or key, and sort by **A-Z**, **BPM**, or **Key**. The Library header and search bar stay pinned while you scroll through your track list.
+  - Set **Target Deck** (`A`–`D`) and click **+** on any track (or click **+** inside a deck header) to append it cleanly at the next measure boundary, or **drag & drop** a track straight onto any deck lane at the exact beat you want.
+
+### 2. Timeline, Waveforms & Decks
+
+- **Dual-band waveforms:** Audio is colored by frequency energy—low end (`< 250 Hz`) in **warm orange** and mids/highs (`>= 250 Hz`) in **sky cyan**—with zoom-adaptive beat and bar ticks along the top/bottom edges of each clip.
+- **Clip badges:** Each clip header displays `<song_name> - <artist_name> - <bpm> - <key>` with an emerald key badge next to the tempo. When time-stretched away from native tempo, it shows `<fileBpm> → <playBpm> BPM (<delta>%)`.
+- **Decks (`A`–`D`):** Mixes start with 2 decks and can hold up to 4 decks (`+ Deck` / `×` on the last empty deck in the Inspector or deck header).
+  - **S** (`1`–`4` keys, `0` clears solo): Solo a deck.
+  - **M**: Mute a deck.
+  - Real-time level meters sit next to each deck's controls.
+  - **Resize decks:** Drag any deck header/lane bottom divider (double-click to auto-fit).
+- **Zoom & scroll:**
+  - Use **Wheel** over the timeline to zoom horizontally, and **Shift+Wheel**, a horizontal trackpad swipe, or the bottom minimap viewport to pan.
+  - Drag the bottom minimap viewport or logarithmic zoom slider, or press **`Z`** to zoom-to-fit the whole mix and **`F`** to toggle playhead auto-follow.
+
+### 3. Editing Clips (Move, Trim, Split & Loop)
+
+Click a clip (when no effect is active—press `Esc` to exit effect-drawing mode) to select it and inspect it under the **Inspector** tab:
+
+- **Move & multi-select:** Drag a clip horizontally in time or vertically onto another deck; all effects attached to that song move with it. Hold **`Alt`** while dragging to bypass grid snapping. Use **`Ctrl/Cmd+Click`** or **`Ctrl/Cmd+A`** to select multiple clips and move or delete (`Del`/`Backspace`) them in sync.
+- **Trim (`cue_in` / `duration`):** Drag the left or right edge of any clip to crop or reveal its intro/outro cleanly along the beatgrid.
+- **Split at playhead:** Position the playhead inside a single selected clip and click **Split** in the Clip Inspector. Automation crossing the split is partitioned cleanly across the two resulting clips.
+- **Loop a region:** Click **Loop Reg** in the Clip Inspector, drag across the clip waveform to highlight a region, pick **`×2`**, **`×4`**, **`×8`**, or a custom repeat count (`2–64`), and click **Apply**.
+
+### 4. Tempo, Beatmatching & Key/BPM Controls
+
+- **Master Tempo (Top LCD & Inspector):**
+  - Displays current timecode, `bar:beat`, and Master BPM. Click **`−`/`+`** (`Shift+Click` for `±0.5 BPM`) or type a BPM directly into the LCD.
+  - Switch between **Auto Transitions** (default: smoothly S-curve ramps the mix tempo between clips with different **Play BPM** targets) and **Manual Lock** (locks playback across the entire mix to Master BPM).
+- **Per-clip BPM controls (Clip Inspector):**
+  - **Play BPM** (`−1`, `+1`, input box, **Native**, **Master**): Overrides the target tempo for a specific clip in Auto Transitions mode.
+  - **File BPM** (`×½`, `×2`, input box, **Auto**): Fixes half-time/double-time beat detection on a track without changing the mix's target tempo; click **Auto** to restore the analyzer's detected BPM.
+  - **Stretch (`KeyLock` / `Vinyl`):** `KeyLock` preserves musical pitch via Rubber Band R3 time-stretching; `Vinyl` links pitch to playback speed.
+
+### 5. Automation, Filters & Effects
+
+Select a parameter under **Automation & FX** in the Inspector (or click a stem lane button) to draw automation curves:
+
+| Category | Parameters |
+| :--- | :--- |
+| **Core** | `Fader`, `Stereo Pan`, `Pitch Keyshift` |
+| **3-Band EQ** | `EQ Low`, `EQ Mid`, `EQ High` (LR4 isolator) |
+| **Filter** | `Low Pass Filter` (`lpf.mix`), `High Pass Filter` (`hpf.mix`), `Filter Cutoff`, `Filter Resonance`, `Filter Mix`, `Color Filter (LPF/HPF)` |
+| **FX & Sends** | `Tempo Gate`, `Bitcrusher`, `Drive / Saturator`, `Flanger`, `Beat Roll`, `Echo Send`, `Echo Time (Beats)`, `Reverb Send`, `Phaser Mix`, `Chorus Mix`, `Sidechain Ducking`, `Tempo Auto-Pan`, `Tempo Tremolo`, `Shimmer Delay`, `Noise Riser` |
+| **Stems** | `Vocals Stem`, `Drums Stem`, `Bass Stem`, `Other / Melody Stem` |
+
+- **Drawing keyframes:** With a parameter selected, click over a clip to place point 1, move the pointer, and click again to place point 2 (or snap onto an existing point to connect regions). Press **`Esc`** (or click the selected parameter pill again) to exit drawing mode.
+- **Bending lines into S-curves:** Grab and drag any sloped automation segment **away from its dashed centerline** to shape a variable-tension **S-curve** (`1.0` to `12.0`); drag back toward the centerline to straighten it cleanly back to **Linear**. Single-clicking a line without dragging, dragging a flat segment, or **`Alt+Drag`** inserts an intermediate keyframe point.
+- **Editing & deleting points:** Drag any keyframe dot to move it (`Alt` disables snap). Click a dot and press **`Del`/`Backspace`** (or right-click it) to delete it. Adjust FX sub-parameters (delay beats, resonance Q, reverb size, etc.) in the Inspector's parameter controls below the grid.
+- **Range-clear:** Hold **`Shift+Drag`** diagonally across deck lanes to delete all automation inside the highlighted window (filtering to the selected parameter if one is active), or use **Clear `<FX>`** / **Clear All** in the Inspector for the selected song.
+- **Effect containment:** Parameters stay neutral outside their connected segments—if you want a fade-out or filter sweep to stay down until the end of a clip, end your final keyframe at the clip's end.
+
+### 6. Hardware-Accelerated Stem Splitting (HTDemucs)
+
+DjMixScripter integrates local 4-stem separation (**Vocals**, **Drums**, **Bass**, **Other**) using HTDemucs via Burn (`burn-wgpu`):
+
+- Uses **Metal GPU** on macOS and **Vulkan GPU** on Linux when available, falling back automatically to **CPU SIMD**.
+- On your first stem split, the open-source `htdemucs` model weights (~84 MB) download once into your local cache; separated stem FLACs are also content-cached per track so you never split the same song twice.
+- **Ways to split & mix stems:**
+  - Click the **Stems** split button on any track in the **Library**, or click **Split Stems** inside the **Clip Inspector**.
+  - Once split, toggle per-clip stem **S** (Solo) / **M** (Mute) buttons or draw per-stem automation curves (`stem.vocals`, `stem.drums`, `stem.bass`, `stem.other`).
+  - Click **Extract → A–D** in the Clip Inspector to replace a clip with 4 aligned stem clips across Decks A–D, or expand a track's **Stems** drawer in the Library to drag individual stem files onto decks.
+
+### 7. Playback, In–Out Markers & Exporting
+
+- **Live preview playback:** Uses `cpal` (CoreAudio on macOS, ALSA/PipeWire on Linux) and hot-reloads timeline/FX edits seamlessly while playing. Enable **Click** in the top bar for a beat/bar metronome, or **Loop** (`L`) to loop playback across the full mix or active In–Out range.
+- **In–Out markers:** Press **`I`** and **`O`** at the playhead (or `Shift+Drag` on the top beat ruler) to mark a transition or export slice; clear it in the **Settings** popover (`⚙`).
+- **Exporting (`Ctrl/Cmd+E`):** Opens the **Render & Export** popover:
+  - Choose **Full Mix** or **In–Out Range**, and toggle `.cue` sheet + `.json`/`.txt` tracklist generation.
+  - Renders a 24-bit FLAC mix to `<script_folder>/exports/<bundle_name>/` (or `~/Music/DjMixScripter/exports/<bundle_name>/` if the project folder isn't writable).
+
+### 8. `.mix` DSL & CLI (`djmix`)
+
+Every GUI action edits the underlying `.mix` text script atomically (and undoably) so you can mix visually, in code, or from the CLI:
 
 ```hcl
-track silence "../songs/Silence.flac" {}
+track silence "../songs/Silence.flac" {
+  bpm = 138.00
+  downbeat = 0.000s
+}
 
 timeline {
   play silence on deck B at bar 15.1 {
@@ -88,30 +173,44 @@ timeline {
     duration = 168b
 
     set eq.low = 0% at 0b
-    ramp fader from 0% at 0b to 100% at 32b curve s_curve
+    ramp fader from 0% at 0b to 100% at 32b curve s_curve(2.40)
     ramp eq.low from 0% at 39b to 100% at 40b curve linear
   }
 }
 ```
 
-An effect lasts from its first point to its last; outside them the parameter is back to
-normal. A fade-out that should stay out therefore ends where the song ends.
+Supported curves include `linear`, `s_curve`, `s_curve(<tension>)`, `exp`, `exp(<tension>)`, `log`, `log(<tension>)`, and `step`. Mix-wide tempo ramps, crossfader, bus sends, and reusable `template` blocks sit outside `play` blocks; see [the DSL design doc](docs/BACKEND_DESIGN.md#5-custom-dsl--bidirectional-sync-mix-dsl) for the full grammar.
 
-Tempo, crossfader and bus automation and transition templates belong to the whole mix and go
-outside songs. See [the DSL section](docs/BACKEND_DESIGN.md#5-custom-dsl--bidirectional-sync-mix-dsl)
-for the full syntax.
+CLI commands (`cargo run --release -p mix-cli -- <command>` or `djmix`):
+- `check <script.mix>` — parse, analyze/load metadata, and report total tracks, placements, automations, and duration.
+- `analyze <track.flac>` — run BPM, downbeat, key, and LUFS analysis on a single FLAC file.
+- `render <script.mix> [--from SEC] [--to SEC] [-o OUT.flac] [--name NAME] [--cue OUT.cue] [--solo DECK] [--click-track]` — render offline 24-bit FLAC.
+- `preview <script.mix> [--from SEC] [--to SEC] [--solo DECK] [--click-track]` — render and play a slice through the system audio output.
+- `export-meta <script.mix> --audio-name <FILE.flac> [--cue ...] [--json ...] [--txt ...]` — generate `.cue`, JSON, or TXT tracklists.
 
-## Desktop app at a glance
+### 9. Keyboard & Mouse Shortcuts
 
-- Drag a clip to move it (in time or to another deck); its effects come along.
-- Pick an effect in the Inspector, then click a lane to add keyframes; they join the song under
-  them. `Esc` (or clicking the effect again) deselects it, so clicks select and move songs.
-- `Shift+Drag` across the lanes clears the effects lying wholly inside the window.
-- Side wheel, `Shift+Wheel` or a trackpad swipe pans from anywhere in the arrangement; the
-  wheel zooms over the lanes.
-- Drag the Inspector's right edge to resize it.
-- Every edit is undoable (`Ctrl+Z` / `Ctrl+Shift+Z`, or `Cmd` on macOS) and is saved to the `.mix`
-  only if it compiles.
+| Action | Shortcut |
+| :--- | :--- |
+| Play / Pause | `Space` |
+| Stop Playback | `Shift+Space` |
+| Skip to Start / End of Mix | `Home` / `End` |
+| Previous / Next Song Boundary | `[` or `PageUp` / `]` or `PageDown` |
+| Set In / Out Point at Playhead | `I` / `O` (or `Shift+Drag` on ruler) |
+| Toggle Loop Playback | `L` |
+| Toggle Playhead Follow | `F` |
+| Zoom to Fit Mix | `Z` |
+| Collapse / Expand Dock | `B` |
+| Solo Deck 1–4 / Clear Solo | `1`–`4` / `0` |
+| New / Open / Export | `Ctrl/Cmd+N` / `Ctrl/Cmd+O` / `Ctrl/Cmd+E` |
+| Undo / Redo | `Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` (or `Ctrl/Cmd+Y`) |
+| Select All Clips | `Ctrl/Cmd+A` (when no text field is focused) |
+| Delete Selected Keyframe or Clip(s) | `Del` or `Backspace` (or right-click keyframe) |
+| Cancel Drag / Deselect Effect / Clear Selection | `Esc` |
+| Unsnap Beat Grid (Clip or Keyframe Drag) | Hold `Alt` |
+| Shape Line into S-Curve / Insert Point on Line | Drag sloped line / Click line (`Alt+Drag` to insert) |
+| Range-Clear Automation | `Shift+Drag` across deck lanes |
+| Zoom / Pan Timeline | `Wheel` over lanes / `Shift+Wheel` or Trackpad swipe |
 
 ## Working across machines
 
@@ -119,8 +218,8 @@ for the full syntax.
   resolved relative to the script, and the app writes them that way, so a project opens on
   either machine as long as the songs sit in the same place relative to the script
   (e.g. `examples/set.mix` -> `../songs/track.flac`).
-- Track analysis (BPM, downbeat, key, loudness) is cached per file content in
-  `~/.cache/djmixscripter/` on both platforms; it is recomputed automatically when the
-  analyzer changes.
+- Track analysis (BPM, downbeat, key, loudness), `htdemucs` weights, and cached stems live in
+  `~/.cache/djmixscripter/` on Linux (`$XDG_CACHE_HOME/djmixscripter`) and
+  `~/Library/Caches/com.djmixscripter.studio` on macOS (preserving `~/.cache/djmixscripter` if already present); analysis is recomputed automatically when the analyzer version changes.
 - Preview playback opens the output device at the rate it is already running at and resamples
   the mix to it, so it behaves the same under CoreAudio and ALSA/PipeWire.
