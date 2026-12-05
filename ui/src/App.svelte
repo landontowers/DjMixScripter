@@ -72,9 +72,8 @@
   }
 
   function handleKeyDown(e: KeyboardEvent) {
-    if (e.key === 'Alt') {
-      uiStore.altHeld = true;
-    }
+    uiStore.altHeld = e.altKey;
+    uiStore.ctrlHeld = e.ctrlKey || e.metaKey;
 
     if (e.key === 'Escape') {
       // Cancels the most specific thing first; with nothing else to cancel, it deselects the
@@ -92,7 +91,8 @@
       }
       const t = e.target as HTMLElement | null;
       const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
-      if (!cancelled && !typing) {
+      const popoverOpen = Boolean(document.querySelector('[popover]:popover-open'));
+      if (!cancelled && !typing && !popoverOpen) {
         if (projectStore.activeManipulation !== 'all') {
           projectStore.deselectEffect();
         } else if (projectStore.selectedPlacementIds.length > 0) {
@@ -209,13 +209,13 @@
   }
 
   function handleKeyUp(e: KeyboardEvent) {
-    if (e.key === 'Alt') {
-      uiStore.altHeld = false;
-    }
+    uiStore.altHeld = e.altKey;
+    uiStore.ctrlHeld = e.ctrlKey || e.metaKey;
   }
 
   function handleWindowBlur() {
     uiStore.altHeld = false;
+    uiStore.ctrlHeld = false;
   }
 
   onMount(() => {

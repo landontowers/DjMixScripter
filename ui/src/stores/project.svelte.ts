@@ -1,4 +1,5 @@
 import { backendIpc } from '../ipc/client';
+import { findCombinableChains, findPlacementsStraddlingBeat } from '../lib/clipSplitSeam';
 import type {
   AstPatchPayload,
   LibraryEntry,
@@ -620,28 +621,126 @@ class ProjectStore {
   }
 
   async splitSelectedAtCursor() {
-    if (!this.snapshot || this.selectedPlacementIds.length !== 1) return;
-    const placement = this.snapshot.compiled.placements.find(
-      (p) => p.id === this.selectedPlacementIds[0],
+    if (!this.snapshot || this.selectedPlacementIds.length === 0) return;
+    const selected = this.snapshot.compiled.placements.filter((p) =>
+      this.selectedPlacementIds.includes(p.id),
     );
-    if (
-      !placement ||
-      this.cursorBeat < placement.set_start_beat + 0.0625 ||
-      this.cursorBeat > placement.set_start_beat + placement.duration_beats - 0.0625
-    ) {
-      return;
-    }
+    const targets = findPlacementsStraddlingBeat(selected, this.cursorBeat);
+    if (targets.length === 0) return;
+
+    const splitBeat = this.cursorBeat;
+    const pendingKeys = targets.map((p) => ({
+      deck: p.deck,
+      track_id: p.track_id,
+      set_start_beat: p.set_start_beat,
+      duration_beats: p.duration_beats,
+    }));
+
     this.error = null;
     const prev = this.snapshot.script_text;
     try {
-      const snap = await backendIpc.splitSongPlacement(
-        placement.id,
-        this.cursorBeat,
-      );
+      let snap = this.snapshot;
+      for (const target of pendingKeys) {
+        const match = snap.compiled.placements.find(
+          (p) =>
+            p.deck === target.deck &&
+            p.track_id === target.track_id &&
+            Math.abs(p.set_start_beat - target.set_start_beat) < 0.02 &&
+            Math.abs(p.duration_beats - target.duration_beats) < 0.02,
+        );
+        if (!match) continue;
+        snap = await backendIpc.splitSongPlacement(match.id, splitBeat);
+      }
       if (prev !== snap.script_text) this.pushUndo(prev);
       this.selectedPlacementId = null;
       await this.applySnapshot(snap);
-      this.statusMessage = `Split song at ${this.cursorBeat.toFixed(2)}b`;
+      this.statusMessage =
+        pendingKeys.length > 1
+          ? `Split ${pendingKeys.length} songs at ${splitBeat.toFixed(2)}b`
+          : `Split song at ${splitBeat.toFixed(2)}b`;
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async combineSelectedPlacements() {
+    if (!this.snapshot || this.selectedPlacementIds.length < 2) return;
+    const selected = this.snapshot.compiled.placements.filter((p) =>
+      this.selectedPlacementIds.includes(p.id),
+    );
+    const chains = findCombinableChains(selected);
+    if (chains.length === 0) return;
+
+    const chainSpecs = chains.map((chain) => ({
+      deck: chain[0].deck,
+      track_id: chain[0].track_id,
+      leftStart: chain[0].set_start_beat,
+      rightStarts: chain.slice(1).map((p) => p.set_start_beat),
+    }));
+
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      let snap = this.snapshot;
+      let mergedCount = 0;
+      for (const spec of chainSpecs) {
+        for (const rightStart of spec.rightStarts) {
+          const left = snap.compiled.placements.find(
+            (p) =>
+              p.deck === spec.deck &&
+              p.track_id === spec.track_id &&
+              Math.abs(p.set_start_beat - spec.leftStart) < 0.02,
+          );
+          const right = snap.compiled.placements.find(
+            (p) =>
+              p.deck === spec.deck &&
+              p.track_id === spec.track_id &&
+              Math.abs(p.set_start_beat - rightStart) < 0.02,
+          );
+          if (!left || !right) break;
+          snap = await backendIpc.combineSplitPlacements(left.id, right.id);
+          mergedCount++;
+        }
+      }
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      await this.applySnapshot(snap);
+      const nextSelected: number[] = [];
+      for (const spec of chainSpecs) {
+        const merged = snap.compiled.placements.find(
+          (p) =>
+            p.deck === spec.deck &&
+            p.track_id === spec.track_id &&
+            Math.abs(p.set_start_beat - spec.leftStart) < 0.02,
+        );
+        if (merged) nextSelected.push(merged.id);
+      }
+      this.selectedPlacementIds = nextSelected;
+      this.statusMessage =
+        mergedCount > 0 ? 'Combined selected split clips' : 'No combinable split clips found';
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  async combineSplitPlacements(leftId: number, rightId: number) {
+    if (!this.snapshot) return;
+    const left = this.snapshot.compiled.placements.find((p) => p.id === leftId);
+    this.error = null;
+    const prev = this.snapshot.script_text;
+    try {
+      const snap = await backendIpc.combineSplitPlacements(leftId, rightId);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      await this.applySnapshot(snap);
+      if (left) {
+        const merged = snap.compiled.placements.find(
+          (p) =>
+            p.deck === left.deck &&
+            p.track_id === left.track_id &&
+            Math.abs(p.set_start_beat - left.set_start_beat) < 0.02,
+        );
+        this.selectedPlacementId = merged ? merged.id : null;
+      }
+      this.statusMessage = 'Combined split clips';
     } catch (e) {
       this.error = String(e);
     }

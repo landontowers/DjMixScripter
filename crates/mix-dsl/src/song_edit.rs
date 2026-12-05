@@ -729,6 +729,46 @@ pub fn split_song(src: &str, play_id: NodeId, parts: &[SongPart]) -> Result<Stri
     apply_edits(src, edits)
 }
 
+/// Recombines two contiguous split `play` blocks `(left_play_id, right_play_id)` back into a
+/// single continuous `play` block, restoring `combined_duration` and preserving all effects.
+pub fn combine_split_songs(
+    src: &str,
+    left_play_id: NodeId,
+    right_play_id: NodeId,
+    combined_duration: f64,
+) -> Result<String, DslError> {
+    if left_play_id == right_play_id {
+        return Err(DslError::Patch("cannot combine a song with itself".into()));
+    }
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    let (left_stmt, left_play) = index.play(left_play_id)?;
+    let (_right_stmt, right_play) = index.play(right_play_id)?;
+
+    let dur_str = fmt_beats(combined_duration.max(0.0625));
+    let right_effect_lines: Vec<String> = right_play
+        .effects
+        .iter()
+        .map(|eff| src[eff.span.start..eff.span.end].trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut edits = Vec::new();
+    if left_play.block.is_some() {
+        edits.extend(prop_edits(src, left_stmt, &[("duration", dur_str)]));
+        if !right_effect_lines.is_empty() {
+            edits.push(song_insert_edit(src, left_stmt, &right_effect_lines));
+        }
+    } else {
+        let mut lines = vec![format!("duration = {dur_str}")];
+        lines.extend(right_effect_lines);
+        edits.push(song_insert_edit(src, left_stmt, &lines));
+    }
+
+    edits.extend(deletion_edits(src, &index, &[right_play_id])?);
+    apply_edits(src, edits)
+}
+
 /// The mix beat at which each of a song's effect statements starts (its earliest keyframe),
 /// keyed by the statement's id. Statements with no keyframes are left out.
 pub fn song_effect_starts(
@@ -1590,5 +1630,49 @@ timeline {
         )
         .unwrap();
         assert_eq!(flattened, ramp_src);
+
+        // Splitting a clip and then clicking the seam recombines duration and merges effects cleanly.
+        let split_src = "track one \"one.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\ntimeline {\n  play one on deck A at 0b {\n    cue_in = 0b\n    duration = 32b\n    ramp eq.low from 100% at 4b to 0% at 12b\n    ramp fader from 100% at 20b to 0% at 32b\n  }\n}\n";
+        let split_mix = compile(split_src);
+        let p_id = play_id(&split_mix, 1);
+        let starts = song_effect_starts(split_src, &split_mix, 1).unwrap();
+        let right_fx: Vec<NodeId> = starts
+            .iter()
+            .filter(|(_, b)| **b >= 16.0)
+            .map(|(id, _)| *id)
+            .collect();
+        let cut = split_song(
+            split_src,
+            p_id,
+            &[
+                SongPart { start: 0.0, cue_in: 0.0, duration: 16.0, effects: vec![] },
+                SongPart { start: 16.0, cue_in: 16.0, duration: 16.0, effects: right_fx },
+            ],
+        )
+        .unwrap();
+        let cut_mix = compile(&cut);
+        assert_eq!(cut_mix.placements.len(), 2);
+        let merged = combine_split_songs(
+            &cut,
+            play_id(&cut_mix, cut_mix.placements[0].id),
+            play_id(&cut_mix, cut_mix.placements[1].id),
+            32.0,
+        )
+        .unwrap();
+        let merged_mix = compile(&merged);
+        assert_eq!(merged_mix.placements.len(), 1);
+        assert!((merged_mix.placements[0].duration_beats - 32.0).abs() < 1e-6);
+        assert_eq!(
+            keyframes(&merged_mix, &ParamTarget::DeckFader { deck: "A".into() }).len(),
+            2
+        );
+        assert_eq!(
+            keyframes(
+                &merged_mix,
+                &ParamTarget::DeckEq { deck: "A".into(), band: mix_types::EqBand::Low }
+            )
+            .len(),
+            2
+        );
     }
 }

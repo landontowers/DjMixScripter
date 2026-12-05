@@ -28,6 +28,7 @@
   import { selectEffectsInRange, targetDeck, type EffectSelection } from '../lib/effectRange';
   import { WebGlWaveformRenderer, type GlClipDraw } from '../lib/glWaveform';
   import { buildSongColorMap, songColorByIndex } from '../lib/songColors';
+  import { collectCombinableSplitSeams, findHitSplitSeam } from '../lib/clipSplitSeam';
   import { formatDeckClipLabel } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
@@ -49,8 +50,23 @@
   let glRenderer: WebGlWaveformRenderer | null = null;
 
   let hoverCursor = $state<
-    'default' | 'crosshair' | 'grab' | 'ns-resize' | 'move' | 'ew-resize' | 'col-resize' | 'row-resize'
+    | 'default'
+    | 'crosshair'
+    | 'grab'
+    | 'pointer'
+    | 'ns-resize'
+    | 'move'
+    | 'ew-resize'
+    | 'col-resize'
+    | 'row-resize'
   >('default');
+
+  let hoveredSplitSeam = $state<{
+    deckId: string;
+    leftId: number;
+    rightId: number;
+    seamBeat: number;
+  } | null>(null);
 
   let draggingDeckHeight = $state<{
     boundaryIdx: number;
@@ -75,8 +91,10 @@
   let draggingPlacement = $state<{
     placement: TrackPlacement;
     selectedIds: number[];
+    wasSelected: boolean;
     toggleOnRelease: boolean;
     modPressed: boolean;
+    rippleKeyHeld: boolean;
     targetDeck: string;
     grabOffsetBeats: number;
     beat: number;
@@ -101,7 +119,9 @@
     durationBeats: number;
     minFullBeat: number;
     maxFullBeat: number;
+    startX: number;
     hasDragged: boolean;
+    combineSeam: { leftId: number; rightId: number } | null;
   } | null>(null);
 
   let draggingKf = $state<
@@ -517,6 +537,7 @@
       snap.compiled.placements,
       draggingPlacement.selectedIds,
       snap.compiled.decks,
+      { rippleFollowing: uiStore.rippleActive || draggingPlacement.rippleKeyHeld },
     );
   }
 
@@ -974,6 +995,32 @@
           }
         }
 
+        // Combinable split seam markers (click to rejoin two split parts)
+        if (!dragMoves && !draggingTrim) {
+          for (const seam of collectCombinableSplitSeams(snap.compiled.placements, deckId)) {
+            const sx = beatToX(seam.seamBeat, pxPerBeat);
+            if (sx < -6 || sx > width + 6) continue;
+            const isHovered =
+              hoveredSplitSeam &&
+              hoveredSplitSeam.deckId === deckId &&
+              hoveredSplitSeam.leftId === seam.left.id &&
+              hoveredSplitSeam.rightId === seam.right.id;
+            ctx.save();
+            ctx.strokeStyle = isHovered ? '#fbbf24' : 'rgba(251, 191, 36, 0.55)';
+            ctx.lineWidth = isHovered ? 2 : 1.25;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo(sx, clipTop + 3);
+            ctx.lineTo(sx, clipBottom - 3);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = isHovered ? '#fbbf24' : 'rgba(251, 191, 36, 0.78)';
+            ctx.fillRect(sx - 4, clipTop, 8, 3);
+            ctx.fillRect(sx - 4, clipBottom - 3, 8, 3);
+            ctx.restore();
+          }
+        }
+
         // Draw visible manipulation curves & keyframes
         for (const spec of specs) {
           const track = snap.compiled.automations.find((a) => spec.matches(a.target, deckId));
@@ -1278,6 +1325,28 @@
       ctx.fillText(valText, bx + 5, by + 12);
     }
 
+    // Floating split-seam combine hint on hover
+    if (hoveredSplitSeam && !draggingKf && !draggingTrim && !draggingPlacement && !pendingAnchor) {
+      const idx = decks.indexOf(hoveredSplitSeam.deckId);
+      if (idx >= 0) {
+        const y0 = idx * laneH;
+        const sx = beatToX(hoveredSplitSeam.seamBeat, pxPerBeat);
+        if (sx >= 0 && sx <= width) {
+          const tipText = 'Click to combine split';
+          ctx.font = '10px ui-monospace, monospace';
+          const tw = ctx.measureText(tipText).width + 10;
+          const bx = Math.max(4, Math.min(width - tw - 4, sx - tw * 0.5));
+          const by = y0 + CLIP_PAD_Y + 6;
+          ctx.fillStyle = '#1e1e24';
+          ctx.strokeStyle = '#fbbf24';
+          ctx.fillRect(bx, by, tw, 17);
+          ctx.strokeRect(bx, by, tw, 17);
+          ctx.fillStyle = '#fde68a';
+          ctx.fillText(tipText, bx + 5, by + 12);
+        }
+      }
+    }
+
     // Playhead vertical line
     const px = beatToX(projectStore.cursorBeat, pxPerBeat);
     if (px >= 0 && px <= width) {
@@ -1384,6 +1453,8 @@
     void uiStore.viewStartBeat;
     void uiStore.visibleBeats;
     void uiStore.laneHeight;
+    void uiStore.rippleDrag;
+    void uiStore.ctrlHeld;
     void draggingPlacement;
     void draggingTrim;
     drawGlWaveforms();
@@ -1404,6 +1475,8 @@
     void uiStore.viewStartBeat;
     void uiStore.visibleBeats;
     void uiStore.laneHeight;
+    void uiStore.rippleDrag;
+    void uiStore.ctrlHeld;
     void uiStore.selectedKeyframe;
     void draggingKf;
     void pendingAnchor;
@@ -1412,6 +1485,7 @@
     void draggingLoop;
     void draggingClear;
     void draggingDeckHeight;
+    void hoveredSplitSeam;
     if (scrollWrapEl) {
       const deckCount = projectStore.snapshot?.compiled.decks.length ?? 2;
       uiStore.fitLaneHeight(scrollWrapEl.clientHeight, deckCount);
@@ -1430,6 +1504,7 @@
     void draggingClear;
     void draggingKf;
     void pendingAnchor;
+    void hoveredSplitSeam;
     drawHeaderPlayhead();
     drawOverlayCanvas();
   });
@@ -1942,16 +2017,14 @@
             const wasSelected = projectStore.isPlacementSelected(p.id);
 
             if (mod) {
-              const toggleOnRelease = wasSelected;
-              if (!wasSelected) {
-                projectStore.selectPlacement(p.id, 'add');
-              }
               const clickBeat = xToBeat(x, pxPerBeat);
               draggingPlacement = {
                 placement: p,
-                selectedIds: [...projectStore.selectedPlacementIds],
-                toggleOnRelease,
+                selectedIds: wasSelected ? [...projectStore.selectedPlacementIds] : [p.id],
+                wasSelected,
+                toggleOnRelease: true,
                 modPressed: true,
+                rippleKeyHeld: mod,
                 targetDeck: p.deck,
                 grabOffsetBeats: clickBeat - p.set_start_beat,
                 beat: p.set_start_beat,
@@ -2016,8 +2089,14 @@
             const maxFullBeat =
               p.set_start_beat + Math.max(p.duration_beats, totalTrackBeats - downbeatBeats - p.track_cue_in_beat);
 
+            const hitSeam = findHitSplitSeam(placements, deckId, x, (b) => beatToX(b, pxPerBeat));
+            const combineSeam = hitSeam
+              ? { leftId: hitSeam.left.id, rightId: hitSeam.right.id }
+              : null;
+
             if (Math.abs(x - x0) < 8) {
               projectStore.selectPlacement(p.id, 'replace');
+              hoveredSplitSeam = null;
               draggingTrim = {
                 placement: p,
                 side: 'left',
@@ -2026,12 +2105,15 @@
                 durationBeats: p.duration_beats,
                 minFullBeat,
                 maxFullBeat,
+                startX: x,
                 hasDragged: false,
+                combineSeam,
               };
               return;
             }
             if (Math.abs(x - (x0 + w)) < 8) {
               projectStore.selectPlacement(p.id, 'replace');
+              hoveredSplitSeam = null;
               draggingTrim = {
                 placement: p,
                 side: 'right',
@@ -2040,7 +2122,9 @@
                 durationBeats: p.duration_beats,
                 minFullBeat,
                 maxFullBeat,
+                startX: x,
                 hasDragged: false,
+                combineSeam,
               };
               return;
             }
@@ -2052,8 +2136,10 @@
             draggingPlacement = {
               placement: p,
               selectedIds: [...projectStore.selectedPlacementIds],
+              wasSelected: true,
               toggleOnRelease: false,
               modPressed: false,
+              rippleKeyHeld: false,
               targetDeck: p.deck,
               grabOffsetBeats: clickBeat - p.set_start_beat,
               beat: p.set_start_beat,
@@ -2121,6 +2207,9 @@
     }
 
     if (draggingTrim) {
+      if (!draggingTrim.hasDragged && Math.abs(x - draggingTrim.startX) < 4) {
+        return;
+      }
       const p = draggingTrim.placement;
       const asset = projectStore.snapshot?.compiled.tracks[p.track_id];
       const totalTrackBeats =
@@ -2163,8 +2252,17 @@
       const snappedZero = uiStore.snapBeat(rawBeat - cueIn, e.altKey);
       const beat = Math.max(0, snappedZero + cueIn);
       const moved = Math.hypot(x - draggingPlacement.startX, y - draggingPlacement.startY) >= 4;
+      const rippleKeyHeld = e.ctrlKey || e.metaKey;
+      uiStore.ctrlHeld = rippleKeyHeld;
+      let selectedIds = draggingPlacement.selectedIds;
+      if (!draggingPlacement.hasDragged && moved && draggingPlacement.modPressed && !draggingPlacement.wasSelected) {
+        projectStore.selectPlacement(draggingPlacement.placement.id, 'replace');
+        selectedIds = [draggingPlacement.placement.id];
+      }
       draggingPlacement = {
         ...draggingPlacement,
+        selectedIds,
+        rippleKeyHeld,
         targetDeck,
         beat,
         hasDragged: draggingPlacement.hasDragged || moved,
@@ -2182,6 +2280,7 @@
       const effectSelected = projectStore.activeManipulation !== 'all';
       const base: typeof hoverCursor = 'default';
       let nextCursor: typeof hoverCursor = base;
+      let nextHoveredSeam: typeof hoveredSplitSeam = null;
       const decks = projectStore.snapshot.compiled.decks;
       const placements = projectStore.snapshot.compiled.placements;
       const rawBeat = xToBeat(x, pxPerBeat);
@@ -2256,8 +2355,21 @@
               if (projectStore.loopSelectMode) {
                 nextCursor = 'col-resize';
               } else {
-                nextCursor =
-                  Math.abs(x - x0) < 8 || Math.abs(x - (x0 + w)) < 8 ? 'ew-resize' : 'move';
+                const hitSeam = findHitSplitSeam(placements, decks[idx], x, (b) =>
+                  beatToX(b, pxPerBeat),
+                );
+                if (hitSeam) {
+                  nextHoveredSeam = {
+                    deckId: decks[idx],
+                    leftId: hitSeam.left.id,
+                    rightId: hitSeam.right.id,
+                    seamBeat: hitSeam.seamBeat,
+                  };
+                  nextCursor = 'pointer';
+                } else {
+                  nextCursor =
+                    Math.abs(x - x0) < 8 || Math.abs(x - (x0 + w)) < 8 ? 'ew-resize' : 'move';
+                }
               }
               break;
             }
@@ -2265,6 +2377,13 @@
         }
       }
       hoverCursor = nextCursor;
+      if (
+        hoveredSplitSeam?.leftId !== nextHoveredSeam?.leftId ||
+        hoveredSplitSeam?.rightId !== nextHoveredSeam?.rightId ||
+        hoveredSplitSeam?.deckId !== nextHoveredSeam?.deckId
+      ) {
+        hoveredSplitSeam = nextHoveredSeam;
+      }
       return;
     }
 
@@ -2365,6 +2484,11 @@
           committed.cueInBeat,
           committed.durationBeats,
         );
+      } else if (committed.combineSeam) {
+        await projectStore.combineSplitPlacements(
+          committed.combineSeam.leftId,
+          committed.combineSeam.rightId,
+        );
       }
       return;
     }
@@ -2380,6 +2504,7 @@
           projectStore.snapshot.compiled.placements,
           committed.selectedIds,
           projectStore.snapshot.compiled.decks,
+          { rippleFollowing: uiStore.rippleDrag || uiStore.ctrlHeld || e.ctrlKey || e.metaKey },
         );
         await projectStore.movePlacements(synced.moves);
       } else if (committed.toggleOnRelease) {
@@ -2481,9 +2606,11 @@
   }
 
   async function deleteKeyframeAtPointer(e: MouseEvent) {
-    if (e.type === 'contextmenu' && pendingAnchor) {
+    if (e.type === 'contextmenu' && (pendingAnchor || draggingPlacement || e.ctrlKey)) {
       e.preventDefault();
-      pendingAnchor = null;
+      if (pendingAnchor) {
+        pendingAnchor = null;
+      }
       return;
     }
     if (!lanesCanvasEl || !projectStore.snapshot) return;
@@ -2618,7 +2745,10 @@
         onpointermove={handleLanesPointerMove}
         onpointerup={handleLanesPointerUp}
         onpointercancel={handleLanesPointerUp}
-        onpointerleave={() => (uiStore.hoverBeat = null)}
+        onpointerleave={() => {
+          uiStore.hoverBeat = null;
+          hoveredSplitSeam = null;
+        }}
         oncontextmenu={deleteKeyframeAtPointer}
         ondblclick={deleteKeyframeAtPointer}
         ondragover={(e) => {

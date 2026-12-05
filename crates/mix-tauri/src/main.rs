@@ -1239,6 +1239,47 @@ fn split_song_placement(
 }
 
 #[tauri::command]
+fn combine_split_placements(
+    state: State<'_, AppState>,
+    left_id: u64,
+    right_id: u64,
+) -> Result<ProjectSnapshot, String> {
+    edit_script(&state, |src, mix| {
+        let left = find_placement(mix, left_id)?;
+        let right = find_placement(mix, right_id)?;
+        if left.deck != right.deck || left.track_id != right.track_id {
+            return Err(DslError::Patch(
+                "only contiguous split clips of the same song on the same deck can combine".into(),
+            ));
+        }
+        if left.pitch_mode != right.pitch_mode || left.sync_mode != right.sync_mode {
+            return Err(DslError::Patch(
+                "clips must share stretch and sync settings to combine".into(),
+            ));
+        }
+        let target_bpm_matches = match (left.target_bpm, right.target_bpm) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < 1e-3,
+            _ => false,
+        };
+        if !target_bpm_matches || (left.gain_trim_db - right.gain_trim_db).abs() >= 1e-4 {
+            return Err(DslError::Patch(
+                "clips must share BPM and gain trim to combine".into(),
+            ));
+        }
+        let seam_gap = ((left.set_start_beat + left.duration_beats) - right.set_start_beat).abs();
+        let cue_gap = ((left.track_cue_in_beat + left.duration_beats) - right.track_cue_in_beat).abs();
+        if seam_gap >= 0.02 || cue_gap >= 0.02 {
+            return Err(DslError::Patch(
+                "clips are not aligned at a continuous split seam".into(),
+            ));
+        }
+        let combined_dur = (right.set_start_beat + right.duration_beats) - left.set_start_beat;
+        song_edit::combine_split_songs(src, play_id(mix, left_id)?, play_id(mix, right_id)?, combined_dur)
+    })
+}
+
+#[tauri::command]
 fn loop_song_region(
     state: State<'_, AppState>,
     placement_id: u64,
@@ -1651,6 +1692,7 @@ fn main() {
             remove_song_placements,
             trim_song_placement,
             split_song_placement,
+            combine_split_placements,
             loop_song_region,
             set_placement_pitch_mode,
             add_effect_keyframe,

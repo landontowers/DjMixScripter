@@ -41,6 +41,11 @@ import { computeSyncedMoves, toggleSelectionId } from '../src/lib/placementSelec
 import { encodePeakTexel, packedTextureDimensions } from '../src/lib/glWaveform.ts';
 import { buildSongColorMap, songColorByIndex } from '../src/lib/songColors.ts';
 import {
+  collectCombinableSplitSeams,
+  findHitSplitSeam,
+  isCombinableSplitPair,
+} from '../src/lib/clipSplitSeam.ts';
+import {
   formatDeckClipLabel,
   formatTrackDisplayName,
   parseTrackPath,
@@ -583,6 +588,17 @@ test('placementSelection toggles ids and keeps multi-song moves rigidly in sync'
     { placementId: 1, newDeck: 'A', newStartBeat: 16 },
     { placementId: 2, newDeck: 'B', newStartBeat: 48 },
   ]);
+
+  // Ripple mode drags every song starting strictly after anchor horizontally on its own deck.
+  const sameBeatSibling = mkP(4, 'C', 48);
+  const rippleSet = [...placements, sameBeatSibling];
+  const rippled = computeSyncedMoves(placements[1], 64, 'C', rippleSet, [2], decks4, {
+    rippleFollowing: true,
+  });
+  assert.deepEqual(rippled.moves, [
+    { placementId: 2, newDeck: 'C', newStartBeat: 64 },
+    { placementId: 3, newDeck: 'A', newStartBeat: 112 },
+  ]);
 });
 
 test('findNearestKeyframeHit selects the closest point even when points sit within 12px', () => {
@@ -782,4 +798,47 @@ test('trackLabel formats aesthetic <song_name> - <artist_name> - <bpm> - <key> l
     resolveTrackNameParts({ trackId: 'my_custom_clip_2' }).songName,
     'my custom clip 2',
   );
+});
+
+test('clipSplitSeam identifies continuous split pairs and ignores looped or mismatched clips', () => {
+  const base = {
+    track_id: 'song_a',
+    deck: 'A',
+    target_bpm: null,
+    pitch_mode: 'KeyLock' as const,
+    sync_mode: 'Beatmatched' as const,
+    gain_trim_db: 0,
+    origin: { stmt_id: 1, node_id: 1, byte_start: 0, byte_end: 10, song: null, template_call_id: null },
+  };
+  const left = { ...base, id: 1, set_start_beat: 0, track_cue_in_beat: 0, duration_beats: 32 };
+  const right = {
+    ...base,
+    id: 2,
+    set_start_beat: 32,
+    track_cue_in_beat: 32,
+    duration_beats: 64,
+    origin: { stmt_id: 2, node_id: 2, byte_start: 20, byte_end: 30, song: null, template_call_id: null },
+  };
+  const loopRepeat = {
+    ...right,
+    id: 3,
+    set_start_beat: 96,
+    track_cue_in_beat: 32,
+    duration_beats: 64,
+  };
+  const shiftedBpm = { ...right, id: 4, target_bpm: 132 };
+
+  assert.equal(isCombinableSplitPair(left, right), true);
+  assert.equal(isCombinableSplitPair(right, loopRepeat), false);
+  assert.equal(isCombinableSplitPair(left, shiftedBpm), false);
+
+  const seams = collectCombinableSplitSeams([left, right, loopRepeat], 'A');
+  assert.equal(seams.length, 1);
+  assert.equal(seams[0].seamBeat, 32);
+
+  const hit = findHitSplitSeam([left, right, loopRepeat], 'A', 324, (b) => b * 10, 8);
+  assert.ok(hit);
+  assert.equal(hit.left.id, 1);
+  assert.equal(hit.right.id, 2);
+  assert.equal(findHitSplitSeam([left, right], 'A', 340, (b) => b * 10, 8), null);
 });

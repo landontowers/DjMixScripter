@@ -91,6 +91,10 @@ export const backendIpc = {
     return invoke('split_song_placement', { placementId, splitBeat });
   },
 
+  combineSplitPlacements(leftId: number, rightId: number): Promise<ProjectSnapshot> {
+    return invoke('combine_split_placements', { leftId, rightId });
+  },
+
   loopSongRegion(
     placementId: number,
     loopStartBeat: number,

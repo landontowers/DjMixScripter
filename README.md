@@ -105,7 +105,7 @@ they need nothing in `examples/` or `songs/`.
 
 Click a clip (when no effect is active—press `Esc` to exit effect-drawing mode) to select it and inspect it under the **Inspector** tab:
 
-- **Move & multi-select:** Drag a clip horizontally in time or vertically onto another deck; all effects attached to that song move with it. Hold **`Alt`** while dragging to bypass grid snapping. Use **`Ctrl/Cmd+Click`** or **`Ctrl/Cmd+A`** to select multiple clips and move or delete (`Del`/`Backspace`) them in sync.
+- **Move & multi-select:** Drag a clip horizontally in time or vertically onto another deck; all effects attached to that song move with it. Hold **`Ctrl`** (or **`Cmd`** on macOS) while dragging—or toggle **Ripple** in the top bar—to also shift every song starting after it by the same beat delta (keeping each following song on its own deck) so downstream transitions stay in sync. Hold **`Alt`** while dragging to bypass grid snapping, and use **`Ctrl/Cmd+Click`** or **`Ctrl/Cmd+A`** to select multiple clips.
 - **Trim (`cue_in` / `duration`):** Drag the left or right edge of any clip to crop or reveal its intro/outro cleanly along the beatgrid.
 - **Split at playhead:** Position the playhead inside a single selected clip and click **Split** in the Clip Inspector. Automation crossing the split is partitioned cleanly across the two resulting clips.
 - **Loop a region:** Click **Loop Reg** in the Clip Inspector, drag across the clip waveform to highlight a region, pick **`×2`**, **`×4`**, **`×8`**, or a custom repeat count (`2–64`), and click **Apply**.
@@ -208,6 +208,7 @@ CLI commands (`cargo run --release -p mix-cli -- <command>` or `djmix`):
 | Delete Selected Keyframe or Clip(s) | `Del` or `Backspace` (or right-click keyframe) |
 | Cancel Drag / Deselect Effect / Clear Selection | `Esc` |
 | Unsnap Beat Grid (Clip or Keyframe Drag) | Hold `Alt` |
+| Ripple Sync Following Songs During Clip Drag | Hold `Ctrl/Cmd` (or toggle **Ripple** in top bar) |
 | Shape Line into S-Curve / Insert Point on Line | Drag sloped line / Click line (`Alt+Drag` to insert) |
 | Range-Clear Automation | `Shift+Drag` across deck lanes |
 | Zoom / Pan Timeline | `Wheel` over lanes / `Shift+Wheel` or Trackpad swipe |

@@ -42,6 +42,7 @@ class UiStore {
   viewStartBeat = $state(0);
   visibleBeats = $state(64); // Default 16-bar window
   followPlayhead = $state(false);
+  rippleDrag = $state(false);
   dockCollapsed = $state(false);
   dockTab = $state<'inspector' | 'library'>('inspector');
   libraryTargetDeck = $state<string>('A');
@@ -52,6 +53,7 @@ class UiStore {
   laneResizing = $state(false);
   hoverBeat = $state<number | null>(null);
   altHeld = $state(false);
+  ctrlHeld = $state(false);
   selectedKeyframe = $state<SelectedKeyframe | null>(null);
   cancelDragToken = $state(0);
   /** Whether a pointer drag is in progress on the timeline, kept current by the canvas. */
@@ -88,6 +90,10 @@ class UiStore {
 
   currentSnapStep(): number {
     return Math.max(0.0625, this.currentBeatMarkerStep() / 4);
+  }
+
+  get rippleActive(): boolean {
+    return this.rippleDrag || this.ctrlHeld;
   }
 
   snapBeat(rawBeat: number, altOverride = false): number {

@@ -374,6 +374,15 @@
     >
       Follow
     </button>
+    <button
+      type="button"
+      class="ui-btn"
+      aria-pressed={uiStore.rippleActive}
+      title="Ripple Sync: hold Ctrl while dragging (or toggle here) to shift all songs starting after the dragged song"
+      onclick={() => (uiStore.rippleDrag = !uiStore.rippleDrag)}
+    >
+      Ripple
+    </button>
 
     <span class="sep" role="separator" aria-orientation="vertical"></span>
 
