@@ -769,6 +769,64 @@ pub fn combine_split_songs(
     apply_edits(src, edits)
 }
 
+/// A rendered audio file that takes the place of several songs (see [`replace_songs_with_track`]).
+#[derive(Debug, Clone)]
+pub struct BouncedTrack<'a> {
+    pub track_id: &'a str,
+    /// The file's path as the script writes it.
+    pub path: &'a str,
+    pub bpm: f64,
+    pub downbeat_sec: f64,
+    /// Declared loudness: the mix's target, so the file plays at the level it was rendered at.
+    pub lufs: f64,
+    pub deck: &'a str,
+    pub start: f64,
+    pub cue_in: f64,
+    pub duration: f64,
+}
+
+/// Replaces songs (with their effects, which the file has baked in) by one `play` of a new
+/// `track`: the declaration goes before the timeline, the `play` at the timeline's end.
+pub fn replace_songs_with_track(
+    src: &str,
+    play_ids: &[NodeId],
+    track: &BouncedTrack,
+) -> Result<String, DslError> {
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    for id in play_ids {
+        match index.stmts.get(id).map(|s| &s.node) {
+            Some(TimelineStmt::Play(_)) => {}
+            _ => return Err(DslError::Patch(format!("statement {id} is not a song"))),
+        }
+    }
+    let mut edits = deletion_edits(src, &index, play_ids)?;
+
+    let path = track.path.replace('\\', "\\\\").replace('"', "\\\"");
+    let decl = format!(
+        "track {} \"{path}\" {{\n  bpm = {:.4}\n  downbeat = {:.3}s\n  lufs = {:.2}\n}}\n\n",
+        track.track_id, track.bpm, track.downbeat_sec, track.lufs
+    );
+    let decl_at = ast
+        .items
+        .iter()
+        .find(|item| matches!(item.node, TopItem::Timeline(_)))
+        .map_or(src.len(), |item| item.span.start);
+    edits.push(Edit::insert(decl_at, decl));
+    edits.push(timeline_insert_edit(
+        src,
+        &ast,
+        &[
+            format!("play {} on deck {} at {} {{", track.track_id, track.deck, fmt_beats(track.start)),
+            format!("  cue_in = {}", fmt_signed_beats(track.cue_in)),
+            format!("  duration = {}", fmt_beats(track.duration)),
+            "  pitch_mode = key_lock".to_string(),
+            "}".to_string(),
+        ],
+    ));
+    apply_edits(src, edits)
+}
+
 /// The mix beat at which each of a song's effect statements starts (its earliest keyframe),
 /// keyed by the statement's id. Statements with no keyframes are left out.
 pub fn song_effect_starts(
@@ -1674,5 +1732,49 @@ timeline {
             .len(),
             2
         );
+    }
+
+    #[test]
+    fn songs_are_replaced_by_one_play_of_a_bounced_track() {
+        let src = "track one \"one.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\ntrack two \"two.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\ntimeline {\n  play one on deck A at 4b {\n    duration = 32b\n    ramp fader from 100% at 20b to 0% at 32b\n  }\n  play two on deck B at 24b {\n    duration = 16b\n  }\n  play one on deck A at 64b {\n    duration = 8b\n  }\n}\n";
+        let mix = compile(src);
+        let ids = [play_id(&mix, 1), play_id(&mix, 2)];
+        let out = replace_songs_with_track(
+            src,
+            &ids,
+            &BouncedTrack {
+                track_id: "combined_one_two",
+                path: "combined/combined_one_two.flac",
+                bpm: 120.0,
+                downbeat_sec: 0.0,
+                lufs: -14.0,
+                deck: "A",
+                start: 4.0,
+                cue_in: 4.0,
+                duration: 36.5,
+            },
+        )
+        .unwrap();
+        let merged = compile(&out);
+        assert_eq!(merged.placements.len(), 2, "{out}");
+        let kept = &merged.placements[0];
+        assert_eq!((kept.track_id.as_str(), kept.set_start_beat), ("one", 64.0));
+        let bounced = &merged.placements[1];
+        assert_eq!(bounced.track_id, "combined_one_two");
+        assert_eq!(bounced.deck, "A");
+        assert!((bounced.set_start_beat - 4.0).abs() < 1e-9);
+        assert!((bounced.track_cue_in_beat - 4.0).abs() < 1e-9);
+        assert!((bounced.duration_beats - 36.5).abs() < 1e-9);
+        // The baked-in fader ramp went with its song.
+        assert!(keyframes(&merged, &ParamTarget::DeckFader { deck: "A".into() }).is_empty());
+        assert!(out.contains("lufs = -14.00"), "{out}");
+
+        // Only songs can be replaced.
+        let fx_id = mix.automations[0].keyframes[0].origin.as_ref().unwrap().stmt_id;
+        assert!(replace_songs_with_track(src, &[fx_id], &BouncedTrack {
+            track_id: "x", path: "x.flac", bpm: 120.0, downbeat_sec: 0.0, lufs: -14.0,
+            deck: "A", start: 0.0, cue_in: 0.0, duration: 4.0,
+        })
+        .is_err());
     }
 }

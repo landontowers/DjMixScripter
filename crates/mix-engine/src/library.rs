@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mix_analysis::{AnalysisCache, AnalyzedTrack, fingerprint_file, read_display_metadata};
+use mix_analysis::{
+    AnalysisCache, AnalyzedTrack, fingerprint_file, read_display_metadata, write_atomic,
+};
 use mix_stems::{ExecutionProviderKind, StemCache};
 use mix_types::StemKind;
 use serde::{Deserialize, Serialize};
@@ -183,7 +185,13 @@ impl LibraryIndex {
     ) -> Self {
         let mut entries: HashMap<String, LibraryEntry> = HashMap::new();
         if let Ok(bytes) = std::fs::read(&index_path) {
-            if let Ok(list) = serde_json::from_slice::<Vec<LibraryEntry>>(&bytes) {
+            let parsed = serde_json::from_slice::<Vec<LibraryEntry>>(&bytes);
+            if parsed.is_err() {
+                // Keep an unreadable index for inspection instead of overwriting it with an
+                // empty library at the next save.
+                let _ = std::fs::rename(&index_path, index_path.with_extension("json.unreadable"));
+            }
+            if let Ok(list) = parsed {
                 for mut item in list {
                     if item.status == LibraryTrackStatus::Analyzing {
                         item.status = LibraryTrackStatus::Pending;
@@ -221,7 +229,7 @@ impl LibraryIndex {
         }
         let list: Vec<&LibraryEntry> = self.entries.values().collect();
         if let Ok(json) = serde_json::to_vec(&list) {
-            let _ = std::fs::write(&self.index_path, json);
+            let _ = write_atomic(&self.index_path, &json);
         }
     }
 
@@ -583,6 +591,24 @@ mod tests {
         let key = reloaded.snapshot().tracks[0].path.clone();
         assert!(reloaded.remove_track(&key));
         assert_eq!(reloaded.snapshot().total, 1);
+
+        // Quitting mid-analysis: a claimed track can be saved as Analyzing (another worker's save
+        // writes every entry); the next launch queues it again.
+        let claimed = reloaded.next_pending().expect("a requeued track to claim");
+        reloaded.persist();
+        let relaunched = LibraryIndex::load_or_new(index_path.clone(), &cache);
+        let entry = relaunched.entries.get(&claimed).expect("claimed track kept");
+        assert_eq!(entry.status, LibraryTrackStatus::Pending);
+
+        // An unreadable index is set aside, not overwritten by the next save.
+        std::fs::write(&index_path, b"[{\"path\": \"truncated").unwrap();
+        let mut fresh = LibraryIndex::load_or_new(index_path.clone(), &cache);
+        assert_eq!(fresh.snapshot().total, 0);
+        let aside = index_path.with_extension("json.unreadable");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"[{\"path\": \"truncated");
+        fresh.import_paths(&cache, &[music.clone()]);
+        assert_eq!(fresh.snapshot().total, 2, "re-importing restores the library from the cache");
+        assert!(aside.exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

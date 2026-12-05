@@ -83,7 +83,7 @@ they need nothing in `examples/` or `songs/`.
 - **Import audio into the Library:** Open the **Library** tab in the left Console Dock (`B` toggles dock collapse):
   - **+ Files** imports one or more `.flac` files.
   - **+ Folder** recursively scans a folder for `.flac` tracks.
-  - Imported tracks are analyzed in the background for **BPM**, **first downbeat**, **musical key**, **integrated loudness (LUFS)**, and dual-band waveform peaks, then cached locally on disk.
+  - Imported tracks are analyzed in the background for **BPM**, **first downbeat**, **musical key**, **integrated loudness (LUFS)**, and dual-band waveform peaks, then cached locally on disk. Several tracks are analyzed at once (about 1 s per track in a release build). You can quit at any time: finished tracks are kept and the rest resume on the next launch.
 - **Browse, search, & place on decks:**
   - Filter tracks by title, artist, BPM, or key, and sort by **A-Z**, **BPM**, or **Key**. The Library header and search bar stay pinned while you scroll through your track list.
   - Set **Target Deck** (`A`–`D`) and click **+** on any track (or click **+** inside a deck header) to append it cleanly at the next measure boundary, or **drag & drop** a track straight onto any deck lane at the exact beat you want.
@@ -106,8 +106,10 @@ they need nothing in `examples/` or `songs/`.
 Click a clip (when no effect is active—press `Esc` to exit effect-drawing mode) to select it and inspect it under the **Inspector** tab:
 
 - **Move & multi-select:** Drag a clip horizontally in time or vertically onto another deck; all effects attached to that song move with it. Hold **`Ctrl`** (or **`Cmd`** on macOS) while dragging—or toggle **Ripple** in the top bar—to also shift every song starting after it by the same beat delta (keeping each following song on its own deck) so downstream transitions stay in sync. Hold **`Alt`** while dragging to bypass grid snapping, and use **`Ctrl/Cmd+Click`** or **`Ctrl/Cmd+A`** to select multiple clips.
+- **Box select:** With no effect selected, drag from empty lane space to draw a box: it selects every song lying wholly inside it (in time) on the decks it touches. `Ctrl/Cmd+Drag` adds to the selection; `Esc` cancels the box.
+- **Right-click menu:** Right-click a song (it is selected first unless it is already part of the selection) for **Split at playhead**, which splits every selected song the playhead is inside, **Combine clips** and **Delete**. Combining touching parts of a split song joins them back into one clip, with their effects still editable. Any other selection of two or more songs (on any decks, touching or not) is rendered into a new FLAC in `combined/` beside the script, exactly as it sounds with its effects baked in, and one clip of that file replaces them: a mashup you can move, trim and add effects to as a single song. It needs one steady tempo across the selection; undo brings the songs back (the file stays on disk). With an effect selected, right-clicking one of its points still deletes the point.
 - **Trim (`cue_in` / `duration`):** Drag the left or right edge of any clip to crop or reveal its intro/outro cleanly along the beatgrid.
-- **Split at playhead:** Position the playhead inside a single selected clip and click **Split** in the Clip Inspector. Automation crossing the split is partitioned cleanly across the two resulting clips.
+- **Split at playhead:** Position the playhead inside a selected clip and click **Split** in the Clip Inspector (or use the right-click menu). Automation crossing the split is partitioned cleanly across the two resulting clips.
 - **Loop a region:** Click **Loop Reg** in the Clip Inspector, drag across the clip waveform to highlight a region, pick **`×2`**, **`×4`**, **`×8`**, or a custom repeat count (`2–64`), and click **Apply**.
 
 ### 4. Tempo, Beatmatching & Key/BPM Controls
@@ -205,7 +207,9 @@ CLI commands (`cargo run --release -p mix-cli -- <command>` or `djmix`):
 | New / Open / Export | `Ctrl/Cmd+N` / `Ctrl/Cmd+O` / `Ctrl/Cmd+E` |
 | Undo / Redo | `Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` (or `Ctrl/Cmd+Y`) |
 | Select All Clips | `Ctrl/Cmd+A` (when no text field is focused) |
-| Delete Selected Keyframe or Clip(s) | `Del` or `Backspace` (or right-click keyframe) |
+| Delete Selected Keyframe or Clip(s) | `Del` or `Backspace` (or right-click a point of the selected effect) |
+| Box-Select Songs | Drag from empty lane space with no effect selected (`Ctrl/Cmd+Drag` adds) |
+| Song Menu: Split at Playhead / Combine Clips / Delete | Right-click a song |
 | Cancel Drag / Deselect Effect / Clear Selection | `Esc` |
 | Unsnap Beat Grid (Clip or Keyframe Drag) | Hold `Alt` |
 | Ripple Sync Following Songs During Clip Drag | Hold `Ctrl/Cmd` (or toggle **Ripple** in top bar) |
@@ -216,9 +220,12 @@ CLI commands (`cargo run --release -p mix-cli -- <command>` or `djmix`):
 ## Working across machines
 
 - `examples/`, `exports/` and `songs/` are local and git-ignored. Track paths in a `.mix` are
-  resolved relative to the script, and the app writes them that way, so a project opens on
-  either machine as long as the songs sit in the same place relative to the script
-  (e.g. `examples/set.mix` -> `../songs/track.flac`).
+  resolved relative to the script, and the app writes them that way.
+- Song locations do not have to match between machines: when a song is not at the script's
+  path, the app finds it in your **Library** (by the `hash` fingerprint the app writes on each
+  `track`, or else by file name). Import your music folders into the Library on each machine
+  and the same `.mix` opens on both. Songs the Library does not have are named when the mix
+  opens, and load as soon as you import their folder. `djmix check` reports them too.
 - Track analysis (BPM, downbeat, key, loudness), `htdemucs` weights, and cached stems live in
   `~/.cache/djmixscripter/` on Linux (`$XDG_CACHE_HOME/djmixscripter`) and
   `~/Library/Caches/com.djmixscripter.studio` on macOS (preserving `~/.cache/djmixscripter` if already present); analysis is recomputed automatically when the analyzer version changes.

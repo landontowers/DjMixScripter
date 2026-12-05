@@ -8,6 +8,7 @@ use mix_stems::StemCache;
 use mix_types::{CompiledMix, MixError, TrackAsset};
 use serde::{Deserialize, Serialize};
 
+use crate::locate::TrackLocator;
 use crate::metadata::export_metadata;
 use crate::player::play_audio_blocking;
 use crate::renderer::{
@@ -20,6 +21,20 @@ pub struct ProjectSnapshot {
     pub script_path: Option<PathBuf>,
     pub script_text: String,
     pub compiled: CompiledMix,
+    /// Tracks whose file is neither at its path nor in the library: they play silent.
+    #[serde(default)]
+    pub missing_tracks: Vec<MissingTrack>,
+    /// Tracks whose file was not at its path and was found through the library instead.
+    #[serde(default)]
+    pub relocated_tracks: Vec<String>,
+}
+
+/// A track whose audio file could not be found.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MissingTrack {
+    pub id: String,
+    /// The path the script gives.
+    pub path: String,
 }
 
 /// Transport-agnostic backend service API used by `mix-cli` and the future Tauri GUI.
@@ -34,6 +49,9 @@ pub struct EngineService {
     compiled: Option<CompiledMix>,
     live_mix: Arc<std::sync::RwLock<(u64, CompiledMix)>>,
     live_stems: Arc<std::sync::RwLock<(u64, HashMap<String, DecodedTrackStems>)>>,
+    cache_dir: PathBuf,
+    missing_tracks: Vec<MissingTrack>,
+    relocated_tracks: Vec<String>,
 }
 
 impl EngineService {
@@ -41,7 +59,7 @@ impl EngineService {
         let stem_cache =
             StemCache::new(cache_dir.clone()).map_err(|e| MixError::DspInit(e.to_string()))?;
         Ok(Self {
-            cache: AnalysisCache::new(cache_dir)?,
+            cache: AnalysisCache::new(cache_dir.clone())?,
             stem_cache,
             peaks: HashMap::new(),
             decoded_tracks: HashMap::new(),
@@ -51,6 +69,9 @@ impl EngineService {
             compiled: None,
             live_mix: Arc::new(std::sync::RwLock::new((0, CompiledMix::default()))),
             live_stems: Arc::new(std::sync::RwLock::new((0, HashMap::new()))),
+            cache_dir,
+            missing_tracks: Vec::new(),
+            relocated_tracks: Vec::new(),
         })
     }
 
@@ -111,6 +132,8 @@ impl EngineService {
             script_path: self.script_path.clone(),
             script_text: self.script_text.clone(),
             compiled,
+            missing_tracks: self.missing_tracks.clone(),
+            relocated_tracks: self.relocated_tracks.clone(),
         })
     }
 
@@ -282,8 +305,11 @@ impl EngineService {
     fn compile_text(&mut self, text: &str) -> Result<ProjectSnapshot, MixError> {
         let ast = parse_script(text).map_err(|e| MixError::DspInit(e.to_string()))?;
 
-        // Pre-analyze any referenced track files that exist on disk
+        // Pre-analyze each track's file: at its path, or else wherever the library has it.
         let mut assets: HashMap<String, TrackAsset> = HashMap::new();
+        let mut locator: Option<TrackLocator> = None;
+        let mut missing_tracks = Vec::new();
+        let mut relocated_tracks = Vec::new();
         let base_dir = self
             .script_path
             .as_ref()
@@ -299,7 +325,26 @@ impl EngineService {
                 } else {
                     base_dir.join(candidate)
                 };
-                if resolved.exists() {
+                let resolved = if resolved.is_file() {
+                    Some(resolved)
+                } else {
+                    let hash = t.props.iter().find(|p| p.key == "hash").and_then(|p| match &p.value.node {
+                        mix_dsl::ast::Expr::StringLit(h) => Some(h.as_str()),
+                        _ => None,
+                    });
+                    let found = locator
+                        .get_or_insert_with(|| TrackLocator::from_cache_dir(&self.cache_dir))
+                        .locate(&resolved, hash);
+                    match &found {
+                        Some(_) => relocated_tracks.push(t.id.clone()),
+                        None => missing_tracks.push(MissingTrack {
+                            id: t.id.clone(),
+                            path: t.path.clone(),
+                        }),
+                    }
+                    found
+                };
+                if let Some(resolved) = resolved {
                     let mut analyzed = self.cache.load_or_analyze(t.id.clone(), &resolved)?;
                     analyzed.asset.path = resolved;
                     self.peaks.insert(t.id.clone(), analyzed.peaks);
@@ -344,6 +389,8 @@ impl EngineService {
 
         self.script_text = text.to_string();
         self.compiled = Some(compiled.clone());
+        self.missing_tracks = missing_tracks;
+        self.relocated_tracks = relocated_tracks;
         if let Ok(mut guard) = self.live_mix.write() {
             guard.0 = guard.0.wrapping_add(1);
             guard.1 = compiled.clone();
@@ -353,6 +400,8 @@ impl EngineService {
             script_path: self.script_path.clone(),
             script_text: self.script_text.clone(),
             compiled,
+            missing_tracks: self.missing_tracks.clone(),
+            relocated_tracks: self.relocated_tracks.clone(),
         })
     }
 }

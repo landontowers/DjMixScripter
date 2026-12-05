@@ -63,6 +63,19 @@ enum Command {
     },
 }
 
+/// Says on stderr which songs were found through the library and which are missing.
+fn report_tracks(snap: &mix_engine::ProjectSnapshot) {
+    if !snap.relocated_tracks.is_empty() {
+        eprintln!(
+            "found {} song(s) through the library (not at the script's paths)",
+            snap.relocated_tracks.len()
+        );
+    }
+    for m in &snap.missing_tracks {
+        eprintln!("missing: {} (\"{}\" is not on disk or in the library; it will be silent)", m.id, m.path);
+    }
+}
+
 fn default_cache_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -97,6 +110,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Check { script } => {
             let mut svc = EngineService::new(default_cache_dir()).map_err(|e| e.to_string())?;
             let snap = svc.load_script(&script).map_err(|e| e.to_string())?;
+            report_tracks(&snap);
             let beats = total_mix_beats(&snap.compiled);
             let secs = snap.compiled.tempo_map.beat_to_seconds(beats);
             println!(
@@ -125,7 +139,7 @@ fn run(cli: Cli) -> Result<(), String> {
             cue,
         } => {
             let mut svc = EngineService::new(default_cache_dir()).map_err(|e| e.to_string())?;
-            svc.load_script(&script).map_err(|e| e.to_string())?;
+            report_tracks(&svc.load_script(&script).map_err(|e| e.to_string())?);
 
             let (out_flac, export_dir, bundle_name) = resolve_export_paths(&script, output, name);
             std::fs::create_dir_all(&export_dir).map_err(|e| e.to_string())?;
@@ -186,7 +200,7 @@ fn run(cli: Cli) -> Result<(), String> {
             solo,
         } => {
             let mut svc = EngineService::new(default_cache_dir()).map_err(|e| e.to_string())?;
-            svc.load_script(&script).map_err(|e| e.to_string())?;
+            report_tracks(&svc.load_script(&script).map_err(|e| e.to_string())?);
             let opts = RenderOptions {
                 block_size: 512,
                 click_track,
@@ -203,7 +217,7 @@ fn run(cli: Cli) -> Result<(), String> {
             txt,
         } => {
             let mut svc = EngineService::new(default_cache_dir()).map_err(|e| e.to_string())?;
-            svc.load_script(&script).map_err(|e| e.to_string())?;
+            report_tracks(&svc.load_script(&script).map_err(|e| e.to_string())?);
             svc.export_metadata(&audio_name, cue.as_deref(), json.as_deref(), txt.as_deref())
                 .map_err(|e| e.to_string())?;
             println!("Exported metadata");

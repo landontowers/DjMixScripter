@@ -7,8 +7,8 @@ use mix_dsp::{
 };
 use mix_stems::StemCache;
 use mix_types::{
-    CompiledMix, EqBand, FilterMode, FilterParam, MixError, ParamTarget, PitchMode, StemKind,
-    SyncMode, TrackPlacement,
+    CompiledMix, EqBand, FilterMode, FilterParam, MixError, ParamTarget, PitchMode, PlacementId,
+    StemKind, SyncMode, TrackPlacement,
 };
 
 /// Aligned decoded stereo buffers for a track's 4 separated stems (`Vocals`, `Drums`, `Bass`, `Other`).
@@ -1115,6 +1115,54 @@ pub fn render_mix_range_with_stems(
     })
 }
 
+/// Renders only the songs `placement_ids`, exactly as they sound in the mix (their decks' effects,
+/// sends, crossfader and the master limiter), over `[start_sec, end_sec)`. The master limiter's
+/// lookahead delay is removed, so sample 0 is `start_sec` on the mix grid: a file of the result,
+/// played back at `start_sec`, lines up with the songs it replaces.
+pub fn render_placements_aligned(
+    mix: &CompiledMix,
+    placement_ids: &[PlacementId],
+    start_sec: f64,
+    end_sec: f64,
+    stem_cache: Option<&StemCache>,
+) -> Result<RenderedAudio, MixError> {
+    render_placements_aligned_from(mix, placement_ids, start_sec, end_sec, HashMap::new(), stem_cache)
+}
+
+fn render_placements_aligned_from(
+    mix: &CompiledMix,
+    placement_ids: &[PlacementId],
+    start_sec: f64,
+    end_sec: f64,
+    decoded: HashMap<String, Arc<DecodedFlac>>,
+    stem_cache: Option<&StemCache>,
+) -> Result<RenderedAudio, MixError> {
+    let mut sub = mix.clone();
+    sub.placements.retain(|p| placement_ids.contains(&p.id));
+    let mut engine =
+        MixPlaybackEngine::new(sub, decoded, start_sec, Some(end_sec), RenderOptions::default())?;
+    if let Some(sc) = stem_cache {
+        engine = engine.with_stem_cache(sc.clone());
+    }
+    let latency = engine.graph.limiter.latency_samples();
+    engine.end_sample += latency as u64;
+
+    let mut left = Vec::with_capacity(engine.total_samples());
+    let mut right = Vec::with_capacity(engine.total_samples());
+    while let Some((l, r, _)) = engine.next_block()? {
+        left.extend_from_slice(l);
+        right.extend_from_slice(r);
+    }
+    let skip = latency.min(left.len());
+    left.drain(..skip);
+    right.drain(..skip);
+    Ok(RenderedAudio {
+        sample_rate: engine.sample_rate(),
+        left,
+        right,
+    })
+}
+
 fn apply_automations(mix: &CompiledMix, sample: u64, graph: &mut AudioGraph) {
     for auto in &mix.automations {
         let val = auto.evaluate_at_sample(sample);
@@ -1615,6 +1663,25 @@ mod tests {
             let got = find_onset_near(&out_b, exp);
             let err = (got as isize - exp as isize).abs();
             assert!(err < 48, "Deck B beat {} misaligned: expected {exp}, got {got} (err={err})", 8.125 + b_off);
+        }
+
+        // Rendering only song 2 for a bounce: deck A's song is left out, and with the limiter's
+        // lookahead removed the beats sit exactly on the grid, measured from the window's start.
+        let start_sec = mix.tempo_map.beat_to_seconds(4.0);
+        let bounce = render_placements_aligned_from(&mix, &[2], start_sec, 8.0, decoded.clone(), None)
+            .unwrap();
+        let start_sample = mix.tempo_map.beat_to_sample(4.0, sr).round() as usize;
+        assert_eq!(bounce.left.len(), (8.0 * sr as f64).round() as usize - start_sample);
+        let song2_start = mix.tempo_map.beat_to_sample(8.125, sr).round() as usize - start_sample;
+        assert!(
+            bounce.left[..song2_start - 48].iter().all(|v| v.abs() < 1e-6),
+            "song 1 must not be in the bounce"
+        );
+        for b_off in [0.0, 4.0] {
+            let exp = mix.tempo_map.beat_to_sample(8.125 + b_off, sr).round() as usize - start_sample;
+            let got = find_onset_near(&bounce.left, exp);
+            let err = (got as isize - exp as isize).abs();
+            assert!(err < 48, "bounced beat {} misaligned: expected {exp}, got {got} (err={err})", 8.125 + b_off);
         }
     }
 

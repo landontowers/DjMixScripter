@@ -1,10 +1,32 @@
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mix_types::{MixError, TrackId};
 
 use crate::analyzer::{ANALYSIS_VERSION, AnalyzedTrack, analyze_flac_track};
+
+/// Writes `bytes` to `path` in one step: into a temporary file beside it, flushed to disk, then
+/// renamed over `path`. Anyone reading `path` (including the app's next launch after it was quit
+/// or killed mid-write) sees the old contents or the new, never part of a file, and two writers
+/// racing on the same path cannot interleave.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = File::create(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
 
 /// Content-addressed JSON cache for `AnalyzedTrack` results using BLAKE3.
 pub struct AnalysisCache {
@@ -46,7 +68,7 @@ impl AnalysisCache {
 
         let analyzed = analyze_flac_track(id, path)?;
         if let Ok(json) = serde_json::to_vec(&analyzed) {
-            let _ = std::fs::write(&cache_file, json);
+            let _ = write_atomic(&cache_file, &json);
         }
         Ok(analyzed)
     }
@@ -93,6 +115,42 @@ pub fn fingerprint_file(path: &Path) -> Result<String, MixError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_atomic_replaces_whole_files_and_leaves_no_temporaries() {
+        let dir = std::env::temp_dir().join(format!("djms_atomic_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.json");
+        write_atomic(&path, b"[1,2,3]").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"[1,2,3]");
+        write_atomic(&path, b"[]").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+
+        // Many writers racing on one file: it always ends up as one writer's whole contents.
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let body = format!("{{\"writer\":{i},\"pad\":\"{}\"}}", "x".repeat(64 * 1024));
+                    for _ in 0..20 {
+                        write_atomic(&path, body.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let last: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(last["writer"].is_u64());
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["index.json".to_string()], "temporary files left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn cache_clear_removes_only_json_files_and_counts_them() {

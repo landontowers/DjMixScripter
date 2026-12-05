@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { open, save } from '@tauri-apps/plugin-dialog';
   import DeckHeaderColumn from './DeckHeaderColumn.svelte';
   import MinimapNavBar from './MinimapNavBar.svelte';
-  import { MANIP_SPECS, type ManipSpec } from '../lib/manipSpecs';
+  import { MANIP_SPECS, formatBarBeat, type ManipSpec } from '../lib/manipSpecs';
   import {
     curveShape,
     curveTypeForTension,
@@ -24,11 +24,20 @@
     pendingPlacementBounds,
     type ConnectCandidate,
   } from '../lib/effectPlacement';
-  import { computeSyncedMoves, type SyncedMoveResult } from '../lib/placementSelection';
+  import {
+    computeSyncedMoves,
+    selectPlacementsInBox,
+    type SyncedMoveResult,
+  } from '../lib/placementSelection';
   import { selectEffectsInRange, targetDeck, type EffectSelection } from '../lib/effectRange';
   import { WebGlWaveformRenderer, type GlClipDraw } from '../lib/glWaveform';
   import { buildSongColorMap, songColorByIndex } from '../lib/songColors';
-  import { collectCombinableSplitSeams, findHitSplitSeam } from '../lib/clipSplitSeam';
+  import {
+    collectCombinableSplitSeams,
+    findCombinableChains,
+    findHitSplitSeam,
+    findPlacementsStraddlingBeat,
+  } from '../lib/clipSplitSeam';
   import { formatDeckClipLabel } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
@@ -104,6 +113,27 @@
   } | null>(null);
 
   // Shift+drag on the lanes: a window; effects lying wholly inside it are cleared on release.
+  /**
+   * Box selection of songs, dragged from empty lane space while no effect is selected. The
+   * anchor is kept in beats so the box stays put if the view pans during the drag.
+   */
+  let draggingBox = $state<{
+    anchorBeat: number;
+    anchorY: number;
+    x: number;
+    y: number;
+    /** Selection before the drag, restored if it is cancelled. */
+    priorIds: number[];
+    /** Ctrl/Cmd+drag adds the boxed songs to the prior selection. */
+    additive: boolean;
+    hasDragged: boolean;
+  } | null>(null);
+
+  /** Right-click menu for the selected song(s), at the pointer's client position. */
+  let clipMenu = $state<{ clientX: number; clientY: number } | null>(null);
+  let clipMenuEl = $state<HTMLDivElement | null>(null);
+  let clipMenuPos = $state<{ left: number; top: number }>({ left: 0, top: 0 });
+
   let draggingClear = $state<{
     anchorBeat: number;
     beat: number;
@@ -1252,6 +1282,22 @@
       ctx.fillText(label, lx + 5, wy0 + 16);
     }
 
+    // Box selection of songs
+    if (draggingBox?.hasDragged) {
+      const bx0 = beatToX(draggingBox.anchorBeat, pxPerBeat);
+      const left = Math.min(bx0, draggingBox.x);
+      const top = Math.min(draggingBox.anchorY, draggingBox.y);
+      const w = Math.abs(draggingBox.x - bx0);
+      const h = Math.abs(draggingBox.y - draggingBox.anchorY);
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.08)';
+      ctx.fillRect(left, top, w, h);
+      ctx.save();
+      ctx.strokeStyle = '#38bdf8';
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(left + 0.5, top + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
+      ctx.restore();
+    }
+
     // Two-click rubber-band line preview from Click 1 to live snapped pointer spot
     if (pendingAnchor) {
       const idx = Math.max(0, decks.indexOf(pendingAnchor.deckId));
@@ -1381,9 +1427,12 @@
     }
   });
 
-  // Cancel any in-progress drag on Escape
+  // Cancel any in-progress drag on Escape. Only the token is tracked: the token stays above zero
+  // after the first Escape, so tracking the drag state too would cancel every later drag as it
+  // starts.
   $effect(() => {
-    if (uiStore.cancelDragToken > 0) {
+    if (uiStore.cancelDragToken === 0) return;
+    untrack(() => {
       if (draggingDeckHeight) {
         uiStore.laneHeight = draggingDeckHeight.startHeight;
         uiStore.laneHeightCustom = draggingDeckHeight.wasCustom;
@@ -1397,7 +1446,12 @@
       draggingClear = null;
       draggingDeckHeight = null;
       pendingAnchor = null;
-    }
+      if (draggingBox) {
+        projectStore.selectedPlacementIds = draggingBox.priorIds;
+        draggingBox = null;
+      }
+      clipMenu = null;
+    });
   });
 
   // Cancel pending placement if user changes effect, opens loop select tool, or removes anchor.
@@ -1434,6 +1488,7 @@
       draggingTrim ||
       draggingKf ||
       draggingClear ||
+      draggingBox ||
       draggingDeckHeight ||
       pendingAnchor
     );
@@ -1484,6 +1539,7 @@
     void draggingTrim;
     void draggingLoop;
     void draggingClear;
+    void draggingBox;
     void draggingDeckHeight;
     void hoveredSplitSeam;
     if (scrollWrapEl) {
@@ -1502,6 +1558,7 @@
     void uiStore.visibleBeats;
     void uiStore.laneHeight;
     void draggingClear;
+    void draggingBox;
     void draggingKf;
     void pendingAnchor;
     void hoveredSplitSeam;
@@ -2153,11 +2210,43 @@
       }
     }
 
+    uiStore.selectedKeyframe = null;
+
+    // Empty lane background with no effect selected: a drag boxes songs to select them; a plain
+    // click deselects and seeks on release (handleLanesPointerUp).
+    if (projectStore.activeManipulation === 'all' && !projectStore.loopSelectMode) {
+      draggingBox = {
+        anchorBeat: rawBeat,
+        anchorY: y,
+        x,
+        y,
+        priorIds: [...projectStore.selectedPlacementIds],
+        additive: mod,
+        hasDragged: false,
+      };
+      return;
+    }
+
     // Clicked empty lane background: deselect clip(s) & keyframe, seek playhead
     projectStore.clearPlacementSelection();
-    uiStore.selectedKeyframe = null;
     const beat = Math.max(0, Math.min(maxBeats, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
     await projectStore.seekToBeat(beat);
+  }
+
+  /** The songs a box selection drag currently takes, joined with the prior selection if additive. */
+  function boxedPlacementIds(box: NonNullable<typeof draggingBox>, pxPerBeat: number): number[] {
+    const snap = projectStore.snapshot;
+    if (!snap) return [];
+    const inBox = selectPlacementsInBox(
+      snap.compiled.placements,
+      snap.compiled.decks,
+      { x0: beatToX(box.anchorBeat, pxPerBeat), y0: box.anchorY, x1: box.x, y1: box.y },
+      (b) => beatToX(b, pxPerBeat),
+      uiStore.laneHeight,
+      CLIP_PAD_Y,
+    );
+    if (!box.additive) return inBox;
+    return [...box.priorIds, ...inBox.filter((id) => !box.priorIds.includes(id))];
   }
 
   function handleLanesPointerMove(e: PointerEvent) {
@@ -2168,6 +2257,21 @@
     const pxPerBeat = rect.width / uiStore.visibleBeats;
     const laneH = uiStore.laneHeight;
     uiStore.hoverBeat = Math.max(0, xToBeat(x, pxPerBeat));
+
+    if (draggingBox) {
+      const hasDragged =
+        draggingBox.hasDragged ||
+        Math.hypot(x - beatToX(draggingBox.anchorBeat, pxPerBeat), y - draggingBox.anchorY) >= 4;
+      draggingBox = { ...draggingBox, x, y, hasDragged };
+      if (hasDragged) {
+        const ids = boxedPlacementIds(draggingBox, pxPerBeat);
+        const current = projectStore.selectedPlacementIds;
+        if (ids.length !== current.length || ids.some((id, i) => id !== current[i])) {
+          projectStore.selectedPlacementIds = ids;
+        }
+      }
+      return;
+    }
 
     if (draggingClear) {
       const decks = projectStore.snapshot.compiled.decks;
@@ -2443,6 +2547,24 @@
       return;
     }
 
+    if (draggingBox) {
+      const box = draggingBox;
+      draggingBox = null;
+      if (box.hasDragged) {
+        const n = projectStore.selectedPlacementIds.length;
+        projectStore.statusMessage =
+          n === 0
+            ? 'No songs lie wholly inside the box'
+            : `Selected ${n} song${n === 1 ? '' : 's'}`;
+        return;
+      }
+      projectStore.clearPlacementSelection();
+      await projectStore.seekToBeat(
+        Math.max(0, Math.min(uiStore.totalBeats(), uiStore.snapBeat(box.anchorBeat, e.altKey))),
+      );
+      return;
+    }
+
     if (draggingClear) {
       const win = clearWindow();
       const sel = clearSelection();
@@ -2605,57 +2727,173 @@
     }
   }
 
-  async function deleteKeyframeAtPointer(e: MouseEvent) {
-    if (e.type === 'contextmenu' && (pendingAnchor || draggingPlacement || e.ctrlKey)) {
-      e.preventDefault();
-      if (pendingAnchor) {
-        pendingAnchor = null;
-      }
-      return;
-    }
-    if (!lanesCanvasEl || !projectStore.snapshot) return;
+  /** The keyframe of a visible lane under the pointer, if any. */
+  function keyframeAtPointer(e: MouseEvent) {
+    if (!lanesCanvasEl || !projectStore.snapshot) return null;
     const rect = lanesCanvasEl.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     const pxPerBeat = rect.width / uiStore.visibleBeats;
     const decks = projectStore.snapshot.compiled.decks;
     const laneH = uiStore.laneHeight;
+    const idx = Math.floor(y / laneH);
+    if (idx < 0 || idx >= decks.length) return null;
+    const hit = findNearestKeyframeHit(
+      projectStore.snapshot.compiled.automations,
+      visibleSpecs(),
+      decks[idx],
+      x,
+      y,
+      idx * laneH,
+      laneH,
+      (b) => beatToX(b, pxPerBeat),
+      valToY,
+    );
+    return hit?.kf.origin ? hit : null;
+  }
 
-    for (let idx = 0; idx < decks.length; idx++) {
-      const y0 = idx * laneH;
-      if (y < y0 || y > y0 + laneH) continue;
-      const kfHit = findNearestKeyframeHit(
-        projectStore.snapshot.compiled.automations,
-        visibleSpecs(),
-        decks[idx],
-        x,
-        y,
-        y0,
-        laneH,
-        (b) => beatToX(b, pxPerBeat),
-        valToY,
-      );
-      if (kfHit?.kf.origin) {
-        e.preventDefault();
-        if (
-          uiStore.selectedKeyframe &&
-          uiStore.selectedKeyframe.origin.byte_start === kfHit.kf.origin.byte_start
-        ) {
-          uiStore.selectedKeyframe = null;
-        }
-        await projectStore.patchAst({
-          kind: 'DeleteKeyframe',
-          origin: kfHit.kf.origin,
-        });
-        return;
-      }
+  /** The song clip under the pointer, if any. */
+  function placementAtPointer(e: MouseEvent): TrackPlacement | null {
+    if (!lanesCanvasEl || !projectStore.snapshot) return null;
+    const rect = lanesCanvasEl.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const pxPerBeat = rect.width / uiStore.visibleBeats;
+    const decks = projectStore.snapshot.compiled.decks;
+    const laneH = uiStore.laneHeight;
+    const idx = Math.floor(y / laneH);
+    if (idx < 0 || idx >= decks.length) return null;
+    if (y < idx * laneH + CLIP_PAD_Y || y > (idx + 1) * laneH - CLIP_PAD_Y) return null;
+    return (
+      projectStore.snapshot.compiled.placements.find((p) => {
+        if (p.deck !== decks[idx]) return false;
+        const x0 = beatToX(p.set_start_beat, pxPerBeat);
+        return x >= x0 && x <= x0 + p.duration_beats * pxPerBeat;
+      }) ?? null
+    );
+  }
+
+  async function deleteKeyframe(hit: NonNullable<ReturnType<typeof keyframeAtPointer>>) {
+    const origin = hit.kf.origin!;
+    if (uiStore.selectedKeyframe && uiStore.selectedKeyframe.origin.byte_start === origin.byte_start) {
+      uiStore.selectedKeyframe = null;
     }
+    await projectStore.patchAst({ kind: 'DeleteKeyframe', origin });
+  }
 
-    if (e.type === 'dblclick' && hitDeckBoundary(y, decks.length, laneH) !== null) {
+  /**
+   * Right-click: on a song, open the song menu (selecting the song first unless it is already
+   * part of the selection). With an effect selected, right-clicking one of its points deletes
+   * the point instead; with none selected, songs take priority so the menu is never a surprise
+   * deletion.
+   */
+  function handleLanesContextMenu(e: MouseEvent) {
+    // macOS turns Ctrl+click (multi-select) into a context menu event; ignore it, and any
+    // right-click in the middle of a drag or two-click placement.
+    if (pendingAnchor || draggingPlacement || draggingBox || e.ctrlKey) {
+      e.preventDefault();
+      pendingAnchor = null;
+      return;
+    }
+    if (!projectStore.snapshot) return;
+    const song = placementAtPointer(e);
+    const effectSelected = projectStore.activeManipulation !== 'all';
+    const kfHit = song && !effectSelected ? null : keyframeAtPointer(e);
+    if (kfHit) {
+      e.preventDefault();
+      void deleteKeyframe(kfHit);
+      return;
+    }
+    if (!song) return;
+    e.preventDefault();
+    if (!projectStore.isPlacementSelected(song.id)) {
+      projectStore.selectPlacement(song.id, 'replace');
+    }
+    uiStore.selectedKeyframe = null;
+    hoveredSplitSeam = null;
+    clipMenuPos = { left: e.clientX, top: e.clientY };
+    clipMenu = { clientX: e.clientX, clientY: e.clientY };
+  }
+
+  async function handleLanesDoubleClick(e: MouseEvent) {
+    const kfHit = keyframeAtPointer(e);
+    if (kfHit) {
+      e.preventDefault();
+      await deleteKeyframe(kfHit);
+      return;
+    }
+    const decks = projectStore.snapshot?.compiled.decks;
+    if (!lanesCanvasEl || !decks) return;
+    const y = e.clientY - lanesCanvasEl.getBoundingClientRect().top;
+    if (hitDeckBoundary(y, decks.length, uiStore.laneHeight) !== null) {
       e.preventDefault();
       uiStore.resetLaneHeight(scrollWrapEl?.clientHeight, decks.length);
     }
   }
+
+  // What the song menu can do with the current selection.
+  const menuSelection = $derived.by(() => {
+    if (!clipMenu || !projectStore.snapshot) return [];
+    const ids = projectStore.selectedPlacementIds;
+    return projectStore.snapshot.compiled.placements.filter((p) => ids.includes(p.id));
+  });
+  const menuSplitCount = $derived(
+    findPlacementsStraddlingBeat(menuSelection, projectStore.cursorBeat).length,
+  );
+  const menuCombineCount = $derived(
+    findCombinableChains(menuSelection).reduce((n, chain) => n + chain.length, 0),
+  );
+
+  function closeClipMenu() {
+    clipMenu = null;
+  }
+
+  async function runClipMenu(action: 'split' | 'combine' | 'delete') {
+    clipMenu = null;
+    if (action === 'split') await projectStore.splitSelectedAtCursor();
+    else if (action === 'combine') await projectStore.combineSelectedPlacements();
+    else await projectStore.removePlacements([...projectStore.selectedPlacementIds]);
+  }
+
+  // Keep the menu on screen once its size is known.
+  $effect(() => {
+    if (!clipMenu || !clipMenuEl) return;
+    const { clientX, clientY } = clipMenu;
+    const w = clipMenuEl.offsetWidth;
+    const h = clipMenuEl.offsetHeight;
+    clipMenuPos = {
+      left: Math.max(4, Math.min(clientX, window.innerWidth - w - 4)),
+      top: Math.max(4, Math.min(clientY, window.innerHeight - h - 4)),
+    };
+  });
+
+  // Close the menu on any press outside it, Escape (before the app's own Escape handling), wheel,
+  // resize or losing focus.
+  $effect(() => {
+    if (!clipMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (clipMenuEl && e.target instanceof Node && clipMenuEl.contains(e.target)) return;
+      closeClipMenu();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeClipMenu();
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('wheel', closeClipMenu, { capture: true, passive: true });
+    window.addEventListener('resize', closeClipMenu);
+    window.addEventListener('blur', closeClipMenu);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('wheel', closeClipMenu, true);
+      window.removeEventListener('resize', closeClipMenu);
+      window.removeEventListener('blur', closeClipMenu);
+    };
+  });
 
   function handleLibraryDrop(e: DragEvent) {
     const flacPath = e.dataTransfer?.getData('application/x-djmix-track-path');
@@ -2749,8 +2987,8 @@
           uiStore.hoverBeat = null;
           hoveredSplitSeam = null;
         }}
-        oncontextmenu={deleteKeyframeAtPointer}
-        ondblclick={deleteKeyframeAtPointer}
+        oncontextmenu={handleLanesContextMenu}
+        ondblclick={handleLanesDoubleClick}
         ondragover={(e) => {
           const types = e.dataTransfer ? Array.from(e.dataTransfer.types) : [];
           if (types.includes('application/x-djmix-track-path') && projectStore.snapshot) {
@@ -2781,9 +3019,126 @@
 
   <!-- Pinned 32px Overview Minimap + Logarithmic Zoom Bar -->
   <MinimapNavBar />
+
+  {#if clipMenu}
+    {@const count = menuSelection.length}
+    {@const joinsSplits = count >= 2 && menuCombineCount === count}
+    <div
+      bind:this={clipMenuEl}
+      class="clip-menu"
+      role="menu"
+      tabindex="-1"
+      aria-label={count === 1 ? 'Song' : `${count} songs`}
+      style:left="{clipMenuPos.left}px"
+      style:top="{clipMenuPos.top}px"
+      oncontextmenu={(e) => e.preventDefault()}
+    >
+      <div class="clip-menu-title">{count === 1 ? '1 song selected' : `${count} songs selected`}</div>
+      <button
+        type="button"
+        role="menuitem"
+        disabled={menuSplitCount === 0}
+        title={menuSplitCount === 0
+          ? 'Move the playhead inside a selected song to split it there'
+          : 'Split the selected song(s) under the playhead; effects go with their part'}
+        onclick={() => runClipMenu('split')}
+      >
+        <span>{menuSplitCount > 1 ? `Split ${menuSplitCount} songs at playhead` : 'Split at playhead'}</span>
+        <span class="clip-menu-hint tabular">{formatBarBeat(projectStore.cursorBeat)}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        disabled={count < 2 || projectStore.bouncing}
+        title={count < 2
+          ? 'Select two or more songs to combine them'
+          : joinsSplits
+            ? 'Join the touching parts of a split song back into one clip, keeping its effects editable'
+            : 'Render the selected songs, as they sound with their effects, into one new file that replaces them'}
+        onclick={() => runClipMenu('combine')}
+      >
+        <span>{count > 2 ? `Combine ${count} clips` : 'Combine clips'}</span>
+        {#if count >= 2}
+          <span class="clip-menu-hint">{joinsSplits ? 'rejoin split' : 'into new file'}</span>
+        {/if}
+      </button>
+      <div class="clip-menu-sep" role="separator"></div>
+      <button type="button" role="menuitem" class="danger" onclick={() => runClipMenu('delete')}>
+        <span>{count === 1 ? 'Delete song' : `Delete ${count} songs`}</span>
+        <span class="clip-menu-hint">Del</span>
+      </button>
+    </div>
+  {/if}
 </div>
 
 <style>
+  .clip-menu {
+    position: fixed;
+    z-index: 50;
+    min-width: 210px;
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .clip-menu-title {
+    padding: 4px 8px 6px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .clip-menu button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 6px 8px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .clip-menu button:hover:not(:disabled),
+  .clip-menu button:focus-visible {
+    background: var(--bg-control-hover);
+    outline: none;
+  }
+
+  .clip-menu button:disabled {
+    color: var(--text-disabled);
+    cursor: default;
+  }
+
+  .clip-menu button.danger:hover {
+    color: var(--accent-danger);
+  }
+
+  .clip-menu-hint {
+    color: var(--text-muted);
+    font-size: 11px;
+  }
+
+  .clip-menu button:disabled .clip-menu-hint {
+    color: var(--text-disabled);
+  }
+
+  .clip-menu-sep {
+    height: 1px;
+    margin: 4px 2px;
+    background: var(--border-subtle);
+  }
+
   .arrangement {
     flex: 1;
     min-width: 0;

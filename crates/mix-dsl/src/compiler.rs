@@ -267,6 +267,17 @@ pub fn compile_script(
                     let _ = eval_number(&prop.value, &HashMap::new())?;
                 }
                 "lufs" => asset.integrated_lufs = eval_number(&prop.value, &HashMap::new())?,
+                // The file's content fingerprint, which the engine uses to find the file in the
+                // library when it is not at `path` (see `EngineService`).
+                "hash" => {
+                    if !matches!(prop.value.node, Expr::StringLit(_)) {
+                        return Err(DslError::Compile {
+                            start: prop.span.start,
+                            end: prop.span.end,
+                            msg: "track 'hash' must be a quoted string".into(),
+                        });
+                    }
+                }
                 other => {
                     return Err(DslError::Compile {
                         start: prop.span.start,

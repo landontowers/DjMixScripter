@@ -60,48 +60,55 @@ impl LibraryWorker {
         if let Ok(mut guard) = self.app.lock() {
             *guard = Some(app_handle);
         }
-        let worker = Arc::clone(self);
-        let _ = std::thread::Builder::new()
-            .name("mix-library-analyzer".into())
-            .spawn(move || {
-                let Ok(cache) = mix_analysis::AnalysisCache::new(worker.cache_dir.clone()) else {
-                    return;
-                };
-                loop {
-                    let (path, active_snap) = {
-                        let Ok(mut guard) = worker.index.lock() else {
-                            return;
-                        };
-                        let next = loop {
-                            if let Some(p) = guard.next_pending() {
-                                break p;
-                            }
-                            guard = match worker.wake.wait(guard) {
-                                Ok(g) => g,
-                                Err(_) => return,
+        // Each analysis is single-threaded, so several run side by side. Half the cores, at most
+        // four: an analysis peaks near 2 GB of memory, and playback needs CPU headroom.
+        let analyzers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get() / 2)
+            .clamp(1, 4);
+        for n in 0..analyzers {
+            let worker = Arc::clone(self);
+            let _ = std::thread::Builder::new()
+                .name(format!("mix-library-analyzer-{n}"))
+                .spawn(move || {
+                    let Ok(cache) = mix_analysis::AnalysisCache::new(worker.cache_dir.clone()) else {
+                        return;
+                    };
+                    loop {
+                        let (path, active_snap) = {
+                            let Ok(mut guard) = worker.index.lock() else {
+                                return;
                             };
+                            let next = loop {
+                                if let Some(p) = guard.next_pending() {
+                                    break p;
+                                }
+                                guard = match worker.wake.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                            };
+                            (next, guard.snapshot())
                         };
-                        (next, guard.snapshot())
-                    };
-                    worker.emit_snapshot(&active_snap);
+                        worker.emit_snapshot(&active_snap);
 
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        cache.load_or_analyze("library".into(), Path::new(&path))
-                    }));
-                    let done_snap = {
-                        let Ok(mut guard) = worker.index.lock() else {
-                            return;
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            cache.load_or_analyze("library".into(), Path::new(&path))
+                        }));
+                        let done_snap = {
+                            let Ok(mut guard) = worker.index.lock() else {
+                                return;
+                            };
+                            match result {
+                                Ok(Ok(analyzed)) => guard.mark_ready(&path, &analyzed),
+                                Ok(Err(e)) => guard.mark_failed(&path, e.to_string()),
+                                Err(_) => guard.mark_failed(&path, "Track analysis panicked".into()),
+                            }
+                            guard.snapshot()
                         };
-                        match result {
-                            Ok(Ok(analyzed)) => guard.mark_ready(&path, &analyzed),
-                            Ok(Err(e)) => guard.mark_failed(&path, e.to_string()),
-                            Err(_) => guard.mark_failed(&path, "Track analysis panicked".into()),
-                        }
-                        guard.snapshot()
-                    };
-                    worker.emit_snapshot(&done_snap);
-                }
-            });
+                        worker.emit_snapshot(&done_snap);
+                    }
+                });
+        }
 
         let stem_worker = Arc::clone(self);
         let _ = std::thread::Builder::new()
@@ -647,6 +654,7 @@ fn build_add_song_script(
     downbeat: f64,
     dur_samples: u64,
     sample_rate: u32,
+    content_hash: Option<&str>,
 ) -> Result<String, String> {
     let dur_sec = dur_samples as f64 / sample_rate.max(1) as f64;
     let downbeat_beats = (downbeat * bpm / 60.0).max(0.0);
@@ -677,8 +685,12 @@ fn build_add_song_script(
     let start_str = mix_dsl::song_edit::fmt_beats(place_beat);
 
     let escaped_path = script_path_text.replace('\\', "\\\\").replace('"', "\\\"");
+    // The fingerprint lets the library find the file on a machine where it lives elsewhere.
+    let hash_line = content_hash
+        .map(|h| format!("  hash = \"{h}\"\n"))
+        .unwrap_or_default();
     let track_decl = format!(
-        "track {track_id} \"{escaped_path}\" {{\n  bpm = {bpm:.2}\n  downbeat = {downbeat:.3}s\n}}\n\n"
+        "track {track_id} \"{escaped_path}\" {{\n  bpm = {bpm:.2}\n  downbeat = {downbeat:.3}s\n{hash_line}}}\n\n"
     );
     let play_decl = format!(
         "  play {track_id} on deck {deck} at {start_str} {{\n    cue_in = {cue_in_str}\n    duration = {dur_beats:.1}b\n    pitch_mode = key_lock\n  }}\n"
@@ -777,6 +789,7 @@ async fn add_song_to_deck(
             downbeat,
             analyzed.asset.duration_samples,
             analyzed.asset.sample_rate,
+            fingerprint_file(Path::new(&flac_path)).ok().as_deref(),
         )?;
 
         eng.commit_script_text(&updated).map_err(|e| e.to_string())
@@ -1279,6 +1292,173 @@ fn combine_split_placements(
     })
 }
 
+/// Beats rendered past the songs' end to catch effect tails (echo, reverb); the clip keeps
+/// only the part still sounding.
+const BOUNCE_TAIL_BEATS: f64 = 16.0;
+
+/// Combines songs that need not touch or share a deck (a mashup): renders them, exactly as they
+/// sound in the mix with their effects baked in, into one new FLAC in `combined/` beside the
+/// script, and puts a single song of that file in their place. The render starts on the bar
+/// line at or before the first song, so the file's bars line up with the mix; the clip starts
+/// where the first song did and ends where the last one does, or later while an effect tail is
+/// still sounding. Undo restores the songs; the file stays on disk.
+#[tauri::command]
+async fn bounce_placements(
+    state: State<'_, AppState>,
+    placement_ids: Vec<u64>,
+) -> Result<ProjectSnapshot, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        // Rendering takes a while: work from a snapshot so playback and the UI are not held up.
+        let snap = engine
+            .lock()
+            .map_err(|e| e.to_string())?
+            .snapshot()
+            .map_err(|e| e.to_string())?;
+        let mix = &snap.compiled;
+        if placement_ids.len() < 2 {
+            return Err("select at least two songs to combine".into());
+        }
+        let mut chosen: Vec<TrackPlacement> = Vec::new();
+        let mut play_ids = Vec::new();
+        for id in &placement_ids {
+            chosen.push(find_placement(mix, *id).map_err(|e| e.to_string())?.clone());
+            play_ids.push(play_id(mix, *id).map_err(|e| e.to_string())?);
+        }
+        chosen.sort_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat));
+        let start = chosen[0].set_start_beat;
+        let end = chosen
+            .iter()
+            .map(|p| p.set_start_beat + p.duration_beats)
+            .fold(f64::MIN, f64::max);
+        let bar_start = (start / 4.0).floor() * 4.0;
+        let render_end = end + BOUNCE_TAIL_BEATS;
+
+        // The file gets one constant BPM, so the tempo must hold steady across it.
+        let bpm = mix.tempo_map.bpm_at_beat(start);
+        let mut beat = bar_start;
+        while beat <= render_end {
+            let here = mix.tempo_map.bpm_at_beat(beat);
+            if (here - bpm).abs() > 0.01 {
+                return Err(format!(
+                    "The tempo changes inside the selection ({bpm:.2} BPM at beat {start:.2}, \
+                     {here:.2} BPM at beat {beat:.2}). Combining into a file needs one steady \
+                     tempo: give the songs the same BPM first."
+                ));
+            }
+            beat += 0.25;
+        }
+
+        let sr = mix.sample_rate;
+        let stem_cache = StemCache::new(default_cache_dir()).ok();
+        let mut audio = mix_engine::render_placements_aligned(
+            mix,
+            &placement_ids,
+            mix.tempo_map.beat_to_seconds(bar_start),
+            mix.tempo_map.beat_to_seconds(render_end),
+            stem_cache.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+        let samples_per_beat = 60.0 / bpm * sr as f64;
+        let last_audible = audio
+            .left
+            .iter()
+            .zip(&audio.right)
+            .rposition(|(l, r)| l.abs().max(r.abs()) > 1e-4)
+            .unwrap_or(0);
+        let tail_end = bar_start + (last_audible as f64 / samples_per_beat * 4.0).ceil() / 4.0;
+        let clip_end = end.max(tail_end).min(render_end);
+        let keep = ((clip_end - bar_start) * samples_per_beat).round() as usize;
+        audio.left.truncate(keep);
+        audio.right.truncate(keep);
+
+        // A new file every time: an undone combine may still be referenced by the redo history.
+        let script_dir = snap
+            .script_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_cache_dir);
+        let out_dir = script_dir.join("combined");
+        std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+        let mut names: Vec<&str> = Vec::new();
+        for p in &chosen {
+            if !names.contains(&p.track_id.as_str()) {
+                names.push(&p.track_id);
+            }
+        }
+        let mut base = format!("combined_{}", names.iter().take(2).copied().collect::<Vec<_>>().join("_"));
+        if names.len() > 2 {
+            base.push_str("_etc");
+        }
+        let (track_id, file) = (1..)
+            .map(|n| {
+                let id = unique_track_id(&mix.tracks, &if n == 1 { base.clone() } else { format!("{base}_{n}") });
+                let file = out_dir.join(format!("{id}.flac"));
+                (id, file)
+            })
+            .find(|(_, file)| !file.exists())
+            .expect("an unused file name");
+        mix_analysis::encode_flac_24bit(&file, sr, &audio.left, &audio.right).map_err(|e| e.to_string())?;
+        let discard = |msg: String| {
+            let _ = std::fs::remove_file(&file);
+            msg
+        };
+
+        // Analysed now, outside the lock, so compiling the edit below finds it cached.
+        mix_analysis::AnalysisCache::new(default_cache_dir())
+            .and_then(|cache| cache.load_or_analyze("tmp".into(), &file))
+            .map_err(|e| discard(e.to_string()))?;
+
+        // The first song's deck if nothing else plays there meanwhile, else the first free deck.
+        let is_free = |deck: &str| {
+            !mix.placements.iter().any(|p| {
+                p.deck == deck
+                    && !placement_ids.contains(&p.id)
+                    && p.set_start_beat < clip_end
+                    && p.set_start_beat + p.duration_beats > start
+            })
+        };
+        let deck = std::iter::once(chosen[0].deck.as_str())
+            .chain(mix.decks.iter().map(String::as_str))
+            .find(|d| is_free(d))
+            .unwrap_or(chosen[0].deck.as_str())
+            .to_string();
+
+        let path_text = match snap.script_path.as_deref().and_then(Path::parent) {
+            Some(dir) => mix_engine::path_for_script(dir, &file).to_string_lossy().into_owned(),
+            None => file.to_string_lossy().into_owned(),
+        };
+        let updated = song_edit::replace_songs_with_track(
+            &snap.script_text,
+            &play_ids,
+            &song_edit::BouncedTrack {
+                track_id: &track_id,
+                path: &path_text,
+                bpm,
+                downbeat_sec: 0.0,
+                lufs: mix.target_lufs,
+                deck: &deck,
+                start,
+                cue_in: start - bar_start,
+                duration: clip_end - start,
+            },
+        )
+        .map_err(|e| discard(e.to_string()))?;
+
+        let mut eng = engine.lock().map_err(|e| discard(e.to_string()))?;
+        let current = eng.snapshot().map_err(|e| discard(e.to_string()))?;
+        if current.script_text != snap.script_text {
+            return Err(discard(
+                "The mix changed while the songs were rendering; try combining again".into(),
+            ));
+        }
+        eng.commit_script_text(&updated).map_err(|e| discard(e.to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn loop_song_region(
     state: State<'_, AppState>,
@@ -1693,6 +1873,7 @@ fn main() {
             trim_song_placement,
             split_song_placement,
             combine_split_placements,
+            bounce_placements,
             loop_song_region,
             set_placement_pitch_mode,
             add_effect_keyframe,
@@ -1797,6 +1978,7 @@ mod tests {
             0.5,
             48_000 * 60 + 24_000,
             48_000,
+            None,
         )
         .unwrap();
         let compiled1 = mix_dsl::compile_script(
@@ -1834,6 +2016,7 @@ mod tests {
             2.6, // 5.2 beats before first bar downbeat -> measure 3 (8.0b)
             48_000 * 30,
             48_000,
+            None,
         )
         .unwrap();
         let compiled_long = mix_dsl::compile_script(
@@ -1858,8 +2041,10 @@ mod tests {
             0.0,
             48_000 * 60,
             48_000,
+            Some("0bc3073e"),
         )
         .unwrap();
+        assert!(updated2.contains("  hash = \"0bc3073e\"\n"), "{updated2}");
         let compiled2 = mix_dsl::compile_script(
             &mix_dsl::parse_script(&updated2).unwrap(),
             &HashMap::new(),

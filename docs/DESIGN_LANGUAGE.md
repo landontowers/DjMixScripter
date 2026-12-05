@@ -294,11 +294,12 @@ Waveform beatmarkers (`custom_beats_sec` from cached `stratum-dsp` analysis, lin
 | :--- | :--- | :--- | :--- | :--- |
 | **Ruler (`26px`)** | Click / Drag | `Alt` = free; `Shift+Drag` = set `[In..Out]` | `ew-resize` | Scrubs playhead or defines export/loop range |
 | **Master Tempo Strip (`22px`)** | Click | — | `pointer` | Switches active parameter to `tempo` |
-| **Keyframe Node (`< 12px`)** | Click = Select; Drag = Move | `Right-Click` / `Dbl-Click` = Delete; `Alt` = free | `grab` / `grabbing` | Selects/edits node without accidental deletion |
+| **Keyframe Node (`< 12px`)** | Click = Select; Drag = Move | `Right-Click` *(effect selected, or off a song)* / `Dbl-Click` = Delete; `Alt` = free | `grab` / `grabbing` | Selects/edits node without accidental deletion |
 | **Curve Segment (`< 9px`)** | Drag *(effect selected)* | `Alt` = free | `ns-resize` | Inserts & drags new intermediate keyframe; with no effect selected the click goes to the song beneath |
 | **Empty Lane (`< 2` pts)** | Click *(effect selected)* | `Alt` = free | `crosshair` | Places Point #1, then Point #2 (first line), even over a song |
 | **Clip Edge (`< 8px` L/R)** | Drag | `Alt` = free | `ew-resize` | Trims or re-expands clip with full-extent ghost |
-| **Clip Body (Normal)** | Click = Select + Seek; Drag = Move | `Alt` = free | `move` | Moves clip across beats or between Deck lanes |
+| **Clip Body (Normal)** | Click = Select + Seek; Drag = Move | `Alt` = free; `Right-Click` = song menu | `move` | Moves clip across beats or between Deck lanes; the menu (selecting the song first unless already selected) offers Split at playhead (every selected song the playhead is inside), Combine clips (touching parts of a split song rejoin losslessly; any other two or more songs are rendered into one new file that replaces them) and Delete. With no effect selected a right-click on a song always opens the menu, never deletes a point |
+| **Empty Lane** *(no effect selected)* | Click = Deselect + Seek; Drag = Box select | `Ctrl/Cmd+Drag` = add to selection; `Esc` cancels | `default` | Selects the songs lying wholly inside the box's beat range on the decks it touches, live as it grows |
 | **Clip Body (`Loop Region`)** | Drag (or drag amber handles) | `Alt` = free | `col-resize` | Defines/refines `[startBeat..endBeat]` loop window |
 | **Minimap Lens** | Drag body = Pan; Drag edge = Zoom | Click outside = Jump | `grab` / `ew-resize` | Navigates entire mix; unchecks `Follow` |
 | **Canvas Wheel** | `Wheel` over lanes/ruler = Zoom at cursor | Side wheel / `Shift+Wheel` / `deltaX` = Pan from anywhere in the arrangement, incl. empty space below the decks, deck headers and minimap (`lib/wheel.ts`: 1:1 px, a lone notch moves ≥ 40 px) | — | Zooms around mouse beat or pans independently |

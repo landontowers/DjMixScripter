@@ -214,6 +214,7 @@ track t1 "music/track_one.flac" {
 track t2 "music/track_two.flac" {
   bpm = 126.0
   downbeat = 0:01.105s
+  hash = "9e734e51f32baa1e095763bf159e71f723f2cce0d65318925f0e89587d0b1bf1"  # finds the file in the library if moved
 }
 
 # Reusable filter/FX preset
@@ -283,6 +284,22 @@ the song share a folder below the filesystem root, so a project opens unchanged 
 `/home/<user>` on Linux and `/Users/<user>` on macOS. Paths with nothing in common (another
 volume) stay absolute.
 
+**The library finds files that are not at their path** (`mix_engine::locate::TrackLocator`,
+used by `EngineService` on every compile). A path is only right on the machine that wrote it,
+so when a track's file is not there the engine looks in the app's library
+(`library/index.json` in the cache folder), in order:
+1. a stem path (`…/stems/<fingerprint>/<stem>.flac`, from any machine's cache) in this
+   machine's stem cache;
+2. the library file with the track's content fingerprint, given as `hash = "<fingerprint>"` in
+   the `track` block (the same BLAKE3 fingerprint that keys the analysis cache; the app writes
+   it for every song it adds);
+3. the library file with the same name, preferring the one whose folders match the script's
+   path most closely from the file upwards; with a `hash`, only a file with that fingerprint.
+
+The script is not rewritten. The snapshot lists `relocated_tracks` (found this way) and
+`missing_tracks` (not found: they compile with no audio). The GUI names missing songs and, when
+the library later gains a file of the same name, recompiles the mix so it loads.
+
 ### 5.2 Musical Time Resolution
 Supported time literals:
 - **Absolute musical:** `bar 32` or `bar 32.1` (1-indexed bar and beat, fractional beats like `32.25` supported).
@@ -317,6 +334,16 @@ once, computes all of its edits against that parse and applies them together:
   each later part becomes a new one. Each effect goes to the part in which its first keyframe
   falls. For a loop, effects inside the looped region go with the first pass, and effects
   after it go with the part after the loop (or the last loop copy when there is none).
+- **Combine split parts** (`combine_split_songs`): two touching parts of a split song become
+  one `play` again; the first keeps its statement and takes the second's effects.
+- **Combine into a file** (`replace_songs_with_track`, behind the GUI's `bounce_placements`):
+  any songs are rendered with `mix_engine::render_placements_aligned` (only those songs, through
+  their decks, sends, crossfader and limiter, with the limiter's lookahead removed so the file
+  sits on the grid) and replaced by one `play` of a new `track` declared at the mix's tempo with
+  `lufs` set to the mix target, so loudness normalization leaves it at the level it was rendered
+  at. Their effects are baked in and go with them. The file keeps one BPM, so the tempo must be
+  steady across the selection. Played back, the file passes through the deck's stretcher once
+  more: the same level and timing within about 2 ms, though not bit-identical.
 - **Pitch mode and other properties** (`set_song_props`): rewrite only the named properties.
 - **Remove**: deletes the `play` statement, its effects with it.
 - **New keyframe** (`add_effect_keyframe`): a GUI keyframe joins the song on that deck that
@@ -380,6 +407,7 @@ Internal processing runs in fixed blocks (default `512` frames, `48_000 Hz`, ste
   4. If no grid fits reliably (no steady tempo), the tracker's own BPM, first downbeat and per-beat list (`custom_beats_sec`) are kept.
   - Still unhandled: octave errors (a track read at half or double its tempo). Correct them with `bpm` and `downbeat` overrides on the `track` block.
 - **Cache:** One JSON file per track in `~/.cache/djmixscripter/` on both platforms, keyed by a BLAKE3 hash of the file's length and its first and last 64 KiB, so re-opening a project is instant. Each entry records the `ANALYSIS_VERSION` that produced it. Bump that constant whenever analysis output changes, and stale entries are recomputed on next load. *Clear Analysis Cache* in the GUI deletes all entries.
+- **Library queue (`mix-tauri`):** imported tracks are analyzed by several worker threads at once (half the cores, at most four: each analysis is single-threaded and peaks near 2 GB). A release build takes about 3 s per track on an M-series Mac; a debug build is about 20 times slower. Each finished track is saved immediately, so quitting mid-analysis loses only the tracks in progress: tracks saved as *Analyzing* are queued again on the next launch. Cache entries and `library/index.json` are written with `write_atomic` (temporary file, flushed, then renamed), so a quit or crash mid-write leaves the old file or the new one, never a truncated one; an index that still fails to load is moved aside to `index.json.unreadable` rather than overwritten.
 
 ### 7.2 Streaming FLAC Reader & Writer (`mix-engine`)
 - **Reader:** `symphonia` decodes only tracks active within `[cursor - 2s, cursor + 10s]` on a dedicated worker thread, keeping memory bounded (< 150 MB even for 3-hour sets).

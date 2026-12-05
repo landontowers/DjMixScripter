@@ -106,7 +106,8 @@ export interface SelectionBox {
 }
 
 /**
- * Returns placement IDs whose rendered waveform rectangles intersect `box`, preserving mix order.
+ * Returns the IDs of the songs a selection box contains, in mix order: a song is contained when
+ * its whole span lies inside the box's beat range and the box reaches its deck's clip row.
  */
 export function selectPlacementsInBox(
   placements: readonly TrackPlacement[],
@@ -129,7 +130,7 @@ export function selectPlacementsInBox(
     if (clipBottom <= top || clipTop >= bottom) continue;
     const clipLeft = beatToX(p.set_start_beat);
     const clipRight = beatToX(p.set_start_beat + p.duration_beats);
-    if (clipRight <= left || clipLeft >= right) continue;
+    if (clipLeft < left - 0.5 || clipRight > right + 0.5) continue;
     ids.push(p.id);
   }
   return ids;

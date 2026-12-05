@@ -95,6 +95,11 @@ export const backendIpc = {
     return invoke('combine_split_placements', { leftId, rightId });
   },
 
+  /** Renders songs, as they sound with their effects, into one new file that replaces them. */
+  bouncePlacements(placementIds: number[]): Promise<ProjectSnapshot> {
+    return invoke('bounce_placements', { placementIds });
+  },
+
   loopSongRegion(
     placementId: number,
     loopStartBeat: number,

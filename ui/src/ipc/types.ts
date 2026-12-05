@@ -141,6 +141,10 @@ export interface ProjectSnapshot {
   script_path: string | null;
   script_text: string;
   compiled: CompiledMix;
+  /** Tracks whose file is neither at its path nor in the library (they play silent). */
+  missing_tracks?: { id: string; path: string }[];
+  /** Tracks found through the library because their file was not at the script's path. */
+  relocated_tracks?: string[];
 }
 
 export interface PeakBucket {

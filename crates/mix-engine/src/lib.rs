@@ -1,4 +1,5 @@
 pub mod library;
+pub mod locate;
 pub mod metadata;
 pub mod player;
 pub mod renderer;
@@ -14,6 +15,7 @@ pub use metadata::{
 pub use player::{PreviewTransport, play_audio_blocking};
 pub use renderer::{
     DecodedTrackStems, MixPlaybackEngine, RenderOptions, RenderedAudio, decode_mix_tracks,
-    render_mix_range, render_mix_range_with_stems, total_mix_beats,
+    render_mix_range, render_mix_range_with_stems, render_placements_aligned, total_mix_beats,
 };
-pub use service::{EngineService, ProjectSnapshot, path_for_script};
+pub use locate::TrackLocator;
+pub use service::{EngineService, MissingTrack, ProjectSnapshot, path_for_script};

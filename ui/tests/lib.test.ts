@@ -37,7 +37,11 @@ import {
   keyframeDragBounds,
   pendingPlacementBounds,
 } from '../src/lib/effectPlacement.ts';
-import { computeSyncedMoves, toggleSelectionId } from '../src/lib/placementSelection.ts';
+import {
+  computeSyncedMoves,
+  selectPlacementsInBox,
+  toggleSelectionId,
+} from '../src/lib/placementSelection.ts';
 import { encodePeakTexel, packedTextureDimensions } from '../src/lib/glWaveform.ts';
 import { buildSongColorMap, songColorByIndex } from '../src/lib/songColors.ts';
 import {
@@ -599,6 +603,17 @@ test('placementSelection toggles ids and keeps multi-song moves rigidly in sync'
     { placementId: 2, newDeck: 'C', newStartBeat: 64 },
     { placementId: 3, newDeck: 'A', newStartBeat: 112 },
   ]);
+
+  // A selection box takes only the songs wholly inside its beat range, on the decks it reaches
+  // (10px per beat, 100px lanes, 4px clip padding). Songs: 1 = A 16..48, 2 = B 48..80, 3 = A 96..128.
+  const toX = (b: number) => b * 10;
+  const inBox = (x0: number, y0: number, x1: number, y1: number) =>
+    selectPlacementsInBox(placements, decks4, { x0, y0, x1, y1 }, toX, 100, 4);
+  assert.deepEqual(inBox(150, 50, 820, 150), [1, 2]);
+  assert.deepEqual(inBox(820, 150, 150, 50), [1, 2]); // dragged up and to the left
+  assert.deepEqual(inBox(150, 50, 700, 150), [1]); // song 2 sticks out past the box
+  assert.deepEqual(inBox(150, 1, 1300, 3), []); // only the padding above deck A's clips
+  assert.deepEqual(inBox(150, 1, 1300, 30), [1, 3]);
 });
 
 test('findNearestKeyframeHit selects the closest point even when points sit within 12px', () => {

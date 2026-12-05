@@ -151,7 +151,7 @@ class ProjectStore {
       this.inBeat = null;
       this.outBeat = null;
       await this.applySnapshot(snap);
-      this.statusMessage = `Loaded ${path}`;
+      this.statusMessage = `Loaded ${path}${this.trackLocationNote(snap)}`;
     } catch (e) {
       this.error = String(e);
       this.statusMessage = 'Load failed';
@@ -188,7 +188,7 @@ class ProjectStore {
       this.loopSelectMode = false;
       this.loopRegion = null;
       await this.applySnapshot(snap);
-      this.statusMessage = `Loaded ${snap.script_path ?? 'last mix'}`;
+      this.statusMessage = `Loaded ${snap.script_path ?? 'last mix'}${this.trackLocationNote(snap)}`;
     } catch {
       // Ignore startup auto-load failures cleanly
     }
@@ -199,6 +199,7 @@ class ProjectStore {
       if (!this.unlistenLibrary) {
         this.unlistenLibrary = await backendIpc.onLibraryUpdated((snap) => {
           this.library = snap;
+          void this.relinkMissingTracks();
         });
       }
       this.library = await backendIpc.getLibrary();
@@ -663,13 +664,24 @@ class ProjectStore {
     }
   }
 
+  /** True while songs are being rendered into a combined file. */
+  bouncing = $state(false);
+
+  /**
+   * Combines the selected songs. When they are all touching parts of split songs they are
+   * joined back losslessly, keeping their effects editable; any other selection of two or more
+   * songs is rendered into one new file (`bounceSelectedPlacements`).
+   */
   async combineSelectedPlacements() {
     if (!this.snapshot || this.selectedPlacementIds.length < 2) return;
     const selected = this.snapshot.compiled.placements.filter((p) =>
       this.selectedPlacementIds.includes(p.id),
     );
     const chains = findCombinableChains(selected);
-    if (chains.length === 0) return;
+    if (chains.reduce((n, chain) => n + chain.length, 0) < selected.length) {
+      await this.bounceSelectedPlacements();
+      return;
+    }
 
     const chainSpecs = chains.map((chain) => ({
       deck: chain[0].deck,
@@ -719,6 +731,31 @@ class ProjectStore {
         mergedCount > 0 ? 'Combined selected split clips' : 'No combinable split clips found';
     } catch (e) {
       this.error = String(e);
+    }
+  }
+
+  /** Renders the selected songs into one new file that takes their place (a mashup). */
+  async bounceSelectedPlacements() {
+    if (!this.snapshot || this.bouncing || this.selectedPlacementIds.length < 2) return;
+    const ids = [...this.selectedPlacementIds];
+    const prev = this.snapshot.script_text;
+    const oldTracks = new Set(Object.keys(this.snapshot.compiled.tracks));
+    this.error = null;
+    this.bouncing = true;
+    this.statusMessage = `Rendering ${ids.length} songs into one file…`;
+    try {
+      const snap = await backendIpc.bouncePlacements(ids);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      await this.applySnapshot(snap);
+      // The new song is the one playing a track the mix did not have before.
+      const added = snap.compiled.placements.find((p) => !oldTracks.has(p.track_id));
+      this.selectedPlacementIds = added ? [added.id] : [];
+      this.statusMessage = `Combined ${ids.length} songs into ${added?.track_id ?? 'a new file'}`;
+    } catch (e) {
+      this.error = String(e);
+      this.statusMessage = 'Combine failed';
+    } finally {
+      this.bouncing = false;
     }
   }
 
@@ -1107,6 +1144,60 @@ class ProjectStore {
           : `Cleared ${removed} cached track(s)`;
     } catch (e) {
       this.error = String(e);
+    }
+  }
+
+  /**
+   * Status text for where a loaded mix's songs came from, and an error naming the songs that
+   * could not be found (they play silent until the library has them).
+   */
+  private trackLocationNote(snap: ProjectSnapshot): string {
+    const missing = snap.missing_tracks ?? [];
+    if (missing.length > 0) {
+      const names = missing.slice(0, 3).map((m) => m.path.split(/[\\/]/).pop() ?? m.id);
+      const more = missing.length > 3 ? ` and ${missing.length - 3} more` : '';
+      this.error =
+        `${missing.length} song${missing.length === 1 ? '' : 's'} not found on this computer ` +
+        `or in the Library: ${names.join(', ')}${more}. Import the folder that has them in the ` +
+        `Library tab and they will load.`;
+    }
+    const relocated = snap.relocated_tracks?.length ?? 0;
+    return relocated > 0
+      ? ` (${relocated} song${relocated === 1 ? '' : 's'} found through the Library)`
+      : '';
+  }
+
+  /** Library files already tried for a missing song, so a mismatch is not retried forever. */
+  private relinkTried = new Set<string>();
+
+  /**
+   * When the library gains a file named like one of the open mix's missing songs, recompiles
+   * the mix (without saving) so the song is found there.
+   */
+  private async relinkMissingTracks() {
+    const snap = this.snapshot;
+    const missing = snap?.missing_tracks ?? [];
+    if (!snap || missing.length === 0 || !this.library) return;
+    const fileName = (p: string) => (p.split(/[\\/]/).pop() ?? '').toLowerCase();
+    const wanted = new Set(missing.map((m) => fileName(m.path)));
+    const fresh = this.library.tracks.filter(
+      (t) => wanted.has(fileName(t.path)) && !this.relinkTried.has(t.path),
+    );
+    if (fresh.length === 0) return;
+    for (const t of fresh) this.relinkTried.add(t.path);
+    try {
+      const next = await backendIpc.updateScriptText(snap.script_text, false);
+      if (this.snapshot?.script_text !== snap.script_text) return;
+      const before = missing.length;
+      await this.applySnapshot(next);
+      const after = next.missing_tracks?.length ?? 0;
+      if (after < before) {
+        if (after === 0) this.error = null;
+        else this.trackLocationNote(next);
+        this.statusMessage = `Found ${before - after} missing song${before - after === 1 ? '' : 's'} in the Library`;
+      }
+    } catch {
+      // Leave the mix as it is; the next library change tries again with other files.
     }
   }
 
